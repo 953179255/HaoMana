@@ -68,6 +68,7 @@ build.bat run -q -p haomana-gguf --example inspect -- ../strata/models/qwen4-35b
 | T0 建工程 | ✅ workspace 5 crate，`cargo test` 通过 |
 | T2 服务层 Rust 化 | ✅ 代码完成；mock 引擎 CPU 全链路 PASS；Aila 真机三脚本待 GPU 时段 |
 | T3 GGUF | ✅ 解析头/元数据/张量表/tokenizer 表，`inspect` 已读通 `trunk40`（1021 张量，qwen4exp） |
-| T3 IQ4_XS 解包 | ⏳ 未做 |
-| T1 L0 FFI + 首内核 | ⏳ 未做（占 GPU 前先确认） |
-| T4–T7 | ⏳ |
+| T3 解包 | ✅ F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/IQ4_XS 标量参考 + 单测（`haomana-gguf::dequant`） |
+| T1 L0 FFI + 首内核 | ✅ `l0_poc`：数值 PASS、设备时间戳 51.5 ns/tick、64MiB GEMV 228 μs≈295 GB/s；pinned H2D 13.9 GB/s（判据 15 未达，证据为链路上限） |
+| T2 真机三脚本 | ✅ `smoke_api.py` / `test_session.py --rounds 20` / `test_crash_recovery.py` 全 PASS（设 `HAOMANA_SERVER_BIN`） |
+| T4–T7 | ⏳ 内核集 → 40 层前向 → 接进服务端 |

@@ -148,6 +148,93 @@ fn engine_argv(exe: &Path, model: &Path, ctx: u32, mtp: bool, loop_mode: bool) -
     argv
 }
 
+/// Windows Job Object: children die with this server, even when the server is
+/// force-terminated (TerminateProcess cannot be caught, so without a job the
+/// resident engine would be orphaned and keep the model's VRAM allocated).
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+    #[repr(C)]
+    struct BasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+    #[repr(C)]
+    struct ExtendedLimitInformation {
+        basic: BasicLimitInformation,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(job: *mut c_void, info_class: u32, info: *const c_void, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    }
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    fn job_handle() -> *mut c_void {
+        static JOB: OnceLock<usize> = OnceLock::new();
+        let v = *JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return 0;
+            }
+            let mut info: ExtendedLimitInformation = std::mem::zeroed();
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &info as *const ExtendedLimitInformation as *const c_void,
+                std::mem::size_of::<ExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                // still usable as a plain job without kill-on-close, but useless to us
+                return 0;
+            }
+            job as usize
+        });
+        v as *mut c_void
+    }
+
+    pub fn assign(child: &Child) {
+        let job = job_handle();
+        if job.is_null() {
+            return;
+        }
+        let ok = unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as *mut c_void) };
+        if ok == 0 {
+            eprintln!("[warn] AssignProcessToJobObject failed: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+
 fn spawn_engine(
     exe: &Path,
     model: &Path,
@@ -167,7 +254,10 @@ fn spawn_engine(
     for (k, v) in env {
         cmd.env(k, v);
     }
-    cmd.spawn()
+    let child = cmd.spawn()?;
+    #[cfg(windows)]
+    job::assign(&child);
+    Ok(child)
 }
 
 // ---------------------------------------------------------------------------

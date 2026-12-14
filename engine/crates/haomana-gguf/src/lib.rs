@@ -4,6 +4,8 @@
 //! tensor data. Format reference: ggml GGUF v2/v3 specification.
 //! No upstream source is copied; only the on-disk layout is implemented.
 
+pub mod dequant;
+
 use memmap2::Mmap;
 use std::collections::BTreeMap;
 use std::fmt;

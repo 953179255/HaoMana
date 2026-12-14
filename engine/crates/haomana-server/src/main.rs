@@ -298,6 +298,7 @@ fn stream_worker(
             None,
         ),
     ) {
+        eprintln!("[cancel {rid}] client disconnected");
         backend.abort();
         return;
     }
