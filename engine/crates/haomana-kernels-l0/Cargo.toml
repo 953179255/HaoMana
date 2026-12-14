@@ -1,0 +1,8 @@
+[package]
+name = "haomana-kernels-l0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+haomana-kernels = { path = "../haomana-kernels" }

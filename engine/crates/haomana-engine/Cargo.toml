@@ -1,0 +1,9 @@
+[package]
+name = "haomana-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+haomana-gguf = { path = "../haomana-gguf" }
+haomana-kernels = { path = "../haomana-kernels" }

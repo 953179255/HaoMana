@@ -15,3 +15,6 @@ patches/*repo-full-uncommitted-snapshot*
 
 # 已被取代的补丁
 patches/*OUTDATED*
+
+# Rust build output
+engine/target/

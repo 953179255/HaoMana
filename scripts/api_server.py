@@ -780,6 +780,11 @@ def backend_warm(backend) -> None:
 
 
 def main() -> int:
+    # Optional delegation: when HAOMANA_SERVER_BIN points at the Rust binary,
+    # hand the same argv over to it (the acceptance scripts keep speaking HTTP).
+    _rust_bin = os.environ.get("HAOMANA_SERVER_BIN")
+    if _rust_bin:
+        os.execv(_rust_bin, [_rust_bin, *sys.argv[1:]])
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8800)
