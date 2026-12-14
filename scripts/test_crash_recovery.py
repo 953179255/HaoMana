@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import http.client
+import os
 import json
 import socket
 import subprocess
@@ -34,7 +35,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 PY = sys.executable or "python"
-ENGINE_IMAGE = "Aila.exe"
+ENGINE_IMAGE = os.environ.get("HAOMANA_ENGINE_IMAGE", "Aila.exe")
 
 
 def get_json(host: str, port: int, path: str) -> dict:

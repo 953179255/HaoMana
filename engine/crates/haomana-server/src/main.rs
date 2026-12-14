@@ -519,7 +519,9 @@ fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         host: "127.0.0.1".into(),
         port: 8800,
-        exe: PathBuf::from(DEFAULT_EXE),
+        exe: PathBuf::from(
+            std::env::var("HAOMANA_EXE").unwrap_or_else(|_| DEFAULT_EXE.to_string()),
+        ),
         model: PathBuf::from(
             std::env::var("HAOMANA_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
         ),

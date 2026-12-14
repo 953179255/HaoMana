@@ -141,6 +141,63 @@ pub fn dequantize_iq4_xs(b: &[u8], out: &mut [f32]) {
     }
 }
 
+/// IQ4_NL: 32 elements, 18 bytes: d (f16), qs[16]; split halves like IQ4_XS.
+/// `out[j] = d * kv[qs[j] & 15]`, `out[j + 16] = d * kv[qs[j] >> 4]`.
+pub fn dequantize_iq4_nl(b: &[u8], out: &mut [f32]) {
+    let d = fp16_to_f32(read_u16(b));
+    let qs = &b[2..18];
+    for j in 0..16 {
+        out[j] = d * KVALUES_IQ4NL[(qs[j] & 15) as usize] as f32;
+        out[16 + j] = d * KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32;
+    }
+}
+
+/// Row byte size for `ne0` elements of type `ty` (GGUF ne0 = contiguous row width).
+pub fn row_byte_size(ty: u32, ne0: usize) -> Option<usize> {
+    let blck = blck_size(ty);
+    let tsize = ggml_type_size_pub(ty)? as usize;
+    if blck == 0 || ne0 % blck != 0 {
+        return None;
+    }
+    Some(ne0 / blck * tsize)
+}
+
+/// Element block size (1 for plain types) and byte size per block.
+pub fn type_layout(ty: u32) -> Option<(usize, usize)> {
+    let blck = blck_size(ty);
+    let tsize = ggml_type_size_pub(ty)? as usize;
+    if blck == 0 {
+        return None;
+    }
+    Some((blck, tsize))
+}
+
+fn blck_size(ty: u32) -> usize {
+    match ty {
+        0 | 1 | 30 => 1,
+        2 | 8 | 20 => 32,
+        12 | 13 | 14 | 23 => 256,
+        _ => 0,
+    }
+}
+
+fn ggml_type_size_pub(ty: u32) -> Option<u32> {
+    // duplicating the small table keeps dequant.rs independent of lib.rs internals
+    Some(match ty {
+        0 => 4,
+        1 => 2,
+        30 => 2,
+        2 => 18,
+        8 => 34,
+        12 => 144,
+        13 => 176,
+        14 => 210,
+        20 => 18,
+        23 => 136,
+        _ => return None,
+    })
+}
+
 /// Q4_0: 32 elements, 18 bytes (used by some small tensors / KV caches).
 pub fn dequantize_q4_0(b: &[u8], out: &mut [f32]) {
     let d = fp16_to_f32(read_u16(b));
@@ -171,6 +228,7 @@ pub fn dequantize_row(ty: u32, data: &[u8], out: &mut [f32]) -> Result<(), Strin
         12 => (256, 144), // Q4_K
         13 => (256, 176), // Q5_K
         14 => (256, 210), // Q6_K
+        20 => (32, 18), // IQ4_NL
         23 => (256, 136), // IQ4_XS
         30 => (1, 2),  // BF16
         other => return Err(format!("unsupported tensor type {other}")),
@@ -201,6 +259,7 @@ pub fn dequantize_row(ty: u32, data: &[u8], out: &mut [f32]) -> Result<(), Strin
             12 => dequantize_q4_k(b, o),
             13 => dequantize_q5_k(b, o),
             14 => dequantize_q6_k(b, o),
+            20 => dequantize_iq4_nl(b, o),
             23 => dequantize_iq4_xs(b, o),
             _ => unreachable!(),
         }
@@ -234,6 +293,18 @@ mod tests {
         assert_eq!(out[16], -83.0);
         // ib1 has ls = 0 -> dl = -32; qs zeros -> kv[0] = -127
         assert_eq!(out[32], (-32.0) * (-127.0));
+    }
+
+    #[test]
+    fn iq4_nl_split_halves() {
+        let mut b = vec![0u8; 18];
+        b[0..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // d = 1.0
+        b[2] = 0x52; // low nibble 2 -> kv[2] = -83; high nibble 5 -> kv[5] = -35
+        let mut out = vec![0f32; 32];
+        dequantize_row(20, &b, &mut out).unwrap();
+        assert_eq!(out[0], -83.0);
+        assert_eq!(out[16], -35.0);
+        assert_eq!(out[1], -127.0);
     }
 
     #[test]

@@ -15,8 +15,14 @@ engine/
       src/backend.rs             oneshot / worker 后端（子进程 JSONL 协议、kill tree、崩溃检测）
       src/translate.rs           OpenAI 请求 -> 引擎请求（thinking 默认关）
       examples/mock_engine.rs    纯 CPU 假引擎（协议测试用，不占 GPU）
-    haomana-engine/              引擎核心（当前：GGUF 元数据 -> ModelConfig；40 层循环待 T5/T6）
-    haomana-gguf/                GGUF 解析 + mmap + 张量表 + tokenizer 元数据
+    haomana-engine/              引擎核心 + 日立可运行前向
+      src/cpu.rs                 完整 40 层 CPU 参考前向（HC / GDN / QSA+indexer / MoE / PLE / lm_head）
+      src/weight.rs              GGUF 权重视图 + 并行 GEMV（全 9 种量化按行解包）
+      src/bin/haomana-native.rs  原生引擎 worker（与 haomana-server 同一 JSONL 协议，可跑 QQwen4-35B-A3B）
+      examples/cpu_gen.rs        单机 CPU 生成/计时/导出 logits
+    haomana-gguf/                GGUF 解析 + mmap + 张量表 + 分词器 + 解包
+      src/dequant.rs             9 种量化格式的标量参考解包 + 单测
+      src/tokenizer.rs           GPT-2 字节级 BPE（含特殊 token 切分，对齐参考实现）
       examples/inspect.rs        打印任意 GGUF 的结构
     haomana-kernels/             trait KernelBackend + CPU 参考算子（数值对拍用）
     haomana-kernels-l0/          方案 A 后端（T1 起实现：Level Zero FFI、AOT 模块加载）
@@ -71,4 +77,49 @@ build.bat run -q -p haomana-gguf --example inspect -- ../strata/models/qwen4-35b
 | T3 解包 | ✅ F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/IQ4_XS 标量参考 + 单测（`haomana-gguf::dequant`） |
 | T1 L0 FFI + 首内核 | ✅ `l0_poc`：数值 PASS、设备时间戳 51.5 ns/tick、64MiB GEMV 228 μs≈295 GB/s；pinned H2D 13.9 GB/s（判据 15 未达，证据为链路上限） |
 | T2 真机三脚本 | ✅ `smoke_api.py` / `test_session.py --rounds 20` / `test_crash_recovery.py` 全 PASS（设 `HAOMANA_SERVER_BIN`） |
-| T4–T7 | ⏳ 内核集 → 40 层前向 → 接进服务端 |
+| T4–T7（CPU 路径先行） | ✅ **完整 40 层前向在 CPU 上跑通 Qwen4-35B-A3B**；同题对照参考引擎（Aila `received` 相同；Strata 同量化 top-1 logprob 仅前二近并列 0.08 差反转，其余吻合）；`test_crash_recovery.py`（`HAOMANA_ENGINE_IMAGE=haomana-native.exe`）PASS；`test_session.py` 需 GPU 内核（CPU 0.49 s/token，12 s 门限）（`trunk40-UD-IQ4_XS.gguf` + 第二分片 PLE 表）：`cpu_gen` 贪心生成连贯回答（~0.5 s/token，release，16 线程）；与参考引擎同题对比输出一致（`只回答两个字：收到` → `收到` 后 EOS）；`smoke_api.py` 通过 Rust 服务 + 原生 worker 全链路 PASS（流式 32 块、首块 25.5 s、块间隔 ~670 ms，纯 CPU mmap 读取模式） |
+| 下一步（GPU 内核） | ⏳ 把 CPU 参考前向中的 GEMV（量化）、HC、GDN、QSA、MoE 逐步搬到 Level Zero 内核（T4→T7 性能路线）；CPU 版作为数值 oracle |
+
+## 原生 CPU 引擎（Haomana-native，2026-12-15 跑通）
+
+`haomana-engine/src/cpu.rs` 实现 qwen4exp 全部结构：
+- 4 路 hyper-connection（读/写、sigmoid 注入、hc=4 / 低秩 256）
+- 36 层 GDN（conv 状态、L2 归一、`ssm_a`×softplus 门、delta 规则 128 维状态、输出 RMS+sigmoid(z)）
+- 12 层 QSA（16/2 头、q_norm/k_norm、partial NEOX RoPE 前 64 维、4 head indexer + 4-token 池化 + top-2048 选择、sigmoid gate）
+- MoE（256 专家 top-8 + 共享专家/sigmoid gate，router bf16 权重）
+- 第 1 层 PLE（3-gram 哈希的 16 个 head × 128 维查表、gate、grouped RMSNorm、dilation=3 的 conv1d + SiLU + 残差）
+- 输出 `output_hc_*` 混合 + Q6_K lm_head
+
+运行（release 构建）：
+
+```bat
+cd ./engine
+build.bat build --release --bins --examples
+
+:: 单机生成（--prompt 原文续写 / --tokens 指定 token id 序列）
+target\release\examples\cpu_gen.exe ^
+  --model ../strata/models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf ^
+  --ple   ../strata/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf ^
+  --prompt "The capital of France is" --max-new 4 --greedy
+
+:: 原生 worker 接 Rust HTTP 服务（OpenAI 兼容契约，脚本只认 HTTP）
+target\release\haomana-server.exe --port 8800 --backend worker --preload ^
+  --exe target/release/haomana-native.exe ^
+  --model ../strata/models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf --ctx 8192
+```
+
+也可以让现有 Python 验收脚本直接驱动 Rust 服务（`api_server.py` 检测到
+`HAOMANA_SERVER_BIN` 就 `execv`）：
+
+```bat
+set HAOMANA_SERVER_BIN=./engine/target/release/haomana-server.exe
+set HAOMANA_EXE=./engine/target/release/haomana-native.exe
+set HAOMANA_MODEL=../strata/models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf
+set PYTHONIOENCODING=utf-8
+python scripts\smoke_api.py --port 8811
+```
+
+CPU 参考前向的已知限制（不是 bug）：每请求从零重算整个 prompt（无前缀 KV 缓存），
+约 0.5 s/token（release，16 逻辑核），`test_session` 的 20 轮增长对话与 12 s TTFT 门限
+需要 GPU 内核路线才能通过；流式输出、thinking 默认关、`<|im_end|>`/EOS 停止、
+abort 协议（`{"abort":true}` → `{"type":"aborted"}`）已实现。

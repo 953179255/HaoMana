@@ -242,21 +242,42 @@ impl Tokenizer {
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::new();
-        let mut i = 0usize;
-        while i < text.len() {
-            if let Some((s, id)) = self
-                .specials
-                .iter()
-                .find(|(s, _)| !s.is_empty() && text[i..].starts_with(s.as_str()))
-            {
-                out.push(*id);
-                i += s.len();
-                continue;
+        let mut pos = 0usize;
+        while pos < text.len() {
+            // The next special token (earliest occurrence; longest wins on ties
+            // because `specials` is sorted by descending length).
+            let mut best: Option<(usize, usize)> = None; // (offset, special index)
+            for (si, (sp, _)) in self.specials.iter().enumerate() {
+                if sp.is_empty() {
+                    continue;
+                }
+                if let Some(off) = text[pos..].find(sp.as_str()) {
+                    if best.map(|(b, _)| off < b).unwrap_or(true) {
+                        best = Some((off, si));
+                    }
+                }
             }
-            let j = self.pretoken_end(text, i);
-            let j = j.max(i + text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1));
-            self.bpe_piece(&text[i..j], &mut out);
-            i = j;
+            let end = match best {
+                Some((off, _)) => pos + off,
+                None => text.len(),
+            };
+            // BPE on the plain text before the special token.
+            let seg = &text[pos..end];
+            let mut i = 0usize;
+            while i < seg.len() {
+                let j = self.pretoken_end(seg, i);
+                let j = j.max(i + seg[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1));
+                self.bpe_piece(&seg[i..j], &mut out);
+                i = j;
+            }
+            match best {
+                Some((off, si)) => {
+                    let (sp, id) = &self.specials[si];
+                    out.push(*id);
+                    pos += off + sp.len();
+                }
+                None => break,
+            }
         }
         out
     }
