@@ -9,7 +9,7 @@
 ## 目录
 
 ```
-scripts/     OpenAI 兼容服务 + 四套验收脚本 + 基准脚手架 bench.py（纯 Python 标准库，无第三方依赖）
+scripts/     OpenAI 兼容服务 + 四套验收脚本 + 基准脚手架 bench.py / bench_strata.py（纯 Python 标准库，无第三方依赖）
 docs/        交接文档、实测数据、决策记录、产品线方案
 patches/     对 Aila 引擎的改动补丁（引擎源码不在本仓库）
 ```
@@ -54,10 +54,16 @@ python scripts/api_server.py --backend worker --selftest --selftest-rounds 2
 
 :: 基准（上面那些数字就是它跑出来的；日志落 logs/，结果追加到 results/results.jsonl）
 python scripts/bench.py --tag base --filler 400 --ctx 8192 --gen 64 --echo 1200 --engine-args --mtp
+
+:: Strata 对照（874 锚点就是这么量的：同一道题打到 Strata 的 OpenAI 端口，默认 8082；
+:: 参数依次是 端口 生成 token 数 填充行数）
+python scripts/bench_strata.py 8082 96 400
 ```
 
 `bench.py` 的完整跑法（注意力计时、DFlash2、环境臂对照）见
 `docs/项目进度与参考项目台账.md` §4「常用命令」。
+`bench_strata.py` 只量墙钟首字与预填充速率（`prefill_tok_s_wall`），用于和 Aila 侧对读——
+它不跑引擎，需要先把 Strata 服务起在该端口上。
 
 接口是 OpenAI 兼容：`GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（`stream` 支持 SSE）。
 
