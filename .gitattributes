@@ -1,0 +1,9 @@
+# Patches must keep their exact bytes: a CRLF conversion rewrites context lines
+# and `git apply` then fails against the engine tree.
+*.patch -text
+
+# Everything else: one line ending everywhere, so diffs stay readable on any OS.
+*.py   text eol=lf
+*.md   text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf

@@ -1,0 +1,17 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Runtime output
+logs/
+results/
+*.log
+
+# Local agent/协作状态（与代码无关）
+.workbuddy/
+
+# 改动前对整个引擎仓库的备份快照：含上游代码，仅留本机
+patches/*repo-full-uncommitted-snapshot*
+
+# 已被取代的补丁
+patches/*OUTDATED*

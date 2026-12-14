@@ -1,0 +1,89 @@
+# HaoMana
+
+在 Intel Arc B570（Battlefield Xe2，10 GB）上跑 Qwen4-35B-A3B 的推理引擎与产品化配套。
+当前阶段：**引擎性能已达该硬件的结构性下限，主线转产品层**——先把可用的接口跑通、可验证、可交接。
+
+引擎本体是 [Aila](https://github.com/Blackwood416/Aila)（C++/SYCL/Level Zero）的定制分支，
+本仓库**不含引擎源码**，只含它的改动补丁、产品层脚本与全部交接文档。
+
+## 目录
+
+```
+scripts/     OpenAI 兼容服务 + 四套验收脚本（纯 Python 标准库，无第三方依赖）
+docs/        交接文档、实测数据、决策记录、产品线方案
+patches/     对 Aila 引擎的改动补丁（引擎源码不在本仓库）
+```
+
+## 现状（全部为本机实测，非估算）
+
+| 项 | 数值 | 说明 |
+|---|---:|---|
+| 预填充 | 778 tok/s | 7860 token prompt，已贴住同机 Strata 锚点 874 |
+| 解码 | 40 tok/s | 10 GB 卡物理上限：每步必须读约 496 MB 专家权重 |
+| 热态首字延迟 | **0.55–0.64 s** | 模型常驻后 |
+| 模型加载 | 约 30 s | 每个进程只付一次 |
+| 多轮 | 20 轮不崩 | 40 条历史时 TTFT 仍 0.59 s（前缀复用生效） |
+| 取消 | 0.7 s 停止 | 客户端断连后引擎在下一个 token 边界停下 |
+| 崩溃收尾 | 1.28 s 报错 | 之后下一次请求自动重拉引擎 |
+
+## 跑起来需要什么
+
+1. 引擎可执行文件：`Aila.exe`（由 Aila 源码构建，见 `patches/`），默认找 `../aila/Aila/build-dbg/Aila.exe`
+2. 模型目录：`Qwen4-35B-A3B-BNB-NF4`（约 20 GB），默认 `models/...`
+3. Intel oneAPI 运行时（`%ONEAPI_ROOT%\...`）在 PATH 上
+
+三处路径都可用参数覆盖：
+
+```bat
+python scripts/api_server.py --exe <Aila.exe> --model <模型目录> --ctx 8192
+```
+
+## 用法
+
+```bat
+:: 起服务（推荐：后台预加载，加载期间 /health 就可用，model_resident=false）
+python scripts/api_server.py --port 8800 --backend worker --preload
+
+:: 四套验收
+python scripts/smoke_api.py --port 8801          :: 接口 + 真流式（逐帧测 SSE 到达）
+python scripts/test_session.py --rounds 20       :: 多轮 + 取消
+python scripts/test_crash_recovery.py            :: 杀引擎，验收尾与重启
+
+:: 自检（不启 HTTP，直接量首字与 flush）
+python scripts/api_server.py --backend worker --selftest --selftest-rounds 2
+```
+
+接口是 OpenAI 兼容：`GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（`stream` 支持 SSE）。
+
+## 不在本仓库里的东西
+
+- **引擎源码**（Aila 及其 Aurex 内核库）—— 只放改动补丁，避免把上游代码混进来
+- **模型权重**（约 20 GB）—— 体积与授权都不适合进仓库
+- **日志 / 基准结果**（`logs/`、`results/`）—— 运行产物
+- **`.workbuddy/`** —— 本地协作状态，与代码无关
+- `patches/20261213-repo-full-uncommitted-snapshot.patch` —— 改动前对整个引擎仓库的备份快照，
+  属于上游代码快照，不适合入库，仅留在本机做安全垫
+
+## 文档
+
+| 文件 | 内容 |
+|---|---|
+| `docs/产品线方案.md` | 三层架构、MVP 范围、P0–P3 全部实测与验收判据 |
+| `docs/项目进度与参考项目台账.md` | 交接台账：参考项目血缘与可取项、决策记录 D-1~D-5、待办、常见坑 |
+| `docs/V1-预填充注意力计时与草稿接受率.md` | 预填充分解实测、DFlash2 无损性调查全过程 |
+
+## 已知限制
+
+1. **解码 40 tok/s 是这张卡的上限**，不是实现问题：16.1 GB 专家装不进 10 GB 显存，
+   每步必须重读约 496 MB；换 16 GB+ 的卡才有空间。
+2. **`temperature=0` 也不是 bit 级可复现**：冷专家走 CPU 池，多线程归约顺序随调度变化，
+   在近平分处翻转 token。
+3. **请求串行**：单卡单引擎，并发客户端排队。
+4. **预填充阶段不可取消**：abort 只在解码的 token 边界生效。
+5. **强杀服务端会留下引擎子进程**（Aila 会派 `--ffi-worker` 子进程并继承句柄），
+   它会继续占显存；服务端启动时检测到会告警，但不会自动杀。
+
+## 路径说明
+
+文档与脚本里出现 `../aila`、`models` 等绝对路径，都是作者本机的实际布局，
+换机器时需要改 `--exe` / `--model` 或对应环境变量（`HAOMANA_MODEL`、`AILA_BENCH_MODEL`）。
