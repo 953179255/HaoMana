@@ -1,8 +1,9 @@
 # HaoMana
 
 在 Intel Arc B570（Battlefield Xe2，10 GB）上跑 Qwen4-35B-A3B 的推理引擎与产品化配套。
-当前阶段：**产品层（P0–P3）已跑通；开始自研引擎本体（Rust）**——方案见
-`docs/Rust引擎方案-方案A与方案B.md`，对标 Strata 的 prefill ≥1000 / decode ≥70 tok/s。
+当前阶段：**产品层（P0–P3）已跑通；自研引擎本体定稿走方案 A（服务端与引擎逻辑用 Rust，内核不用 Rust）**。
+方案见 `docs/Rust引擎方案-方案A与方案B.md`（含 §11 开工任务书）；prefill 目标 ≥900–1000 tok/s（16K/30K），
+decode 目标待 P0 实验与基线重测钉死。
 
 现有可用的引擎是 [Aila](https://github.com/Blackwood416/Aila)（C++/SYCL/Level Zero）的定制分支，
 本仓库**不含引擎源码**，只含它的改动补丁、产品层脚本与全部交接文档。
@@ -25,7 +26,7 @@ patches/     对 Aila 引擎的改动补丁（引擎源码不在本仓库）
 | 项 | 数值 | 说明 |
 |---|---:|---|
 | 预填充 | 778 tok/s | 7860 token prompt；**不是上限**（Strata 同机可达 905–1114） |
-| 解码 | 40 tok/s | **不是上限**（Strata 实测峰值 70+）；旧版"物理上限"结论已撤回 |
+| 解码 | 40 tok/s（待重测钉死基线） | 旧版"物理上限"结论已撤回；Strata 同口径整段平均 45–48（其 UI 瞬时值 60–70 不作判据） |
 | 热态首字延迟 | **0.55–0.64 s** | 模型常驻后 |
 | 模型加载 | 约 30 s | 每个进程只付一次 |
 | 多轮 | 20 轮不崩 | 40 条历史时 TTFT 仍 0.59 s（前缀复用生效） |
@@ -86,16 +87,16 @@ python scripts/bench_strata.py 8082 96 400
 
 | 文件 | 内容 |
 |---|---|
-| `docs/Rust引擎方案-方案A与方案B.md` | **自研引擎（Rust）方案**：A（Level Zero + SPIR-V/ESIMD）与 B（Vulkan + coopmat）双路线、共用底座、里程碑、POC 判据 |
+| `docs/Rust引擎方案-方案A与方案B.md` | **自研引擎（Rust）方案（定稿方案 A）**：服务端与引擎用 Rust，内核用 DPC++/ESIMD 离线编译为 SPIR-V 经 Level Zero 加载；含证据校正、共用底座、P0 判据、§11 开工任务书；方案 B 留档备选 |
 | `docs/产品线方案.md` | 三层架构、MVP 范围、P0–P3 全部实测与验收判据 |
 | `docs/项目进度与参考项目台账.md` | 交接台账：参考项目血缘与可取项、决策记录 D-1~D-5、待办、常见坑 |
 | `docs/V1-预填充注意力计时与草稿接受率.md` | 预填充分解实测、DFlash2 无损性调查全过程 |
 
 ## 已知限制
 
-1. **Aila 当前 decode 40 tok/s 是它自己的实现上限，不是硬件上限**：旧文档说"物理上限"已撤回。
-   10 GB 显存装不下 16.1 GB 专家是事实，但正确做法是 pinned host 镜像 + 专家流式
-   （Strata `--stream-experts` 实测解码峰值 70+、预填充 1000+）；自研引擎目标见 Rust 方案文档。
+1. **Aila 当前 decode 40 tok/s 不是硬件物理上限**（旧结论已撤回），但 decode 还能抬多少**尚未证实**：
+   Strata 同口径整段平均 45–48（UI 瞬时值 60–70 不作判据），且其 `--pcie-frac 0` 实为把多数专家交给
+   CPU 池算。decode 目标以方案 §5.5 的 P0 实验结论为准；prefill 目标 ≥900–1000 tok/s（16K/30K）。
 2. **`temperature=0` 也不是 bit 级可复现**：冷专家走 CPU 池，多线程归约顺序随调度变化，
    在近平分处翻转 token。
 3. **请求串行**：单卡单引擎，并发客户端排队。
