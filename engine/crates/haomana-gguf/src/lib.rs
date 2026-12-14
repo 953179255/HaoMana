@@ -5,6 +5,7 @@
 //! No upstream source is copied; only the on-disk layout is implemented.
 
 pub mod dequant;
+pub mod tokenizer;
 
 use memmap2::Mmap;
 use std::collections::BTreeMap;
