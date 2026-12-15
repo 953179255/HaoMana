@@ -311,6 +311,40 @@ impl Tokenizer {
         text
     }
 
+    /// Byte-level decode: the token sequence is append-only in raw bytes, so
+    /// streaming callers can emit only complete UTF-8 prefixes and buffer an
+    /// incomplete multi-byte character until the next token arrives.
+    pub fn decode_bytes(&self, ids: &[u32]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut pending: Vec<u8> = Vec::new();
+        for &id in ids {
+            let Some(tok) = self.tokens.get(id as usize) else { continue };
+            let ty = self.token_types.get(id as usize).copied().unwrap_or(1);
+            if ty == TT_CONTROL || ty == TT_USER_DEFINED {
+                if !pending.is_empty() {
+                    out.extend_from_slice(String::from_utf8_lossy(&pending).as_bytes());
+                    pending.clear();
+                }
+                out.extend_from_slice(tok.as_bytes());
+                continue;
+            }
+            for ch in tok.chars() {
+                if let Some(&b) = self.u2b.get(&ch) {
+                    pending.push(b);
+                } else {
+                    if !pending.is_empty() {
+                        out.extend_from_slice(String::from_utf8_lossy(&pending).as_bytes());
+                        pending.clear();
+                    }
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+        }
+        out.extend_from_slice(&pending);
+        out
+    }
+
     pub fn token_text(&self, id: u32) -> Option<&str> {
         self.tokens.get(id as usize).map(|s| s.as_str())
     }

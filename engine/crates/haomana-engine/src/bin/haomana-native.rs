@@ -206,6 +206,13 @@ impl Backend {
             Backend::Gpu(g) => g.model.tok.decode(ids),
         }
     }
+    fn decode_bytes(&self, ids: &[u32]) -> Vec<u8> {
+        match self {
+            Backend::Cpu(m) => m.tok.decode_bytes(ids),
+            #[cfg(windows)]
+            Backend::Gpu(g) => g.model.tok.decode_bytes(ids),
+        }
+    }
     fn is_eos(&self, id: u32) -> bool {
         match self {
             Backend::Cpu(m) => {
@@ -283,7 +290,7 @@ impl Engine {
         }
         let mut rng = Rng(0x1234567);
         let mut produced: Vec<u32> = Vec::new();
-        let mut emitted = 0usize;
+        let mut emitted = 0usize; // bytes of the append-only decode stream already emitted
         let mut finish = "length";
         for step in 0..max_tokens {
             if self.abort_epoch.load(Ordering::SeqCst) != start_epoch {
@@ -296,11 +303,20 @@ impl Engine {
                 break;
             }
             produced.push(id);
-            let full = self.backend.decode(&produced);
+            let full = self.backend.decode_bytes(&produced);
             if full.len() > emitted {
-                let delta = &full[emitted..];
-                emit(serde_json::json!({"type": "content_delta", "text": delta}));
-                emitted = full.len();
+                let tail = &full[emitted..];
+                // Emit only complete UTF-8; a multi-byte character split over
+                // tokens stays buffered until its bytes are complete.
+                let valid = match std::str::from_utf8(tail) {
+                    Ok(s) => s.len(),
+                    Err(e) => e.valid_up_to(),
+                };
+                if valid > 0 {
+                    let delta = std::str::from_utf8(&tail[..valid]).unwrap();
+                    emit(serde_json::json!({"type": "content_delta", "text": delta}));
+                    emitted += valid;
+                }
             }
             if step + 1 == max_tokens {
                 finish = "length";
@@ -318,6 +334,15 @@ impl Engine {
                     finish = "error";
                     break;
                 }
+            }
+        }
+        // Flush any trailing partial byte sequence once generation ends
+        // (same lossy replacement as the reference decode).
+        let full = self.backend.decode_bytes(&produced);
+        if full.len() > emitted {
+            let tail = String::from_utf8_lossy(&full[emitted..]).to_string();
+            if !tail.is_empty() {
+                emit(serde_json::json!({"type": "content_delta", "text": tail}));
             }
         }
         eprintln!(
