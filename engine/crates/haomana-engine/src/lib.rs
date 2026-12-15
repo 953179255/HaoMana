@@ -8,6 +8,8 @@
 //! it can serve the model by itself (slowly).
 
 pub mod cpu;
+#[cfg(windows)]
+pub mod gpu;
 pub mod weight;
 
 pub use cpu::{Model, Session};

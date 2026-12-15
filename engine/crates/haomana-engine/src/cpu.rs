@@ -619,6 +619,7 @@ impl Model {
         }
         s.last_token = Some(token);
         let prof = std::env::var("HAOMANA_PROFILE").is_ok();
+        let trace = std::env::var("HAOMANA_TRACE").is_ok();
         let (mut t_ple, mut t_gr, mut t_gdn, mut t_qsa, mut t_moe, mut t_head) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
 
         let mut gi = 0usize;
@@ -655,6 +656,13 @@ impl Model {
             let block_out2 = self.moe_layer(layer, &mixed2)?;
             t_moe += t.elapsed().as_secs_f64();
             gr_write(&mut r, &block_out2, &inject2, cfg);
+            if trace {
+                let norm: f64 = r.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+                eprintln!(
+                    "[trace-cpu] L{layer} attn0={:.6} ffn0={:.6} r0={:.6} r1={:.6} |r|={:.4}",
+                    block_out[0], block_out2[0], r[0], r[1], norm
+                );
+            }
         }
         let t = std::time::Instant::now();
         let (mixed_final, _) = self.gr_read("output_hc_", &r, false)?;
@@ -682,7 +690,7 @@ impl Model {
 /// Silly marker type kept private; see ple_update.
 struct GroupedRmsRenormGuard;
 
-fn grouped_norm(x: &[f32], gamma: &[f32], groups: usize, dim: usize, eps: f32) -> Vec<f32> {
+pub(crate) fn grouped_norm(x: &[f32], gamma: &[f32], groups: usize, dim: usize, eps: f32) -> Vec<f32> {
     let mut out = vec![0f32; groups * dim];
     for g in 0..groups {
         let row = &x[g * dim..(g + 1) * dim];
@@ -695,7 +703,7 @@ fn grouped_norm(x: &[f32], gamma: &[f32], groups: usize, dim: usize, eps: f32) -
     out
 }
 
-fn rmsnorm_weighted(x: &mut [f32], gamma: &[f32], eps: f32) {
+pub(crate) fn rmsnorm_weighted(x: &mut [f32], gamma: &[f32], eps: f32) {
     let n = x.len();
     let ss: f64 = x.iter().map(|&v| (v as f64) * (v as f64)).sum();
     let inv = (1.0 / (ss / n as f64 + eps as f64).sqrt()) as f32;
@@ -704,7 +712,7 @@ fn rmsnorm_weighted(x: &mut [f32], gamma: &[f32], eps: f32) {
     }
 }
 
-fn l2_norm_row(x: &mut [f32], eps: f32) {
+pub(crate) fn l2_norm_row(x: &mut [f32], eps: f32) {
     let ss: f64 = x.iter().map(|&v| (v as f64) * (v as f64)).sum();
     let inv = (1.0 / (ss + eps as f64).sqrt()) as f32;
     for v in x.iter_mut() {
@@ -713,7 +721,7 @@ fn l2_norm_row(x: &mut [f32], eps: f32) {
 }
 
 /// NEOX partial RoPE on the first `n_rot` dims of `row`: pairs (i, i + n_rot/2).
-fn rope_neox(row: &mut [f32], n_rot: usize, pos: usize, theta: f32) {
+pub(crate) fn rope_neox(row: &mut [f32], n_rot: usize, pos: usize, theta: f32) {
     let half = n_rot / 2;
     let posf = pos as f64;
     for i in 0..half {
@@ -728,7 +736,7 @@ fn rope_neox(row: &mut [f32], n_rot: usize, pos: usize, theta: f32) {
     }
 }
 
-fn softmax_inplace(x: &mut [f32]) {
+pub(crate) fn softmax_inplace(x: &mut [f32]) {
     let mut mx = f32::NEG_INFINITY;
     for &v in x.iter() {
         if v > mx {
@@ -746,7 +754,7 @@ fn softmax_inplace(x: &mut [f32]) {
     }
 }
 
-fn gr_write(r: &mut [f32], block_out: &[f32], inject: &[f32], cfg: &ModelConfig) {
+pub(crate) fn gr_write(r: &mut [f32], block_out: &[f32], inject: &[f32], cfg: &ModelConfig) {
     let n = cfg.hidden_size;
     for c in 0..cfg.hc {
         let w = 2.0 * sigmoid(inject[c] / cfg.hc as f32);

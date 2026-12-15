@@ -1,24 +1,48 @@
 //! Plan A backend: Rust host + Level Zero (`ze_loader.dll`) + AOT kernels.
 //!
-//! T1 (A0 POC): dynamically resolves the Level Zero C functions from
-//! `ze_loader.dll` (no import lib, no oneAPI runtime), loads the offline
-//! compiled native kernel binary (`ocloc compile -device bmg_g21`), allocates
-//! USM device + pinned host memory (`zeMemAllocHost`), launches kernels,
-//! copies results back and reads device timestamps.
+//! Dynamically resolves the Level Zero C entry points from `ze_loader.dll`
+//! (no import lib, no oneAPI runtime), loads offline compiled native kernel
+//! binaries (`ocloc compile -device bmg_g21`), allocates USM device + pinned
+//! host memory (`zeMemAllocHost`), launches kernels, copies results back and
+//! reads device timestamps.
 //!
-//! Only the small subset of entry points needed so far is declared; struct
-//! layouts follow the Level Zero C API (ze_api.h).
+//! The full kernel suite lives in `kernels/prebuilt/haomana_bmg.bin`
+//! (kernels/src/haomana.cl): quantised GEMV for BF16/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS
+//! plus the T1 pipeline-check kernel. `L0Backend::launch` appends kernels to the
+//! immediate command list; host work is only needed once per batch of GEMVs.
 
 use haomana_kernels::{DeviceInfo, KernelBackend, KernelError, Result};
+
+/// A scalar kernel argument passed to `zeKernelSetArgumentValue`.
+#[derive(Clone, Copy, Debug)]
+pub enum KernelArg {
+    Ptr(u64),
+    U32(u32),
+    I32(i32),
+    F32(f32),
+    U64(u64),
+}
+
+/// Kernel names present in `haomana_bmg.bin` (all use a 64-wide workgroup).
+pub const KERNEL_NAMES: &[&str] = &[
+    "haomana_gemv_bf16",
+    "hm_gemv_bf16",
+    "hm_gemv_q8_0",
+    "hm_gemv_q4_k",
+    "hm_gemv_q5_k",
+    "hm_gemv_q6_k",
+    "hm_gemv_iq4_xs",
+];
 
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::sync::Mutex;
 
     /// Offline-compiled native binary (Xe2 / bmg_g21), see kernels/build_kernels.bat.
-    const GEMV_BIN: &[u8] = include_bytes!("../../../kernels/prebuilt/gemv_bf16_bmg.bin");
+    const KERNELS_BIN: &[u8] = include_bytes!("../../../kernels/prebuilt/haomana_bmg.bin");
 
     pub type ZeResult = u32;
     const ZE_SUCCESS: ZeResult = 0;
@@ -113,7 +137,6 @@ mod imp {
     }
     impl Default for ZeDeviceProperties {
         fn default() -> Self {
-            // all-zero is a valid starting state; stype is set by the caller
             unsafe { std::mem::zeroed() }
         }
     }
@@ -122,6 +145,23 @@ mod imp {
     type FnDriverGet = unsafe extern "system" fn(*mut u32, *mut *mut c_void) -> ZeResult;
     type FnDeviceGet = unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut c_void) -> ZeResult;
     type FnDeviceGetProps = unsafe extern "system" fn(*mut c_void, *mut ZeDeviceProperties) -> ZeResult;
+    type FnDeviceGetMemProps =
+        unsafe extern "system" fn(*mut c_void, *mut u32, *mut ZeDeviceMemoryProperties) -> ZeResult;
+    #[repr(C)]
+    pub struct ZeDeviceMemoryProperties {
+        pub stype: u32,
+        pub p_next: *mut c_void,
+        pub flags: u32,
+        pub max_clock_rate: u32,
+        pub max_bus_width: u32,
+        pub total_size: u64,
+        pub name: [u8; 256],
+    }
+    impl Default for ZeDeviceMemoryProperties {
+        fn default() -> Self {
+            unsafe { std::mem::zeroed() }
+        }
+    }
     type FnContextCreate = unsafe extern "system" fn(*mut c_void, *const ZeContextDesc, *mut *mut c_void) -> ZeResult;
     type FnCmdListCreateImmediate =
         unsafe extern "system" fn(*mut c_void, *mut c_void, *const ZeCommandQueueDesc, *mut *mut c_void) -> ZeResult;
@@ -131,6 +171,8 @@ mod imp {
         unsafe extern "system" fn(*mut c_void, *mut c_void, *const ZeGroupCount, *mut c_void, u32, *mut *mut c_void) -> ZeResult;
     type FnAppendTimestamp =
         unsafe extern "system" fn(*mut c_void, *mut u64, *mut c_void, u32, *mut *mut c_void) -> ZeResult;
+    type FnAppendBarrier =
+        unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut *mut c_void) -> ZeResult;
     type FnHostSync = unsafe extern "system" fn(*mut c_void, u64) -> ZeResult;
     type FnMemAllocDevice =
         unsafe extern "system" fn(*mut c_void, *const ZeDeviceMemAllocDesc, usize, usize, *mut c_void, *mut *mut c_void) -> ZeResult;
@@ -157,11 +199,13 @@ mod imp {
         driver_get: FnDriverGet,
         device_get: FnDeviceGet,
         device_get_props: FnDeviceGetProps,
+        device_get_mem_props: FnDeviceGetMemProps,
         context_create: FnContextCreate,
         cmdlist_create_immediate: FnCmdListCreateImmediate,
         append_mem_copy: FnAppendMemCopy,
         append_launch: FnAppendLaunch,
         append_timestamp: FnAppendTimestamp,
+        append_barrier: FnAppendBarrier,
         host_sync: FnHostSync,
         mem_alloc_device: FnMemAllocDevice,
         mem_alloc_host: FnMemAllocHost,
@@ -210,7 +254,7 @@ mod imp {
         ctx: *mut c_void,
         cmd: *mut c_void,
         module: *mut c_void,
-        kernel: *mut c_void,
+        kernels: HashMap<&'static str, *mut c_void>,
         ts_slot: Mutex<u64>,
         info: DeviceInfo,
         props: ZeDeviceProperties,
@@ -230,11 +274,13 @@ mod imp {
                     driver_get: sym(lib, b"zeDriverGet\0")?,
                     device_get: sym(lib, b"zeDeviceGet\0")?,
                     device_get_props: sym(lib, b"zeDeviceGetProperties\0")?,
+                    device_get_mem_props: sym(lib, b"zeDeviceGetMemoryProperties\0")?,
                     context_create: sym(lib, b"zeContextCreate\0")?,
                     cmdlist_create_immediate: sym(lib, b"zeCommandListCreateImmediate\0")?,
                     append_mem_copy: sym(lib, b"zeCommandListAppendMemoryCopy\0")?,
                     append_launch: sym(lib, b"zeCommandListAppendLaunchKernel\0")?,
                     append_timestamp: sym(lib, b"zeCommandListAppendWriteGlobalTimestamp\0")?,
+                    append_barrier: sym(lib, b"zeCommandListAppendBarrier\0")?,
                     host_sync: sym(lib, b"zeCommandListHostSynchronize\0")?,
                     mem_alloc_device: sym(lib, b"zeMemAllocDevice\0")?,
                     mem_alloc_host: sym(lib, b"zeMemAllocHost\0")?,
@@ -305,13 +351,13 @@ mod imp {
                     "zeCommandListCreateImmediate",
                 )?;
 
-                // Load the AOT native module (ocloc output).
+                // Load the AOT native module (ocloc output) with all kernels.
                 let mdesc = ZeModuleDesc {
                     stype: STYPE_MODULE_DESC,
                     p_next: std::ptr::null(),
                     format: MODULE_FORMAT_NATIVE,
-                    input_size: GEMV_BIN.len(),
-                    input_module: GEMV_BIN.as_ptr(),
+                    input_size: KERNELS_BIN.len(),
+                    input_module: KERNELS_BIN.as_ptr(),
                     build_flags: b"\0".as_ptr(),
                     constants: std::ptr::null(),
                 };
@@ -332,15 +378,29 @@ mod imp {
                     return Err(KernelError::Backend(msg));
                 }
 
-                let kdesc = ZeKernelDesc {
-                    stype: STYPE_KERNEL_DESC,
-                    p_next: std::ptr::null(),
-                    flags: 0,
-                    kernel_name: b"haomana_gemv_bf16\0".as_ptr(),
-                };
-                let mut kernel: *mut c_void = std::ptr::null_mut();
-                check((f.kernel_create)(module, &kdesc, &mut kernel), "zeKernelCreate(haomana_gemv_bf16)")?;
-                check((f.kernel_set_group_size)(kernel, 64, 1, 1), "zeKernelSetGroupSize")?;
+                let mut kernels: HashMap<&'static str, *mut c_void> = HashMap::new();
+                for &name in super::KERNEL_NAMES {
+                    let mut cname = name.as_bytes().to_vec();
+                    cname.push(0);
+                    let kdesc = ZeKernelDesc {
+                        stype: STYPE_KERNEL_DESC,
+                        p_next: std::ptr::null(),
+                        flags: 0,
+                        kernel_name: cname.as_ptr(),
+                    };
+                    let mut kernel: *mut c_void = std::ptr::null_mut();
+                    if let Err(e) = check((f.kernel_create)(module, &kdesc, &mut kernel), name) {
+                        for k in kernels.values() {
+                            (f.kernel_destroy)(*k);
+                        }
+                        (f.module_destroy)(module);
+                        (f.cmdlist_destroy)(cmd);
+                        (f.context_destroy)(ctx);
+                        return Err(e);
+                    }
+                    check((f.kernel_set_group_size)(kernel, 64, 1, 1), "zeKernelSetGroupSize(64)")?;
+                    kernels.insert(name, kernel);
+                }
 
                 let mut ts_ptr: *mut c_void = std::ptr::null_mut();
                 let hdesc = ZeHostMemAllocDesc {
@@ -364,11 +424,29 @@ mod imp {
                     ctx,
                     cmd,
                     module,
-                    kernel,
+                    kernels,
                     ts_slot: Mutex::new(ts_ptr as u64),
                     info,
                     props,
                 })
+            }
+        }
+
+        /// Device memory heaps (VRAM + shared system memory), as reported by Level Zero.
+        pub fn memory_properties(&self) -> Vec<(String, u64)> {
+            unsafe {
+                let mut n = 0u32;
+                if (self.f.device_get_mem_props)(self.device, &mut n, std::ptr::null_mut()) != ZE_SUCCESS || n == 0 {
+                    return Vec::new();
+                }
+                let mut v: Vec<ZeDeviceMemoryProperties> = (0..n).map(|_| ZeDeviceMemoryProperties::default()).collect();
+                for m in v.iter_mut() {
+                    m.stype = 0x10; // ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES (0x10)
+                }
+                if (self.f.device_get_mem_props)(self.device, &mut n, v.as_mut_ptr()) != ZE_SUCCESS {
+                    return Vec::new();
+                }
+                v.into_iter().take(n as usize).map(|m| (c_name(&m.name), m.total_size)).collect()
             }
         }
 
@@ -400,6 +478,15 @@ mod imp {
             Ok(p as u64)
         }
 
+        /// Append a barrier so later commands wait for all earlier ones (in particular
+        /// across compute and copy engines: raw appends may otherwise overlap).
+        pub fn append_barrier(&self) -> Result<()> {
+            check(
+                unsafe { (self.f.append_barrier)(self.cmd, std::ptr::null_mut(), 0, std::ptr::null_mut()) },
+                "zeCommandListAppendBarrier",
+            )
+        }
+
         pub fn sync_inner(&self) -> Result<()> {
             check(unsafe { (self.f.host_sync)(self.cmd, u64::MAX) }, "zeCommandListHostSynchronize")
         }
@@ -420,29 +507,98 @@ mod imp {
             )
         }
 
-        pub fn launch_gemv_async(&self, y: u64, x: u64, w: u64, n: u32, k: u32) -> Result<()> {
-            unsafe {
-                let yv = y;
-                let xv = x;
-                let wv = w;
-                check((self.f.kernel_set_arg)(self.kernel, 0, 8, &yv as *const u64 as *const c_void), "set arg 0")?;
-                check((self.f.kernel_set_arg)(self.kernel, 1, 8, &xv as *const u64 as *const c_void), "set arg 1")?;
-                check((self.f.kernel_set_arg)(self.kernel, 2, 8, &wv as *const u64 as *const c_void), "set arg 2")?;
-                check((self.f.kernel_set_arg)(self.kernel, 3, 4, &n as *const u32 as *const c_void), "set arg 3")?;
-                check((self.f.kernel_set_arg)(self.kernel, 4, 4, &k as *const u32 as *const c_void), "set arg 4")?;
-                let groups = ZeGroupCount { x: n, y: 1, z: 1 };
-                check(
+        /// Append a kernel launch (asynchronous; call `sync_inner` before reusing buffers).
+        pub fn launch(&self, name: &str, args: &[KernelArg], groups: [u32; 3]) -> Result<()> {
+            let kernel = *self
+                .kernels
+                .get(name)
+                .ok_or_else(|| KernelError::Backend(format!("unknown kernel {name}")))?;
+            for (i, &arg) in args.iter().enumerate() {
+                let r = unsafe {
+                    match arg {
+                        KernelArg::Ptr(v) => {
+                            (self.f.kernel_set_arg)(kernel, i as u32, 8, &v as *const u64 as *const c_void)
+                        }
+                        KernelArg::U32(v) => {
+                            (self.f.kernel_set_arg)(kernel, i as u32, 4, &v as *const u32 as *const c_void)
+                        }
+                        KernelArg::I32(v) => {
+                            (self.f.kernel_set_arg)(kernel, i as u32, 4, &v as *const i32 as *const c_void)
+                        }
+                        KernelArg::F32(v) => {
+                            (self.f.kernel_set_arg)(kernel, i as u32, 4, &v as *const f32 as *const c_void)
+                        }
+                        KernelArg::U64(v) => {
+                            (self.f.kernel_set_arg)(kernel, i as u32, 8, &v as *const u64 as *const c_void)
+                        }
+                    }
+                };
+                if r != ZE_SUCCESS {
+                    return Err(KernelError::Backend(format!("{name}: set arg {i} failed: 0x{r:08x}")));
+                }
+            }
+            let gc = ZeGroupCount { x: groups[0], y: groups[1], z: groups[2] };
+            check(
+                unsafe {
                     (self.f.append_launch)(
                         self.cmd,
-                        self.kernel,
-                        &groups,
+                        kernel,
+                        &gc,
                         std::ptr::null_mut(),
                         0,
                         std::ptr::null_mut(),
-                    ),
-                    "zeCommandListAppendLaunchKernel",
-                )
-            }
+                    )
+                },
+                "zeCommandListAppendLaunchKernel",
+            )
+        }
+
+        pub fn copy_h2d_async(&self, dst_device: u64, src_host: *const u8, bytes: usize) -> Result<()> {
+            check(
+                unsafe {
+                    (self.f.append_mem_copy)(
+                        self.cmd,
+                        dst_device as *mut c_void,
+                        src_host as *const c_void,
+                        bytes,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                },
+                "zeCommandListAppendMemoryCopy(h2d)",
+            )
+        }
+
+        pub fn copy_d2h_async(&self, dst_host: *mut u8, src_device: u64, bytes: usize) -> Result<()> {
+            check(
+                unsafe {
+                    (self.f.append_mem_copy)(
+                        self.cmd,
+                        dst_host as *mut c_void,
+                        src_device as *const c_void,
+                        bytes,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                },
+                "zeCommandListAppendMemoryCopy(d2h)",
+            )
+        }
+
+        pub fn launch_gemv_async(&self, y: u64, x: u64, w: u64, n: u32, k: u32) -> Result<()> {
+            self.launch(
+                "haomana_gemv_bf16",
+                &[
+                    KernelArg::Ptr(y),
+                    KernelArg::Ptr(x),
+                    KernelArg::Ptr(w),
+                    KernelArg::U32(n),
+                    KernelArg::U32(k),
+                ],
+                [n, 1, 1],
+            )
         }
     }
 
@@ -454,8 +610,8 @@ mod imp {
                         (self.f.mem_free)(self.ctx, *slot as *mut c_void);
                     }
                 }
-                if !self.kernel.is_null() {
-                    (self.f.kernel_destroy)(self.kernel);
+                for k in self.kernels.values() {
+                    (self.f.kernel_destroy)(*k);
                 }
                 if !self.module.is_null() {
                     (self.f.module_destroy)(self.module);
@@ -518,38 +674,12 @@ mod imp {
         }
 
         fn copy_h2d(&self, dst_device: u64, src_host: *const u8, bytes: usize) -> Result<()> {
-            check(
-                unsafe {
-                    (self.f.append_mem_copy)(
-                        self.cmd,
-                        dst_device as *mut c_void,
-                        src_host as *const c_void,
-                        bytes,
-                        std::ptr::null_mut(),
-                        0,
-                        std::ptr::null_mut(),
-                    )
-                },
-                "zeCommandListAppendMemoryCopy(h2d)",
-            )?;
+            self.copy_h2d_async(dst_device, src_host, bytes)?;
             self.sync_inner()
         }
 
         fn copy_d2h(&self, dst_host: *mut u8, src_device: u64, bytes: usize) -> Result<()> {
-            check(
-                unsafe {
-                    (self.f.append_mem_copy)(
-                        self.cmd,
-                        dst_host as *mut c_void,
-                        src_device as *const c_void,
-                        bytes,
-                        std::ptr::null_mut(),
-                        0,
-                        std::ptr::null_mut(),
-                    )
-                },
-                "zeCommandListAppendMemoryCopy(d2h)",
-            )?;
+            self.copy_d2h_async(dst_host, src_device, bytes)?;
             self.sync_inner()
         }
 
@@ -576,9 +706,22 @@ pub use imp::{L0Backend, ZeDeviceProperties};
 
 #[cfg(not(windows))]
 pub struct L0Backend;
+
 #[cfg(not(windows))]
 impl L0Backend {
     pub fn new() -> Result<Self> {
         Err(KernelError::Backend("Level Zero backend is Windows-only for now".into()))
+    }
+    pub fn launch(&self, _name: &str, _args: &[KernelArg], _groups: [u32; 3]) -> Result<()> {
+        Err(KernelError::Unsupported("Level Zero"))
+    }
+    pub fn copy_h2d_async(&self, _dst: u64, _src: *const u8, _bytes: usize) -> Result<()> {
+        Err(KernelError::Unsupported("Level Zero"))
+    }
+    pub fn copy_d2h_async(&self, _dst: *mut u8, _src: u64, _bytes: usize) -> Result<()> {
+        Err(KernelError::Unsupported("Level Zero"))
+    }
+    pub fn sync_inner(&self) -> Result<()> {
+        Err(KernelError::Unsupported("Level Zero"))
     }
 }

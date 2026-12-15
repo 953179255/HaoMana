@@ -2,15 +2,22 @@
 //! JSONL protocol as the reference engine binary, so haomana-server (or the
 //! Python server) can drive it unchanged.
 //!
-//!   haomana-native -m <trunk.gguf> -s <ctx> --messages-json - --chat-stream-jsonl-loop
+//!   haomana-native -m <trunk.gguf> -s <ctx> --messages-json - --chat-stream-jsonl-loop [--gpu]
 //!
 //! Events: {"type":"_ready"}, {"type":"content_delta","text":...},
 //! {"type":"reasoning_delta","text":...}, {"type":"aborted"},
 //! {"type":"final","finish_reason":"stop"|"length"}.
+//!
+//! With `--gpu` (or `HAOMANA_GPU=1`) the engine runs the Level Zero backend
+//! (`haomana-engine::gpu`); otherwise the CPU reference forward is used.
+//! Across requests the worker keeps the model state of the previous prompt and
+//! resumes from the common token prefix, so multi-turn sessions only prefill
+//! the new suffix.
 
 use haomana_engine::cpu::Model;
 use haomana_engine::Session;
 use serde_json::Value;
+use std::cell::RefCell;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -140,9 +147,9 @@ fn render_chat(msgs: &[Value], thinking: bool) -> String {
                     .unwrap_or_default();
                 s.push_str("<|im_start|>assistant\n");
                 s.push_str(OPEN_THINK);
-                s.push_str(reasoning.trim());
+                s.push_str(&reasoning);
                 s.push_str(CLOSE_THINK);
-                s.push_str(content.trim());
+                s.push_str(&content);
                 s.push_str("<|im_end|>\n");
             }
             _ => {
@@ -151,9 +158,9 @@ fn render_chat(msgs: &[Value], thinking: bool) -> String {
         }
     }
     s.push_str("<|im_start|>assistant\n");
-                s.push_str(OPEN_THINK);
+    s.push_str(OPEN_THINK);
     if effort == "off" {
-        s.push_str("</think>");
+        s.push_str(CLOSE_THINK);
     }
     s
 }
@@ -164,9 +171,59 @@ fn emit(v: Value) {
     let _ = out.flush();
 }
 
+enum Backend {
+    Cpu(Model),
+    #[cfg(windows)]
+    Gpu(haomana_engine::gpu::GpuModel),
+}
+
+impl Backend {
+    fn forward(&self, s: &mut Session, tok: i32) -> Result<Vec<f32>, String> {
+        match self {
+            Backend::Cpu(m) => m.forward_token(s, tok),
+            #[cfg(windows)]
+            Backend::Gpu(g) => g.forward_token(s, tok),
+        }
+    }
+    fn new_session(&self) -> Session {
+        match self {
+            Backend::Cpu(m) => Session::new(m),
+            #[cfg(windows)]
+            Backend::Gpu(g) => Session::new(&g.model),
+        }
+    }
+    fn tokenize(&self, text: &str) -> Vec<u32> {
+        match self {
+            Backend::Cpu(m) => m.tok.encode(text),
+            #[cfg(windows)]
+            Backend::Gpu(g) => g.model.tok.encode(text),
+        }
+    }
+    fn decode(&self, ids: &[u32]) -> String {
+        match self {
+            Backend::Cpu(m) => m.tok.decode(ids),
+            #[cfg(windows)]
+            Backend::Gpu(g) => g.model.tok.decode(ids),
+        }
+    }
+    fn is_eos(&self, id: u32) -> bool {
+        match self {
+            Backend::Cpu(m) => {
+                Some(id) == m.tok.eos_id || Some(id) == m.tok.special_id("<|im_end|>")
+            }
+            #[cfg(windows)]
+            Backend::Gpu(g) => {
+                Some(id) == g.model.tok.eos_id || Some(id) == g.model.tok.special_id("<|im_end|>")
+            }
+        }
+    }
+}
+
 struct Engine {
-    model: Model,
+    backend: Backend,
     abort_epoch: Arc<AtomicU64>,
+    /// Recurrent/KV state after the previous request (prefix cache).
+    sess: RefCell<Option<Session>>,
 }
 
 impl Engine {
@@ -182,27 +239,43 @@ impl Engine {
         let temp = req.get("temperature").and_then(Value::as_f64).unwrap_or(0.7) as f32;
 
         let prompt = render_chat(&msgs, thinking);
-        let ids = self.model.tok.encode(&prompt);
+        let ids: Vec<i32> = self.backend.tokenize(&prompt).into_iter().map(|v| v as i32).collect();
         let t0 = Instant::now();
-        let mut sess = Session::new(&self.model);
+
+        // Prefix reuse: if the new prompt extends the cached token history exactly,
+        // resume from the stored state and only forward the suffix.
+        let mut cached = self.sess.borrow_mut();
+        let mut reuse = 0usize;
+        if let Some(sess) = cached.as_ref() {
+            let m = ids.len().min(sess.tokens.len());
+            if m > 0 && sess.tokens[..m] == ids[..m] && m == sess.tokens.len() {
+                reuse = m;
+            }
+        }
+        if reuse == 0 {
+            *cached = Some(self.backend.new_session());
+        }
+        let sess = cached.as_mut().unwrap();
         let mut logits = Vec::new();
-        for (i, &id) in ids.iter().enumerate() {
+        for (i, &id) in ids[reuse..].iter().enumerate() {
             if self.abort_epoch.load(Ordering::SeqCst) != start_epoch {
                 emit(serde_json::json!({"type": "aborted"}));
                 return;
             }
-            match self.model.forward_token(&mut sess, id as i32) {
+            match self.backend.forward(sess, id) {
                 Ok(l) => logits = l,
                 Err(e) => {
                     eprintln!("[native] prefill error: {e}");
+                    *cached = None;
                     emit(serde_json::json!({"type": "final", "finish_reason": "error"}));
                     return;
                 }
             }
-            if i == ids.len() - 1 {
+            if reuse + i == ids.len() - 1 {
                 eprintln!(
-                    "[native] prompt {} tokens prefill {:.2}s pos={}",
+                    "[native] prompt {} tokens (reused {reuse}, prefilled {}) {:.2}s pos={}",
                     ids.len(),
+                    ids.len() - reuse,
                     t0.elapsed().as_secs_f32(),
                     sess.pos
                 );
@@ -218,12 +291,12 @@ impl Engine {
                 return;
             }
             let id = sample(&logits, temp, &mut rng);
-            if Some(id) == self.model.tok.eos_id || Some(id) == self.model.tok.special_id("<|im_end|>") {
+            if self.backend.is_eos(id) {
                 finish = "stop";
                 break;
             }
             produced.push(id);
-            let full = self.model.tok.decode(&produced);
+            let full = self.backend.decode(&produced);
             if full.len() > emitted {
                 let delta = &full[emitted..];
                 emit(serde_json::json!({"type": "content_delta", "text": delta}));
@@ -237,10 +310,11 @@ impl Engine {
                 emit(serde_json::json!({"type": "aborted"}));
                 return;
             }
-            match self.model.forward_token(&mut sess, id as i32) {
+            match self.backend.forward(sess, id as i32) {
                 Ok(l) => logits = l,
                 Err(e) => {
                     eprintln!("[native] decode error: {e}");
+                    *cached = None;
                     finish = "error";
                     break;
                 }
@@ -260,6 +334,7 @@ fn main() {
     let mut model_path = String::new();
     let mut loop_mode = false;
     let mut jsonl = false;
+    let mut gpu_flag = false;
     let mut i = 0;
     while i < argv.len() {
         let a = argv[i].as_str();
@@ -282,6 +357,7 @@ fn main() {
             }
             "--chat-stream-jsonl-loop" => loop_mode = true,
             "--chat-stream-jsonl" => jsonl = true,
+            "--gpu" => gpu_flag = true,
             "--mtp" | "--stream" | "--no-stream" => {}
             "-s" | "--max-seq" | "--max-new-tokens" => {
                 let _ = next_val(&mut i);
@@ -299,31 +375,48 @@ fn main() {
     }
     let trunk = find_trunk(Path::new(&model_path));
     let ple = find_ple(&trunk);
+    let want_gpu = gpu_flag
+        || std::env::var("HAOMANA_GPU")
+            .map(|v| !matches!(v.as_str(), "0" | "false" | "off" | ""))
+            .unwrap_or(false);
     eprintln!(
-        "[native] trunk={} ple={:?}",
+        "[native] trunk={} ple={:?} backend={}",
         trunk.display(),
-        ple.as_ref().map(|p| p.display().to_string())
+        ple.as_ref().map(|p| p.display().to_string()),
+        if want_gpu { "gpu" } else { "cpu" }
     );
     let t0 = Instant::now();
-    let model = match Model::load(&trunk, ple.as_deref()) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("[native] load failed: {e}");
+    let backend = if want_gpu {
+        #[cfg(windows)]
+        {
+            match haomana_engine::gpu::GpuModel::load(&trunk, ple.as_deref()) {
+                Ok(g) => Backend::Gpu(g),
+                Err(e) => {
+                    eprintln!("[native] gpu load failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("[native] gpu backend unavailable on this platform");
             std::process::exit(1);
+        }
+    } else {
+        match Model::load(&trunk, ple.as_deref()) {
+            Ok(m) => Backend::Cpu(m),
+            Err(e) => {
+                eprintln!("[native] load failed: {e}");
+                std::process::exit(1);
+            }
         }
     };
     eprintln!("[native] loaded in {:.2}s", t0.elapsed().as_secs_f32());
 
     let abort_epoch = Arc::new(AtomicU64::new(0));
     if loop_mode || jsonl {
-        // Both modes stream one JSONL request per stdin line; loop mode keeps the
-        // process resident and emits `_ready` for the server's readiness gate.
-        if loop_mode {
-            emit(serde_json::json!({"type": "_ready"}));
-        } else {
-            emit(serde_json::json!({"type": "_ready"}));
-        }
-        let engine = Arc::new(Engine { model, abort_epoch: abort_epoch.clone() });
+        emit(serde_json::json!({"type": "_ready"}));
+        let engine = Arc::new(Engine { backend, abort_epoch: abort_epoch.clone(), sess: RefCell::new(None) });
         let (tx, rx) = mpsc::channel::<Value>();
         let ae = abort_epoch.clone();
         std::thread::spawn(move || {
@@ -347,13 +440,11 @@ fn main() {
         for req in rx {
             engine.handle(&req);
         }
-        // one-shot jsonl: a single request without newline may still arrive via a
-        // closed stdin; handled by the same reader above (lines yields it at EOF).
     } else {
         let mut buf = String::new();
         let _ = std::io::stdin().read_to_string(&mut buf);
         if let Ok(req) = serde_json::from_str::<Value>(&buf) {
-            let engine = Engine { model, abort_epoch };
+            let engine = Engine { backend, abort_epoch, sess: RefCell::new(None) };
             engine.handle(&req);
         }
     }

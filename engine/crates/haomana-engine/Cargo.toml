@@ -7,5 +7,6 @@ license.workspace = true
 [dependencies]
 haomana-gguf = { path = "../haomana-gguf" }
 haomana-kernels = { path = "../haomana-kernels" }
+haomana-kernels-l0 = { path = "../haomana-kernels-l0" }
 rayon = "1"
 serde_json = "1"

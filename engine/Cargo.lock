@@ -175,6 +175,7 @@ version = "0.1.0"
 dependencies = [
  "haomana-gguf",
  "haomana-kernels",
+ "haomana-kernels-l0",
  "rayon",
  "serde_json",
 ]

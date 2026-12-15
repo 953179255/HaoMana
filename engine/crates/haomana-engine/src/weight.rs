@@ -54,6 +54,17 @@ impl<'a> Weight<'a> {
     }
 
     #[inline]
+    pub fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    /// Contiguous byte slice covering rows `[start_row, start_row + count)`.
+    pub fn rows_bytes(&self, start_row: usize, count: usize) -> &'a [u8] {
+        assert!(start_row + count <= self.nrows);
+        &self.data[start_row * self.row_bytes..(start_row + count) * self.row_bytes]
+    }
+
+    #[inline]
     pub fn row_slice(&self, row: usize) -> &'a [u8] {
         &self.data[row * self.row_bytes..(row + 1) * self.row_bytes]
     }
