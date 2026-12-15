@@ -153,6 +153,120 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
 新增后缀（20 轮会话里每轮 prefill 约 18–30 token）。若助手回复重新分词后与缓存不一致则
 自动回退全量重算。
 
+
+## GPU 引擎性能优化 P0–P3（2026-12-16，按 `docs/GPU引擎性能优化实施方案-P0-P3.md` 实施）
+
+**P0 显存预算动态化 + 埋点**
+- 新增 `engine/crates/haomana-engine/src/vram.rs`：手写 COM vtable 调 `CreateDXGIFactory1` →
+  `IDXGIAdapter1::GetDesc1`（挑 Intel 适配器）→ `IDXGIAdapter3::QueryVideoMemoryInfo`
+  （注意 vtable 里 `QueryVideoMemoryInfo` 在索引 14，前面有 2 个内容保护方法）取 `Budget/CurrentUsage`，
+  `budget = min(Budget - CurrentUsage - 384 MiB, 7200 MiB)`；`HAOMANA_VRAM_BUDGET_MB` 覆盖；
+  失败回退默认 6500 MiB（日志追加预算来源 env/dxgi/default）。实测本机空闲时 DXGI 预算 7200 MiB
+  → 3072 槽；`head` 段保持 ≤2 ms。
+- `GpuModel::load_with_ctx(trunk, ple, max_ctx)`：QSA KV/raw/pooled/logits/ids/pinned_scores 全部按
+  实际 `max_ctx`（钳制 256..65536）分配；`load()` 仍用 8192。`haomana-native` 解析 `-s/--max-seq`
+  （原先丢弃）传给 `load_with_ctx`，服务端 `-s ctx` 直接生效。
+- `HAOMANA_STATS=1`：`PerfCounters` 汇总每 token 的命中/未命中、miss 字节、staging 拷贝 ns、
+  H2D 入队 ns、CPU 专家 ns、launch/barrier 数、设备分段时间戳；`gpu_gen` 结束与
+  `haomana-native` 每请求结束向 stderr 打印一行 `[gpu-stats] {...}`；`HAOMANA_STATS_VERBOSE=1`
+  每 token 一行 `[gpu-stats-t]`。关闭时无输出、无计时开销。
+
+**P1 GEMV v2 + 批处理融合**
+- `haomana.cl` 新增 6 个 v2 GEMV（`hm_gemv_{bf16,q8_0,q4_k,q5_k,q6_k,iq4_xs}_v2`）：1 warp/输出行、
+  256 线程 workgroup 处理最多 32 行（4 批×8 行，按 `gridDim*8` 跨步，小 N 保持并行度），激活 x
+  按 2048 元素 tile 缓存在 local memory；Q8_0（34B 块）/Q6_K（210B 块）/IQ4_XS 行先以 16B 对齐
+  合并 load 暂存 local 再解码；`flags` bit0 = 输出融合 bf16 舍入（GDN out_proj、QSA o_proj 用它
+  省掉 `hm_bf16_round`），bit1 = 融合 `bf16(silu(v*aux))`（GR down）。`HAOMANA_GEMV_V1=1` 回退 v1；
+  N<64 的小矩阵（hc inject N=4、alpha/beta N=32）自动走 v1（延迟更低）。
+- P1.2 融合：`hm_gemv_batch`（每层静态描述符，`grid.y` = 描述符下标；GDN qkv+z+alpha+beta、
+  QSA q/k/v/iq/ik、GR down+inject、MoE router+shared gate/up 各 1 次 launch；QSA K/V/raw 用
+  `y_pos_stride*pos` 直写缓存槽）、`hm_moe_gu_routed_v2`（topk 专家 gate/up 一次 launch，
+  IQ4_XS 暂存 local）、`hm_moe_down_routed_v2`（路由 down Q4_K 4 行/warp×8 lane/行 + 共享 down
+  Q8_0 一次 launch）、`hm_moe_act_all`（路由/共享 SiLU*up + dot_gate 一次）、`hm_moe_combine_v2`、
+  `hm_gr_norm_w`（把上一次 GR 写回 r 融合进下一次读的 norm）、`hm_gdn_conv_gate`、
+  `hm_gdn_step3`（256 线程/v-head，内联 q/k L2 归一，去掉独立 l2 内核）、`hm_qsa_norm_rope_m`
+  （K/Q/IQ norm+RoPE、pos0 dead key、indexer 块池化一次 launch）。
+- 实测 launch/barrier：2313/963 → **约 690/734 每 token**（目标 ≤600/≤700 接近；barrier 达标）。
+
+**P2 CPU 专家 + 选择性入缓存**
+- 新增 `engine/crates/haomana-engine/src/cpu_gemv.rs`：手写 AVX2+FMA intrinsics（`is_x86_feature_detected!`
+  运行时检测 + 标量回退）实现 IQ4_XS / Q4_K 行点积与 GEMV；单测与 `dequant_row`+dot 参考对比
+  rel < 1e-5（PASS）。
+- `moe_layer_dev`：wave1 后一次同步同时取 router logits 与 `mixed` 副本；命中专家（h 个）按
+  `[gate(h)|up(h)]` 压缩布局由 GPU 算，未命中专家用 rayon 一次并行覆盖全部 miss 行
+  （gate/up 并行 → act 串行/并行 → down 并行 → 加权求和 partial）在 host 算，与 GPU 计算重叠，
+  `hm_moe_combine_v2` 合并共享+命中+CPU partial。`HAOMANA_CPU_EXPERT=0` 回退旧 streaming 路径
+  （warmup 与回退共用 `resolve_experts_stream`）。
+- 缓存准入：`heat[layer][e]`（u16，每 32 token 衰减 `>>=1`）；仅当 `heat >= HAOMANA_CACHE_ADMIT`
+  （默认 2）、每 token 准入预算 `HAOMANA_CACHE_ADMIT_MAX`（**默认 64**；方案基线 16，实测 40 token
+  平均命中率 16→26.6%、64→65.3%，稳态 64 下 ~87–90%）、有可驱逐槽位时才换入；准入专家本 token
+  仍走 CPU，token 末尾（head 之后、最终 sync 之前，先加 barrier）统一 mmap→pinned 并行拷贝 +
+  H2D 填充。
+
+**P3 路由 trace + 离线模拟**
+- `HAOMANA_ROUTE_TRACE=<path>`：每个 token 每层把 topk 个专家 id（u8，路由顺序）写入文件
+  （40×8=320 B/token，CPU 侧零 GPU 开销）。
+- `engine/tools/route_sim.py`：回放 trace 对比 clock LRU（原 streaming）、全局/按层 LRU、
+  P2 heat 准入、按层配额+热度钉住（pin_ratio 0.1–0.4、decay 0.95–0.99、重排 64/256）等策略，
+  输出 hit_rate / miss/token / evictions per 1k / admits per token。
+  520 token（temp 0.7）trace 结果（skip 32 预热）：streaming 86.27%/44.0 miss/tok/37.7k evict；
+  lru_global 89.74%/32.8/26.6k；P2 heat_admit(thr=2,budget=64) 84.56%/49.4/**11.5k** evict/
+  17.6 admit（H2D 减少 2.5 倍）；按层配额+钉住最好 85.37%（pin 0.4）仅 +0.8pt 且 admit 28.9/tok，
+  收益不足以抵消复杂度 → 保持 P2 准入策略不启用钉住。真机同 trace `HAOMANA_STATS` 命中率
+  87.17% vs 模拟 84.74%（差值来自 warmup 预热 token 已填充缓存）。
+
+**新增环境变量**：`HAOMANA_VRAM_BUDGET_MB`、`HAOMANA_STATS`、`HAOMANA_STATS_VERBOSE`、
+`HAOMANA_GEMV_V1`、`HAOMANA_CPU_EXPERT`、`HAOMANA_CACHE_ADMIT`、`HAOMANA_CACHE_ADMIT_MAX`、
+`HAOMANA_ROUTE_TRACE`、`HAOMANA_DXGI_DEBUG`（DXGI 查询调试打印）。
+
+**实测（B570 10 GB，release，固定 prompt `9419,11,353,2688` greedy）**：
+| 指标 | 基线（P0 前） | +P0 | +P1.1 | +P1.2/step3 | +P2/P3（稳态） |
+|---|---|---|---|---|---|
+| token_ms（7 token 平均） | 88.9 | 88.9 | 81.5 | 70.3→(73) | **~39–45**（80 token 稳态 39–44；523 token 平均 44.7） |
+| dense 段（gr1+gdn+qsa+grw+gr2+grw2） | 30.8 | 30.8 | 21.0 | 17.4 | 17.9–18.8 |
+| 分段 gr1 / gdn / qsa / gr2 / moe / head (ms) | 7.35/11.51/3.76/6.99/52.1/4.60 | 同左 | 4.69/8.73/2.05/4.26/57.3/1.95 | 4.70/6.03/2.12/4.44/50.0/1.92 | 4.8–4.9/6.0–6.5/2.1–2.7/4.5/15–19/1.9 |
+| launches / barriers per token | 2353.6 / 1003.1 | 2353.6 / 1003.1 | 2313.6 / 963.1 | 699.7 / 733.1 | 691 / 734 |
+| 专家缓存命中率（稳态） | 60%（短测） | 60% | 60% | 60% | **87–90%**（523 token 全程 87.2%） |
+| staging ms / H2D ms（稳态） | 22.8 / 1.28 | 22.8 / 1.28 | 26.8 / 1.2 | 21.1 / 1.18 | **1.5–2.5 / 0.1–0.2**（准入填充期 10ms/109MB） |
+| cpu_ms（稳态） | — | — | — | — | ~0.6–1.1 ms/层按 miss 数（1 miss≈0.08 ms） |
+
+**GEMV 微基准（`gemv_bench`，20 次中位，真实 GGUF 张量）**：
+| 形状 | v1 ms / GB/s | v2 ms / GB/s | rel_l2 |
+|---|---|---|---|
+| Q6_K head 248320×2048 | 4.56 / 91.5 | **1.82 / 229** | 2.7e-7 |
+| Q5_K 8192×2048 (gdn qkv) | 0.076 / 153 | **0.057–0.060 / 192–202** | 3.2e-7 |
+| Q8_0 8192×2048 (q_proj) | 0.198 / 90 | **0.080–0.088 / 203–224** | 3.1e-7 |
+| Q8_0 256×8192 (hc down) | 0.034 / 65 | 0.024 / 94 | 6.7e-7 |
+| Q8_0 8192×256 (hc up) | 0.035 / 63 | 0.029 / 76 | 1.7e-7 |
+| BF16 512×2048 (indexer q) | 0.011 / 196 | 0.010 / 210 | 3.3e-7 |
+| IQ4_XS 512×2048 (expert) | 0.014 / 40 | 0.013 / 43 | 3.0e-7 |
+| Q4_K 2048×512 (expert) | 0.017 / 34 | 0.016 / 37 | 1.7e-7 |
+| 小 N=4/32 Q8_0 | 0.011 / 0.007 | 0.020 / 0.011（自动回退 v1） | — |
+| Q6_K 256×8192 | 0.109 | 0.049 | 1.5e-7 |
+- `gpu_kernels_check` 6 格式 v1+v2 全 PASS（rel_l2 ≤ 4.2e-7）；`batch_check` 6 格式 + flags
+  bit0/bit1 + y_pos_stride + 多描述符（含 QSA 5 描述符）全 PASS；`cargo test --workspace --release`
+  全 PASS（含 cpu_gemv 2 项）。
+
+**验收脚本（Rust 服务 + `HAOMANA_GPU=1`，release）**：
+- `smoke_api.py` **PASS**（warm TTFT 994 ms，32 块，块间隔中位 32.2 ms）。
+- `test_crash_recovery.py` **PASS**（杀引擎后 991 ms 收到错误帧且先于 [DONE] → resident=False →
+  restarts 1→2，重启后 3.5 s 答「收到」）。
+- `test_session.py --rounds 20` **PASS**（20 轮 TTFT 1.54–1.82 s < 12 s，取消后 1.13 s 返回「收到」，
+  resident 保持）。
+
+**实现坑记录**：
+- 在当前驱动/ocloc 下，**从设备端结构体读出的 ulong 直接转成写入指针**（`(float*)d.y`）会在部分
+  USM 设备分配上触发 device lost（`0x70000001`）；同一地址作为 kernel 参数传入或用于读都正常。
+  `hm_gemv_batch` 因此把 y 指针作为 8 个 kernel 参数传入，结构体只保留元数据与读指针。
+- `half` 在 OpenCL 内核里是保留字（`hm_gdn_step3`/`hm_gemv_q6_k_v2` 变量已改名）。
+- IQ4_XS 的 KVALUES 表用 `__constant` 动态下标会串行化，改为 local memory 表（`hm_kv4f` 拷到
+  `__local float kv[16]`）。
+- Q8_0/Q6_K/IQ4_XS 行暂存 local 用对齐 16B load，行长度均为 16 的倍数（K=256 的 Q6_K 210B 块
+  走字节拷贝分支）。
+- P2 CPU 归约顺序与参考 `moe_layer` 有差异（partial 按 miss 顺序加权求和后再与 GPU 和合并，
+  参考按 sel 顺序逐项加）；对拍 baseline logits max_abs 0.477、argmax/top-8 一致、4 token greedy
+  序列一致（baseline 与 CPU oracle 本身 max_abs 0.805）。
+
 ## 已知限制 / 下一步
 
 - QSA 设备 KV/raw 缓存固定按 8192 token 分配（与服务默认 `--ctx 8192` 匹配）；更长的上下文

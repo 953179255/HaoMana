@@ -8,6 +8,7 @@
 //! it can serve the model by itself (slowly).
 
 pub mod cpu;
+pub mod cpu_gemv;
 #[cfg(windows)]
 pub mod gpu;
 pub mod weight;

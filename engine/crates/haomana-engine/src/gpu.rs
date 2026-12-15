@@ -13,6 +13,7 @@
 //! with clock eviction; misses stream through a pinned staging buffer.
 
 use crate::cpu::{self, Model, Session};
+use crate::cpu_gemv;
 use crate::weight::{round_bf16, round_bf16_inplace, Weight};
 use haomana_gguf::{dequant, Gguf};
 use haomana_kernels::KernelBackend;
@@ -20,6 +21,7 @@ use haomana_kernels_l0::{KernelArg, L0Backend};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::io::Write;
 use std::time::Instant;
 
 const WG: usize = 64;
@@ -119,6 +121,76 @@ struct MoeW {
     gate: DevWeight,
     up: DevWeight,
     down: DevWeight,
+}
+
+/// P1.2 batch GEMV descriptor (must match `HmBatchDesc` in haomana.cl: 64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BatchDesc {
+    y: u64,
+    x: u64,
+    w: u64,
+    k: u32,
+    n: u32,
+    row_bytes: u32,
+    ty: u32,
+    row_start: u32,
+    flags: u32,
+    aux: u32,
+    y_pos_stride: u32,
+    pad: u32,
+}
+
+fn desc_of(w: &DevWeight, x: u64, y: u64, flags: u32, aux: f32, y_pos_stride: u32) -> BatchDesc {
+    BatchDesc {
+        y,
+        x,
+        w: w.ptr,
+        k: w.k as u32,
+        n: w.n as u32,
+        row_bytes: w.row_bytes as u32,
+        ty: w.ty,
+        row_start: 0,
+        flags,
+        aux: aux.to_bits(),
+        y_pos_stride,
+        pad: 0,
+    }
+}
+
+fn upload_descs(be: &L0Backend, descs: &[BatchDesc]) -> Result<u64, String> {
+    let bytes = descs.len() * std::mem::size_of::<BatchDesc>();
+    let ptr = be.alloc_device(bytes).map_err(|e| format!("alloc batch descs: {e}"))?;
+    be.copy_h2d(ptr, descs.as_ptr() as *const u8, bytes)
+        .map_err(|e| format!("h2d batch descs: {e}"))?;
+    Ok(ptr)
+}
+
+#[derive(Clone, Copy)]
+struct BatchRef {
+    desc_buf: u64,
+    ndesc: u32,
+    max_n: usize,
+    ys: [u64; 8],
+}
+
+impl BatchRef {
+    fn new(desc_buf: u64, max_n: usize, ys: &[u64]) -> Self {
+        let mut a = [0u64; 8];
+        for (i, &y) in ys.iter().enumerate() {
+            a[i] = y;
+        }
+        BatchRef { desc_buf, ndesc: ys.len() as u32, max_n, ys: a }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LayerBatches {
+    gr_attn: BatchRef,
+    gr_ffn: BatchRef,
+    gdn: Option<BatchRef>,
+    qsa: Option<BatchRef>,
+    moe1: BatchRef,
 }
 
 /// Device-side GDN layer: small host-side parameters plus persistent state.
@@ -227,18 +299,34 @@ struct Ws {
     qsa_scores: u64,   // [max_bid + 1] indexer block scores (+ dead key)
     qsa_logits: u64,   // [nh, max_ctx] attention score scratch
     qsa_ids: u64,      // [max_ctx] selected indexer cell ids (u32)
+    bases: u64,        // [topk] device pointers of selected experts (u64)
+    cpu_partial: u64,  // [n] weighted sum of CPU-computed (non-resident) experts
 }
 
-fn kernel_for(ty: u32) -> Result<&'static str, String> {
-    match ty {
-        30 => Ok("hm_gemv_bf16"),
-        8 => Ok("hm_gemv_q8_0"),
-        12 => Ok("hm_gemv_q4_k"),
-        13 => Ok("hm_gemv_q5_k"),
-        14 => Ok("hm_gemv_q6_k"),
-        23 => Ok("hm_gemv_iq4_xs"),
-        other => Err(format!("no GPU GEMV kernel for ggml type {other}")),
+fn kernel_for(ty: u32, v2: bool) -> Result<&'static str, String> {
+    match (ty, v2) {
+        (30, false) => Ok("hm_gemv_bf16"),
+        (8, false) => Ok("hm_gemv_q8_0"),
+        (12, false) => Ok("hm_gemv_q4_k"),
+        (13, false) => Ok("hm_gemv_q5_k"),
+        (14, false) => Ok("hm_gemv_q6_k"),
+        (23, false) => Ok("hm_gemv_iq4_xs"),
+        (30, true) => Ok("hm_gemv_bf16_v2"),
+        (8, true) => Ok("hm_gemv_q8_0_v2"),
+        (12, true) => Ok("hm_gemv_q4_k_v2"),
+        (13, true) => Ok("hm_gemv_q5_k_v2"),
+        (14, true) => Ok("hm_gemv_q6_k_v2"),
+        (23, true) => Ok("hm_gemv_iq4_xs_v2"),
+        (other, _) => Err(format!("no GPU GEMV kernel for ggml type {other}")),
     }
+}
+
+/// Grid size for the v2 GEMV kernels (8 rows/warp-team, up to 4 batches per
+/// workgroup strided by gridDim*8; keep >=144 workgroups when N allows).
+#[inline]
+pub fn v2_grid(n: usize) -> u32 {
+    let n = n as u32;
+    n.div_ceil(8).max(1).min(n.div_ceil(32).max(144))
 }
 
 fn f32_to_bf16_u16(v: f32) -> u16 {
@@ -306,6 +394,9 @@ pub struct GpuModel {
     pub model: Model,
     be: L0Backend,
     layers: Vec<LayerW>,
+    batches: Vec<LayerBatches>,
+    batch_gr_out: BatchRef,
+    batch_ple: Option<BatchRef>,
     qsa_devs: Vec<Option<QsaDev>>,
     rope_inv: u64, // [n_rot/2] f64 RoPE inverse frequencies
     expert_info: Vec<ExpertInfo>,
@@ -317,6 +408,8 @@ pub struct GpuModel {
     // activation / state workspace for the device pipeline
     ws: Ws,
     pinned_router: u64,
+    pinned_bases: u64,
+    pinned_cpu_partial: u64,
     pinned_mixed: u64,
     pinned_r: u64,
     pinned_logits: u64,
@@ -338,7 +431,17 @@ pub struct GpuModel {
     state_tag: u64,
     quiet: Cell<bool>,
     qsa_max_ctx: usize,
+    gemv_v1: bool,
     perf: PerfCounters,
+    // P2: CPU expert path + selective cache admission
+    cpu_expert: bool,
+    admit_threshold: u16,
+    admit_max: usize,
+    admit_left: Cell<usize>,
+    heat: RefCell<Vec<Vec<u16>>>,
+    token_count: Cell<u64>,
+    pending_staging: RefCell<Vec<(u32, u32, u32)>>,
+    route_trace: RefCell<Option<std::fs::File>>,
 }
 
 impl GpuModel {
@@ -585,8 +688,28 @@ impl GpuModel {
         }
 
         let topk = cfg.n_expert_used;
+        let env_flag = |name: &str, default: bool| -> bool {
+            std::env::var(name)
+                .map(|v| !matches!(v.trim(), "0" | "false" | "off" | ""))
+                .unwrap_or(default)
+        };
+        let cpu_expert = env_flag("HAOMANA_CPU_EXPERT", true);
+        let admit_threshold = std::env::var("HAOMANA_CACHE_ADMIT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or(2);
+        // Default 64 (plan baseline 16): with 40 layers x 8 experts = 320
+        // selections per token, a 16/token budget needs ~192 tokens to fill the
+        // 3072-slot cache; measured 40-token ablation: 16 -> 26.6% hit,
+        // 64 -> 65.3% (warmup included) and ~90% steady state.
+        let admit_max = std::env::var("HAOMANA_CACHE_ADMIT_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(64)
+            .max(1);
         let slot_bytes = expert_info[0].gate_bytes + expert_info[0].up_bytes + expert_info[0].down_bytes;
-        let pinned_exp_bytes = topk * slot_bytes;
+        let pinned_slots = topk.max(admit_max);
+        let pinned_exp_bytes = pinned_slots * slot_bytes;
         let pinned_exp = be.alloc_host_pinned(pinned_exp_bytes).map_err(|e| format!("alloc pinned experts: {e}"))?;
 
         // Device activation workspace.
@@ -648,8 +771,12 @@ impl GpuModel {
             qsa_scores: f32buf(max_bid + 2, "qsa_scores")?,
             qsa_logits: f32buf(nh * max_ctx, "qsa_logits")?,
             qsa_ids: f32buf(max_ctx, "qsa_ids")?,
+            bases: be.alloc_device(topk * 8).map_err(|e| format!("alloc ws bases: {e}"))?,
+            cpu_partial: f32buf(n, "cpu_partial")?,
         };
         let pinned_router = be.alloc_host_pinned(cfg.n_expert * 4).map_err(|e| format!("alloc pinned_router: {e}"))?;
+        let pinned_bases = be.alloc_host_pinned(topk * 8).map_err(|e| format!("alloc pinned_bases: {e}"))?;
+        let pinned_cpu_partial = be.alloc_host_pinned(n * 4).map_err(|e| format!("alloc pinned_cpu_partial: {e}"))?;
         let pinned_mixed = be.alloc_host_pinned(n * 4).map_err(|e| format!("alloc pinned_mixed: {e}"))?;
         let pinned_r = be.alloc_host_pinned(hc_dim * 4).map_err(|e| format!("alloc pinned_r: {e}"))?;
         let pinned_logits = be.alloc_host_pinned(cfg.vocab_size * 4).map_err(|e| format!("alloc pinned_logits: {e}"))?;
@@ -657,6 +784,81 @@ impl GpuModel {
         let pinned_scores = be
             .alloc_host_pinned((max_bid + 2) * 4)
             .map_err(|e| format!("alloc pinned_scores: {e}"))?;
+
+        // P1.2 batch descriptors (static per layer; QSA K/V/raw use y_pos_stride*pos).
+        // y pointers are also kept host-side: the kernel receives them as pointer
+        // arguments (see hm_gemv_batch).
+        let mk_batch = |descs: &[BatchDesc], max_n: usize| -> Result<BatchRef, String> {
+            let buf = upload_descs(&be, descs)?;
+            let ys: Vec<u64> = descs.iter().map(|d| d.y).collect();
+            Ok(BatchRef::new(buf, max_n, &ys))
+        };
+        let mut batches: Vec<LayerBatches> = Vec::with_capacity(cfg.n_layer);
+        for layer in 0..cfg.n_layer {
+            let lw = &layers[layer];
+            let inv_hc = 1.0f32 / cfg.hc as f32;
+            let gr_attn = mk_batch(
+                &[
+                    desc_of(&lw.hc_attn_down, ws.xq, ws.lo, 2, inv_hc, 0),
+                    desc_of(&lw.hc_attn_inject, ws.xq, ws.inject, 1, 0.0, 0),
+                ],
+                256,
+            )?;
+            let gr_ffn = mk_batch(
+                &[
+                    desc_of(&lw.hc_ffn_down, ws.xq, ws.lo, 2, inv_hc, 0),
+                    desc_of(&lw.hc_ffn_inject, ws.xq, ws.inject, 1, 0.0, 0),
+                ],
+                256,
+            )?;
+            let gdn = match lw.attn {
+                AttnW::Gdn { qkv, gate, out: _, alpha, beta } => Some(mk_batch(
+                    &[
+                        desc_of(&qkv, ws.mixed, ws.qkv, 0, 0.0, 0),
+                        desc_of(&gate, ws.mixed, ws.z, 0, 0.0, 0),
+                        desc_of(&alpha, ws.mixed, ws.alpha, 0, 0.0, 0),
+                        desc_of(&beta, ws.mixed, ws.beta_raw, 0, 0.0, 0),
+                    ],
+                    8192,
+                )?),
+                _ => None,
+            };
+            let qsa = match (lw.attn, qsa_devs[layer]) {
+                (AttnW::Qsa { q, k, v, o: _, iq, ik }, Some(qd)) => Some(mk_batch(
+                    &[
+                        desc_of(&q, ws.mixed, ws.qsa_qfull, 0, 0.0, 0),
+                        desc_of(&k, ws.mixed, qd.k_cache, 0, 0.0, (nkv * hd * 4) as u32),
+                        desc_of(&v, ws.mixed, qd.v_cache, 0, 0.0, (nkv * hd * 4) as u32),
+                        desc_of(&iq, ws.mixed, ws.qsa_iq, 0, 0.0, 0),
+                        desc_of(&ik, ws.mixed, qd.raw_cache, 0, 0.0, (idim * 4) as u32),
+                    ],
+                    8192,
+                )?),
+                _ => None,
+            };
+            let gu_sg = ws.gu + ((2 * topk) * ff) as u64 * 4;
+            let gu_su = ws.gu + ((2 * topk + 1) * ff) as u64 * 4;
+            let moe1 = mk_batch(
+                &[
+                    desc_of(&lw.moe.router, ws.mixed, ws.router, 0, 0.0, 0),
+                    desc_of(&lw.moe.gate, ws.mixed, gu_sg, 0, 0.0, 0),
+                    desc_of(&lw.moe.up, ws.mixed, gu_su, 0, 0.0, 0),
+                ],
+                512,
+            )?;
+            batches.push(LayerBatches { gr_attn, gr_ffn, gdn, qsa, moe1 });
+        }
+        let batch_gr_out = mk_batch(&[desc_of(&out_hc_down, ws.xq, ws.lo, 2, 1.0f32 / cfg.hc as f32, 0)], 256)?;
+        let batch_ple = match &ple {
+            Some(p) => Some(mk_batch(
+                &[
+                    desc_of(&p.key, ws.ple_emb, ws.ple_key, 0, 0.0, 0),
+                    desc_of(&p.value, ws.ple_emb, ws.ple_value, 0, 0.0, 0),
+                ],
+                8192,
+            )?),
+            None => None,
+        };
 
         // Expert VRAM cache: keep the total resident working set (~8.9 GiB with
         // 4352 slots) inside the WDDM residency budget; past ~9 GiB the driver
@@ -704,10 +906,17 @@ impl GpuModel {
             max_ctx,
             t0.elapsed().as_secs_f32()
         );
+        eprintln!(
+            "[gpu] expert path: cpu_expert={} admit_threshold={} admit_max={} pinned_slots={}",
+            cpu_expert, admit_threshold, admit_max, pinned_slots
+        );
         let m = GpuModel {
             model,
             be,
             layers,
+            batches,
+            batch_gr_out,
+            batch_ple,
             qsa_devs,
             rope_inv,
             expert_info,
@@ -718,6 +927,8 @@ impl GpuModel {
             ple,
             ws,
             pinned_router,
+            pinned_bases,
+            pinned_cpu_partial,
             pinned_mixed,
             pinned_r,
             pinned_logits,
@@ -738,6 +949,29 @@ impl GpuModel {
             state_tag: NEXT_STATE_TAG.fetch_add(1, AtomicOrdering::SeqCst),
             quiet: Cell::new(true),
             qsa_max_ctx: max_ctx,
+            gemv_v1: std::env::var_os("HAOMANA_GEMV_V1")
+                .map(|v| !matches!(v.to_string_lossy().as_ref(), "0" | "false" | ""))
+                .unwrap_or(false),
+            cpu_expert,
+            admit_threshold,
+            admit_max,
+            admit_left: Cell::new(admit_max),
+            heat: RefCell::new(vec![vec![0u16; cfg.n_expert]; cfg.n_layer]),
+            token_count: Cell::new(0),
+            pending_staging: RefCell::new(Vec::new()),
+            route_trace: RefCell::new(match std::env::var("HAOMANA_ROUTE_TRACE") {
+                Ok(p) if !p.trim().is_empty() => match std::fs::File::create(p.trim()) {
+                    Ok(f) => {
+                        eprintln!("[gpu] route trace -> {}", p.trim());
+                        Some(f)
+                    }
+                    Err(e) => {
+                        eprintln!("[gpu] route trace open failed: {e}");
+                        None
+                    }
+                },
+                _ => None,
+            }),
             perf: PerfCounters::new(
                 std::env::var_os("HAOMANA_STATS").map(|v| !matches!(v.to_string_lossy().as_ref(), "0" | "false" | "")).unwrap_or(false),
                 std::env::var_os("HAOMANA_STATS_VERBOSE").map(|v| !matches!(v.to_string_lossy().as_ref(), "0" | "false" | "")).unwrap_or(false),
@@ -769,70 +1003,107 @@ impl GpuModel {
             .map_err(|e| format!("timestamp: {e}"))
     }
 
+    #[inline]
+    fn gemv_v2_active(&self, w: &DevWeight) -> bool {
+        !self.gemv_v1 && w.n >= 64
+    }
+
     fn enqueue_gemv(&self, w: &DevWeight, x: u64, y: u64) -> Result<(), String> {
-        let name = kernel_for(w.ty)?;
+        self.enqueue_gemv_flags(w, x, y, 0)
+    }
+
+    /// GEMV with v2 `flags` (bit0 = round output to bf16). Small matrices and
+    /// `HAOMANA_GEMV_V1=1` fall back to the v1 kernel (flags must then be 0).
+    fn enqueue_gemv_flags(&self, w: &DevWeight, x: u64, y: u64, flags: u32) -> Result<(), String> {
+        let v2 = self.gemv_v2_active(w);
+        let name = kernel_for(w.ty, v2)?;
+        if v2 {
+            self.be
+                .launch_wg(
+                    name,
+                    &[
+                        KernelArg::Ptr(y),
+                        KernelArg::Ptr(x),
+                        KernelArg::Ptr(w.ptr),
+                        KernelArg::U32(w.n as u32),
+                        KernelArg::U32(w.k as u32),
+                        KernelArg::U32(flags),
+                    ],
+                    [v2_grid(w.n), 1, 1],
+                    256,
+                )
+                .map_err(|e| format!("launch {name}: {e}"))
+        } else {
+            debug_assert_eq!(flags, 0);
+            self.be
+                .launch(
+                    name,
+                    &[
+                        KernelArg::Ptr(y),
+                        KernelArg::Ptr(x),
+                        KernelArg::Ptr(w.ptr),
+                        KernelArg::U32(w.n as u32),
+                        KernelArg::U32(w.k as u32),
+                    ],
+                    [w.n as u32, 1, 1],
+                )
+                .map_err(|e| format!("launch {name}: {e}"))
+        }
+    }
+
+    fn launch_batch(&self, b: &BatchRef, pos: u32) -> Result<(), String> {
         self.be
-            .launch(
-                name,
+            .launch_wg(
+                "hm_gemv_batch",
                 &[
-                    KernelArg::Ptr(y),
-                    KernelArg::Ptr(x),
-                    KernelArg::Ptr(w.ptr),
-                    KernelArg::U32(w.n as u32),
-                    KernelArg::U32(w.k as u32),
+                    KernelArg::Ptr(b.desc_buf),
+                    KernelArg::U32(b.ndesc),
+                    KernelArg::U32(pos),
+                    KernelArg::Ptr(b.ys[0]),
+                    KernelArg::Ptr(b.ys[1]),
+                    KernelArg::Ptr(b.ys[2]),
+                    KernelArg::Ptr(b.ys[3]),
+                    KernelArg::Ptr(b.ys[4]),
+                    KernelArg::Ptr(b.ys[5]),
+                    KernelArg::Ptr(b.ys[6]),
+                    KernelArg::Ptr(b.ys[7]),
                 ],
-                [w.n as u32, 1, 1],
+                [v2_grid(b.max_n), b.ndesc, 1],
+                256,
             )
-            .map_err(|e| format!("launch {name}: {e}"))
+            .map_err(|e| format!("hm_gemv_batch: {e}"))
     }
 
     // -------------------------------------------------------- device GR kernels
 
-    /// Hyper-connection read entirely on device: r -> xn/xq -> w_down -> lo ->
-    /// w_up -> gate -> mixed (and inject when `w_inject` is present).
-    fn gr_read_core(&self, gamma: u64, w_down: &DevWeight, w_up: &DevWeight, w_inject: Option<&DevWeight>) -> Result<(), String> {
+    /// Hyper-connection read on device: optional fused previous write (r update
+    /// from block_out/inject) + RMSNorm -> xn/xq -> batch GEMV (down -> lo with
+    /// silu/bf16 rounding fused, inject -> inject bf16) -> up GEMV -> mix.
+    fn gr_read_core(&self, gamma: u64, batch: &BatchRef, w_up: &DevWeight, fuse_write: bool) -> Result<(), String> {
         let cfg = &self.model.cfg;
         let n = cfg.hidden_size;
         let hc = cfg.hc;
-        let lr = cfg.hc_lr;
         let ws = &self.ws;
         self.be
             .launch(
-                "hm_gr_norm",
+                "hm_gr_norm_w",
                 &[
                     KernelArg::Ptr(ws.xn),
                     KernelArg::Ptr(ws.xq),
                     KernelArg::Ptr(ws.r),
                     KernelArg::Ptr(gamma),
+                    KernelArg::Ptr(ws.block_out),
+                    KernelArg::Ptr(ws.inject),
                     KernelArg::U32(n as u32),
                     KernelArg::U32(hc as u32),
                     KernelArg::F32(cfg.rms_eps),
+                    KernelArg::U32(if fuse_write { 1 } else { 0 }),
                 ],
                 [hc as u32, 1, 1],
             )
-            .map_err(|e| format!("hm_gr_norm: {e}"))?;
+            .map_err(|e| format!("hm_gr_norm_w: {e}"))?;
         self.bar()?;
-        self.enqueue_gemv(w_down, ws.xq, ws.lo)?;
-        if let Some(wi) = w_inject {
-            self.enqueue_gemv(wi, ws.xq, ws.inj_raw)?;
-        }
-        self.bar()?;
-        self.be
-            .launch(
-                "hm_gr_lo",
-                &[KernelArg::Ptr(ws.lo), KernelArg::Ptr(ws.lo), KernelArg::U32(lr as u32), KernelArg::F32(hc as f32)],
-                [wg(lr), 1, 1],
-            )
-            .map_err(|e| format!("hm_gr_lo: {e}"))?;
-        if let Some(wi) = w_inject {
-            self.be
-                .launch(
-                    "hm_gr_inject",
-                    &[KernelArg::Ptr(ws.inject), KernelArg::Ptr(ws.inj_raw), KernelArg::U32(wi.n as u32)],
-                    [wg(wi.n), 1, 1],
-                )
-                .map_err(|e| format!("hm_gr_inject: {e}"))?;
-        }
+        self.launch_batch(batch, 0)?;
         self.bar()?;
         self.enqueue_gemv(w_up, ws.lo, ws.gate)?;
         self.bar()?;
@@ -849,20 +1120,22 @@ impl GpuModel {
                 [wg(n), 1, 1],
             )
             .map_err(|e| format!("hm_gr_mix: {e}"))?;
-        self.bar()
+        self.bar()?;
+        Ok(())
     }
 
-    fn gr_read_dev(&self, layer: usize, ffn: bool) -> Result<(), String> {
+    fn gr_read_dev(&self, layer: usize, ffn: bool, fuse_write: bool) -> Result<(), String> {
         let lw = &self.layers[layer];
+        let b = self.batches[layer];
         if ffn {
-            self.gr_read_core(lw.hc_ffn_norm, &lw.hc_ffn_down, &lw.hc_ffn_up, Some(&lw.hc_ffn_inject))
+            self.gr_read_core(lw.hc_ffn_norm, &b.gr_ffn, &lw.hc_ffn_up, fuse_write)
         } else {
-            self.gr_read_core(lw.hc_attn_norm, &lw.hc_attn_down, &lw.hc_attn_up, Some(&lw.hc_attn_inject))
+            self.gr_read_core(lw.hc_attn_norm, &b.gr_attn, &lw.hc_attn_up, fuse_write)
         }
     }
 
-    fn gr_read_out_dev(&self) -> Result<(), String> {
-        self.gr_read_core(self.out_hc_norm, &self.out_hc_down, &self.out_hc_up, None)
+    fn gr_read_out_dev(&self, fuse_write: bool) -> Result<(), String> {
+        self.gr_read_core(self.out_hc_norm, &self.batch_gr_out, &self.out_hc_up, fuse_write)
     }
 
     /// r[c, d] = bf16(r[c, d] + block_out[d] * 2*sigmoid(inject[c] / hc)).
@@ -894,22 +1167,24 @@ impl GpuModel {
         let hv = cfg.ssm_v_heads;
         let conv_c = cfg.ssm_conv_channels;
         let dc = cfg.ssm_d_conv;
-        let qk_dim = hk * s_dim;
         let lw = &self.layers[layer];
         let gd = lw.gdn.ok_or_else(|| format!("gdn L{layer}: missing device state"))?;
-        let (qkv_w, z_w, out_w, alpha_w, beta_w) = match lw.attn {
-            AttnW::Gdn { qkv, gate, out, alpha, beta } => (qkv, gate, out, alpha, beta),
+        let out_w = match lw.attn {
+            AttnW::Gdn { out, .. } => out,
             _ => return Err(format!("gdn_layer_dev called on non-recurrent layer {layer}")),
         };
         let ws = &self.ws;
-        self.enqueue_gemv(&qkv_w, ws.mixed, ws.qkv)?;
-        self.enqueue_gemv(&z_w, ws.mixed, ws.z)?;
-        self.enqueue_gemv(&alpha_w, ws.mixed, ws.alpha)?;
-        self.enqueue_gemv(&beta_w, ws.mixed, ws.beta_raw)?;
+        let desc = self.batches[layer]
+            .gdn
+            .ok_or_else(|| format!("gdn L{layer}: missing batch desc"))?;
+        // qkv + z + alpha + beta in one batch launch
+        self.launch_batch(&desc, 0)?;
         self.bar()?;
+        // conv + gate (extra workgroup) in one launch
+        let ncg = wg(conv_c);
         self.be
             .launch(
-                "hm_gdn_conv",
+                "hm_gdn_conv_gate",
                 &[
                     KernelArg::Ptr(ws.h),
                     KernelArg::Ptr(ws.qkv),
@@ -917,31 +1192,6 @@ impl GpuModel {
                     KernelArg::Ptr(gd.conv_w),
                     KernelArg::U32(conv_c as u32),
                     KernelArg::U32(dc as u32),
-                ],
-                [wg(conv_c), 1, 1],
-            )
-            .map_err(|e| format!("hm_gdn_conv: {e}"))?;
-        self.bar()?;
-        let q_scale = 1.0f32 / (s_dim as f32).sqrt();
-        self.be
-            .launch(
-                "hm_gdn_l2",
-                &[
-                    KernelArg::Ptr(ws.q),
-                    KernelArg::Ptr(ws.k),
-                    KernelArg::Ptr(ws.h),
-                    KernelArg::F32(cfg.rms_eps),
-                    KernelArg::U32(s_dim as u32),
-                    KernelArg::U32(hk as u32),
-                    KernelArg::F32(q_scale),
-                ],
-                [hk as u32, 1, 1],
-            )
-            .map_err(|e| format!("hm_gdn_l2: {e}"))?;
-        self.be
-            .launch(
-                "hm_gdn_gate",
-                &[
                     KernelArg::Ptr(ws.dec),
                     KernelArg::Ptr(ws.beta),
                     KernelArg::Ptr(ws.alpha),
@@ -950,20 +1200,19 @@ impl GpuModel {
                     KernelArg::Ptr(gd.dt),
                     KernelArg::U32(hv as u32),
                 ],
-                [wg(hv), 1, 1],
+                [ncg + 1, 1, 1],
             )
-            .map_err(|e| format!("hm_gdn_gate: {e}"))?;
+            .map_err(|e| format!("hm_gdn_conv_gate: {e}"))?;
         self.bar()?;
-        let v_ptr = ws.h + (2 * qk_dim) as u64 * 4;
+        // delta-rule step with inline q/k L2 normalisation
+        let q_scale = 1.0f32 / (s_dim as f32).sqrt();
         self.be
-            .launch(
-                "hm_gdn_step",
+            .launch_wg(
+                "hm_gdn_step3",
                 &[
                     KernelArg::Ptr(ws.gy),
                     KernelArg::Ptr(gd.state),
-                    KernelArg::Ptr(ws.q),
-                    KernelArg::Ptr(ws.k),
-                    KernelArg::Ptr(v_ptr),
+                    KernelArg::Ptr(ws.h),
                     KernelArg::Ptr(ws.dec),
                     KernelArg::Ptr(ws.beta),
                     KernelArg::Ptr(ws.z),
@@ -972,21 +1221,28 @@ impl GpuModel {
                     KernelArg::U32(s_dim as u32),
                     KernelArg::U32(hk as u32),
                     KernelArg::U32(hv as u32),
+                    KernelArg::F32(q_scale),
                 ],
                 [hv as u32, 1, 1],
+                256,
             )
-            .map_err(|e| format!("hm_gdn_step: {e}"))?;
+            .map_err(|e| format!("hm_gdn_step3: {e}"))?;
         self.bar()?;
-        self.enqueue_gemv(&out_w, ws.gy, ws.block_out)?;
-        self.bar()?;
-        self.be
-            .launch(
-                "hm_bf16_round",
-                &[KernelArg::Ptr(ws.block_out), KernelArg::U32(n as u32)],
-                [wg(n), 1, 1],
-            )
-            .map_err(|e| format!("hm_bf16_round: {e}"))?;
-        self.bar()
+        if self.gemv_v2_active(&out_w) {
+            self.enqueue_gemv_flags(&out_w, ws.gy, ws.block_out, 1)?;
+            self.bar()
+        } else {
+            self.enqueue_gemv(&out_w, ws.gy, ws.block_out)?;
+            self.bar()?;
+            self.be
+                .launch(
+                    "hm_bf16_round",
+                    &[KernelArg::Ptr(ws.block_out), KernelArg::U32(n as u32)],
+                    [wg(n), 1, 1],
+                )
+                .map_err(|e| format!("hm_bf16_round: {e}"))?;
+            self.bar()
+        }
     }
 
     // -------------------------------------------------------- device QSA layer
@@ -1019,123 +1275,63 @@ impl GpuModel {
         };
         let qd = self.qsa_devs[layer].ok_or_else(|| format!("L{layer}: missing QSA device state"))?;
         let ws = &self.ws;
-        let x = ws.mixed;
-
-        // Q/K/V/indexer projections straight into device cache slots/buffers.
+        // Q/K/V/indexer projections in one batch launch (K/V/raw write straight
+        // into their cache slots via y_pos_stride * pos).
         let kslot = qd.k_cache + (pos * nkv * hd) as u64 * 4;
-        let vslot = qd.v_cache + (pos * nkv * hd) as u64 * 4;
-        let rawslot = qd.raw_cache + (pos * idim) as u64 * 4;
-        self.enqueue_gemv(&q_w, x, ws.qsa_qfull)?;
-        self.enqueue_gemv(&k_w, x, kslot)?;
-        self.enqueue_gemv(&v_w, x, vslot)?;
-        self.enqueue_gemv(&iq_w, x, ws.qsa_iq)?;
-        self.enqueue_gemv(&ik_w, x, rawslot)?;
         if nkv == 0 || idim == 0 {
             return Err(format!("qsa L{layer}: zero geometry"));
         }
+        let desc = self.batches[layer]
+            .qsa
+            .ok_or_else(|| format!("qsa L{layer}: missing batch desc"))?;
+        self.launch_batch(&desc, pos as u32)?;
         self.bar()?;
 
-        // Norms + RoPE. K is done in place in the cache slot; Q writes the
-        // first half of each [q | gate] block with the gate left in q_full.
+        // Norms + RoPE for K/Q/IQ (+ dead key at pos 0) and indexer block pooling
+        // in a single kernel launch.
         let invf = self.rope_inv;
         let eps = cfg.rms_eps;
+        let n_bid = n_kv / rblock;
+        let do_dead = pos == 0;
+        let do_pool = n_kv % rblock == 0;
+        let pool_b = if do_pool { n_bid - 1 } else { 0 };
+        let grid_n = (nkv + nh + ikh + do_dead as usize + do_pool as usize) as u32;
         self.be
             .launch(
-                "hm_qsa_norm_rope",
+                "hm_qsa_norm_rope_m",
                 &[
                     KernelArg::Ptr(kslot),
                     KernelArg::Ptr(kslot),
                     KernelArg::Ptr(qd.k_norm),
-                    KernelArg::Ptr(invf),
-                    KernelArg::U32(nkv as u32),
-                    KernelArg::U32(hd as u32),
-                    KernelArg::U32(hd as u32),
-                    KernelArg::U32(n_rot as u32),
-                    KernelArg::U32(pos as u32),
-                    KernelArg::F32(eps),
-                ],
-                [nkv as u32, 1, 1],
-            )
-            .map_err(|e| format!("hm_qsa_norm_rope k: {e}"))?;
-        self.be
-            .launch(
-                "hm_qsa_norm_rope",
-                &[
                     KernelArg::Ptr(ws.qsa_qn),
                     KernelArg::Ptr(ws.qsa_qfull),
                     KernelArg::Ptr(qd.q_norm),
-                    KernelArg::Ptr(invf),
-                    KernelArg::U32(nh as u32),
-                    KernelArg::U32(hd as u32),
-                    KernelArg::U32((2 * hd) as u32),
-                    KernelArg::U32(n_rot as u32),
-                    KernelArg::U32(pos as u32),
-                    KernelArg::F32(eps),
-                ],
-                [nh as u32, 1, 1],
-            )
-            .map_err(|e| format!("hm_qsa_norm_rope q: {e}"))?;
-        self.be
-            .launch(
-                "hm_qsa_norm_rope",
-                &[
                     KernelArg::Ptr(ws.qsa_iq),
                     KernelArg::Ptr(ws.qsa_iq),
                     KernelArg::Ptr(qd.iq_norm),
+                    KernelArg::Ptr(qd.dead),
+                    KernelArg::Ptr(qd.raw_cache),
+                    KernelArg::Ptr(qd.ik_norm),
                     KernelArg::Ptr(invf),
+                    KernelArg::U32(nkv as u32),
+                    KernelArg::U32(nh as u32),
                     KernelArg::U32(ikh as u32),
-                    KernelArg::U32(idim as u32),
+                    KernelArg::U32(hd as u32),
                     KernelArg::U32(idim as u32),
                     KernelArg::U32(n_rot as u32),
                     KernelArg::U32(pos as u32),
                     KernelArg::F32(eps),
+                    KernelArg::U32(do_dead as u32),
+                    KernelArg::Ptr(qd.pooled),
+                    KernelArg::Ptr(qd.raw_cache),
+                    KernelArg::U32(pool_b as u32),
+                    KernelArg::U32((pool_b * rblock) as u32),
+                    KernelArg::U32(rblock as u32),
+                    KernelArg::U32(do_pool as u32),
                 ],
-                [ikh as u32, 1, 1],
+                [grid_n, 1, 1],
             )
-            .map_err(|e| format!("hm_qsa_norm_rope iq: {e}"))?;
-        if pos == 0 {
-            // spare "dead" key for incomplete tail cells: raw[0] normed + RoPE(0)
-            self.be
-                .launch(
-                    "hm_qsa_norm_rope",
-                    &[
-                        KernelArg::Ptr(qd.dead),
-                        KernelArg::Ptr(qd.raw_cache),
-                        KernelArg::Ptr(qd.ik_norm),
-                        KernelArg::Ptr(invf),
-                        KernelArg::U32(1),
-                        KernelArg::U32(idim as u32),
-                        KernelArg::U32(idim as u32),
-                        KernelArg::U32(n_rot as u32),
-                        KernelArg::U32(0),
-                        KernelArg::F32(eps),
-                    ],
-                    [1, 1, 1],
-                )
-                .map_err(|e| format!("hm_qsa_norm_rope dead: {e}"))?;
-        }
-        let n_bid = n_kv / rblock;
-        if n_kv % rblock == 0 {
-            let b = (n_bid - 1) as u32;
-            self.be
-                .launch(
-                    "hm_qsa_pool_block",
-                    &[
-                        KernelArg::Ptr(qd.pooled),
-                        KernelArg::Ptr(qd.raw_cache),
-                        KernelArg::Ptr(qd.ik_norm),
-                        KernelArg::Ptr(invf),
-                        KernelArg::U32(b),
-                        KernelArg::U32(b * rblock as u32),
-                        KernelArg::U32(rblock as u32),
-                        KernelArg::U32(idim as u32),
-                        KernelArg::U32(n_rot as u32),
-                        KernelArg::F32(eps),
-                    ],
-                    [1, 1, 1],
-                )
-                .map_err(|e| format!("hm_qsa_pool_block: {e}"))?;
-        }
+            .map_err(|e| format!("hm_qsa_norm_rope_m: {e}"))?;
         self.bar()?;
 
         let scale = 1.0f32 / (hd as f32).sqrt();
@@ -1245,16 +1441,21 @@ impl GpuModel {
                 .map_err(|e| format!("hm_qsa_attn (selected): {e}"))?;
         }
         self.bar()?;
-        self.enqueue_gemv(&o_w, ws.qsa_attn, ws.block_out)?;
-        self.bar()?;
-        self.be
-            .launch(
-                "hm_bf16_round",
-                &[KernelArg::Ptr(ws.block_out), KernelArg::U32(n as u32)],
-                [wg(n), 1, 1],
-            )
-            .map_err(|e| format!("hm_bf16_round block_out: {e}"))?;
-        self.bar()
+        if self.gemv_v2_active(&o_w) {
+            self.enqueue_gemv_flags(&o_w, ws.qsa_attn, ws.block_out, 1)?;
+            self.bar()
+        } else {
+            self.enqueue_gemv(&o_w, ws.qsa_attn, ws.block_out)?;
+            self.bar()?;
+            self.be
+                .launch(
+                    "hm_bf16_round",
+                    &[KernelArg::Ptr(ws.block_out), KernelArg::U32(n as u32)],
+                    [wg(n), 1, 1],
+                )
+                .map_err(|e| format!("hm_bf16_round block_out: {e}"))?;
+            self.bar()
+        }
     }
 
     // -------------------------------------------------------- device MoE layer
@@ -1264,7 +1465,7 @@ impl GpuModel {
     /// `[gate | up | down]`). Misses are copied from the mmap'd GGUF into the
     /// pinned staging buffer in parallel and enqueued as H2D copies; callers
     /// must have a barrier before launching kernels that read them.
-    fn resolve_experts(&self, layer: usize, sel: &[usize]) -> Result<Vec<u64>, String> {
+    fn resolve_experts_stream(&self, layer: usize, sel: &[usize]) -> Result<Vec<u64>, String> {
         let info = &self.expert_info[layer];
         let g = &self.model.g;
         let gate = Weight::new(g, &info.gate_name)?;
@@ -1371,6 +1572,145 @@ impl GpuModel {
         Ok(bases)
     }
 
+
+    /// P2 resolve: experts already in the VRAM cache are returned as GPU hits
+    /// (bases + weights); the rest are computed on the CPU this token. A miss
+    /// is admitted into a cache slot only when its per-layer heat is at least
+    /// `admit_threshold`, the per-token admission budget is not exhausted and a
+    /// victim slot exists; admitted experts are staged at token end.
+    fn resolve_experts_cpu(&self, layer: usize, sel: &[usize], weights: &[f32]) -> (Vec<u64>, Vec<f32>, Vec<(usize, f32)>) {
+        let sb = self.slot_bytes;
+        let mut map = self.cache_map.borrow_mut();
+        let mut slot_key = self.cache_slot_key.borrow_mut();
+        let mut refs = self.cache_ref.borrow_mut();
+        let mut hand = self.cache_hand.get();
+        let mut used: Vec<usize> = Vec::with_capacity(sel.len());
+        let mut hit_bases: Vec<u64> = Vec::with_capacity(sel.len());
+        let mut hit_weights: Vec<f32> = Vec::with_capacity(sel.len());
+        let mut misses: Vec<(usize, f32)> = Vec::new();
+        let heat = self.heat.borrow();
+        let mut admit_left = self.admit_left.get();
+        let mut pending = Vec::new();
+        for (i, &e) in sel.iter().enumerate() {
+            let key = ((layer as u32) << 8) | e as u32;
+            if let Some(&slot) = map.get(&key) {
+                refs[slot] = true;
+                used.push(slot);
+                hit_bases.push(self.dev_cache + (slot * sb) as u64);
+                hit_weights.push(weights[i]);
+                self.cache_hits.set(self.cache_hits.get() + 1);
+                if self.perf.enabled {
+                    self.perf.tok_hits.set(self.perf.tok_hits.get() + 1);
+                }
+            } else {
+                if self.perf.enabled {
+                    self.perf.tok_misses.set(self.perf.tok_misses.get() + 1);
+                }
+                misses.push((e, weights[i]));
+                self.cache_misses.set(self.cache_misses.get() + 1);
+                if admit_left > 0 && heat[layer][e] >= self.admit_threshold {
+                    let mut victim = None;
+                    for _ in 0..self.cache_slots * 2 {
+                        let s = hand % self.cache_slots;
+                        hand = (s + 1) % self.cache_slots;
+                        if used.contains(&s) {
+                            continue;
+                        }
+                        if refs[s] {
+                            refs[s] = false;
+                            continue;
+                        }
+                        victim = Some(s);
+                        break;
+                    }
+                    if let Some(slot) = victim {
+                        if let Some(old) = slot_key[slot].take() {
+                            map.remove(&old);
+                        }
+                        map.insert(key, slot);
+                        slot_key[slot] = Some(key);
+                        refs[slot] = true;
+                        used.push(slot);
+                        admit_left -= 1;
+                        pending.push((layer as u32, e as u32, slot as u32));
+                    }
+                }
+            }
+        }
+        drop(heat);
+        drop(map);
+        drop(slot_key);
+        drop(refs);
+        self.cache_hand.set(hand);
+        self.admit_left.set(admit_left);
+        if !pending.is_empty() {
+            self.pending_staging.borrow_mut().extend(pending);
+        }
+        (hit_bases, hit_weights, misses)
+    }
+
+    /// CPU expert computation for the misses of one layer: parallel GEMV over
+    /// all miss rows (IQ4_XS gate/up, Q4_K down) with the reference bf16
+    /// rounding points, returning the routing-weighted partial sum [n].
+    fn cpu_experts_partial(&self, layer: usize, mixed: &[f32], misses: &[(usize, f32)]) -> Result<Vec<f32>, String> {
+        use rayon::prelude::*;
+        let info = &self.expert_info[layer];
+        if info.gate_ty != 23 || info.up_ty != 23 || info.down_ty != 12 {
+            return Err(format!(
+                "cpu experts L{layer}: unexpected types gate={} up={} down={}",
+                info.gate_ty, info.up_ty, info.down_ty
+            ));
+        }
+        let g = &self.model.g;
+        let gate = Weight::new(g, &info.gate_name)?;
+        let up = Weight::new(g, &info.up_name)?;
+        let down = Weight::new(g, &info.down_name)?;
+        let ff = info.ff;
+        let n = info.hidden;
+        let nm = misses.len();
+        let x = &mixed[..n];
+        let gu: Vec<f32> = (0..nm * 2 * ff)
+            .into_par_iter()
+            .map(|idx| {
+                let mi = idx / (2 * ff);
+                let r = idx % (2 * ff);
+                let e = misses[mi].0;
+                if r < ff {
+                    cpu_gemv::dot_iq4_xs_row(gate.row_slice(e * ff + r), x)
+                } else {
+                    cpu_gemv::dot_iq4_xs_row(up.row_slice(e * ff + (r - ff)), x)
+                }
+            })
+            .collect();
+        let acts: Vec<f32> = (0..nm * ff)
+            .into_par_iter()
+            .map(|idx| {
+                let mi = idx / ff;
+                let j = idx % ff;
+                let gv = gu[mi * 2 * ff + j];
+                let uv = gu[mi * 2 * ff + ff + j];
+                round_bf16(crate::weight::silu(gv) * uv)
+            })
+            .collect();
+        let downs: Vec<f32> = (0..nm * n)
+            .into_par_iter()
+            .map(|idx| {
+                let mi = idx / n;
+                let r = idx % n;
+                let e = misses[mi].0;
+                cpu_gemv::dot_q4_k_row(down.row_slice(e * n + r), &acts[mi * ff..(mi + 1) * ff])
+            })
+            .collect();
+        let mut partial = vec![0f32; n];
+        for (mi, &(_, w)) in misses.iter().enumerate() {
+            let d = &downs[mi * n..(mi + 1) * n];
+            for j in 0..n {
+                partial[j] += w * d[j];
+            }
+        }
+        Ok(partial)
+    }
+
     pub fn cache_stats(&self) -> (u64, u64) {
         (self.cache_hits.get(), self.cache_misses.get())
     }
@@ -1436,30 +1776,19 @@ impl GpuModel {
         let mw = lw.moe;
         let ws = &self.ws;
 
-        // router + shared gate/up in one batch
-        self.enqueue_gemv(&mw.router, ws.mixed, ws.router)?;
-        let gu_sg = ws.gu + ((2 * topk) * ff) as u64 * 4;
-        let gu_su = ws.gu + ((2 * topk + 1) * ff) as u64 * 4;
-        self.enqueue_gemv(&mw.gate, ws.mixed, gu_sg)?;
-        self.enqueue_gemv(&mw.up, ws.mixed, gu_su)?;
-        self.bar()?;
-        // shared-expert activation runs on device while the host waits for router logits
-        self.be
-            .launch(
-                "hm_silu_mul_bf16",
-                &[
-                    KernelArg::Ptr(ws.acts + (topk * ff) as u64 * 4),
-                    KernelArg::Ptr(gu_sg),
-                    KernelArg::Ptr(gu_su),
-                    KernelArg::U32(ff as u32),
-                ],
-                [wg(ff), 1, 1],
-            )
-            .map_err(|e| format!("hm_silu_mul_bf16: {e}"))?;
+        // Wave 1: router + shared gate/up in one batch launch; the host waits
+        // for the router logits (and a copy of `mixed` on the CPU-expert path).
+        self.launch_batch(&self.batches[layer].moe1, 0)?;
         self.bar()?;
         self.be
             .copy_d2h_async(self.pinned_router as *mut u8, ws.router, n_exp * 4)
             .map_err(|e| format!("copy router logits: {e}"))?;
+        let cpu_path = self.cpu_expert && !self.quiet.get();
+        if cpu_path {
+            self.be
+                .copy_d2h_async(self.pinned_mixed as *mut u8, ws.mixed, n * 4)
+                .map_err(|e| format!("copy mixed: {e}"))?;
+        }
         self.be.sync_inner().map_err(|e| e.to_string())?;
 
         let mut logits = unsafe { std::slice::from_raw_parts(self.pinned_router as *const f32, n_exp) }.to_vec();
@@ -1477,87 +1806,151 @@ impl GpuModel {
         let sel = &order[..topk];
         let wsum: f32 = sel.iter().map(|&e| logits[e]).sum();
         let weights: Vec<f32> = sel.iter().map(|&e| logits[e] / wsum).collect();
+        // P3 route trace: topk expert ids (u8 each, routing order) per layer/token
+        if !self.quiet.get() {
+            if let Some(f) = self.route_trace.borrow_mut().as_mut() {
+                let mut buf = [0u8; 8];
+                let k = topk.min(8);
+                for i in 0..k {
+                    buf[i] = sel[i] as u8;
+                }
+                let _ = f.write_all(&buf[..k]);
+            }
+        }
 
-        // stage expert weights (misses) + upload routing weights to device
+        if cpu_path {
+            let mut heat = self.heat.borrow_mut();
+            for &e in sel {
+                let h = &mut heat[layer][e];
+                *h = h.saturating_add(1);
+            }
+        }
+
+        // Resolve selected experts: GPU hits (bases + weights) and misses.
         let info = &self.expert_info[layer];
-        let bases = self.resolve_experts(layer, sel)?;
-        self.be
-            .copy_h2d_async(ws.weights, weights.as_ptr() as *const u8, topk * 4)
-            .map_err(|e| format!("copy routing weights: {e}"))?;
-        self.bar()?;
+        let (hit_bases, hit_weights, misses): (Vec<u64>, Vec<f32>, Vec<(usize, f32)>) = if cpu_path {
+            self.resolve_experts_cpu(layer, sel, &weights)
+        } else {
+            let bases = self.resolve_experts_stream(layer, sel)?;
+            (bases, weights.clone(), Vec::new())
+        };
+        let h = hit_bases.len();
+        let use_cpu = !misses.is_empty();
 
-        // routed gate/up
-        for i in 0..topk {
-            let gw = DevWeight {
-                ptr: bases[i],
-                ty: info.gate_ty,
-                k: info.hidden,
-                n: info.ff,
-                row_bytes: info.gate_bytes / info.ff,
-            };
-            let uw = DevWeight {
-                ptr: bases[i] + info.gate_bytes as u64,
-                ty: info.up_ty,
-                k: info.hidden,
-                n: info.ff,
-                row_bytes: info.up_bytes / info.ff,
-            };
-            self.enqueue_gemv(&gw, ws.mixed, ws.gu + (i * ff) as u64 * 4)?;
-            self.enqueue_gemv(&uw, ws.mixed, ws.gu + ((topk + i) * ff) as u64 * 4)?;
+        if h > 0 {
+            unsafe {
+                let pb = self.pinned_bases as *mut u64;
+                for i in 0..h {
+                    *pb.add(i) = hit_bases[i];
+                }
+            }
+            self.be
+                .copy_h2d_async(ws.bases, self.pinned_bases as *const u8, h * 8)
+                .map_err(|e| format!("copy expert bases: {e}"))?;
+            self.be
+                .copy_h2d_async(ws.weights, hit_weights.as_ptr() as *const u8, h * 4)
+                .map_err(|e| format!("copy routing weights: {e}"))?;
         }
         self.bar()?;
+
+        // routed gate/up for the h resident experts (compressed [gate(h)|up(h)])
+        if h > 0 {
+            self.be
+                .launch_wg(
+                    "hm_moe_gu_routed_v2",
+                    &[
+                        KernelArg::Ptr(ws.gu),
+                        KernelArg::Ptr(ws.mixed),
+                        KernelArg::Ptr(ws.bases),
+                        KernelArg::U32(n as u32),
+                        KernelArg::U32(ff as u32),
+                        KernelArg::U32(h as u32),
+                        KernelArg::U32(info.gate_bytes as u32),
+                        KernelArg::U32((info.gate_bytes / ff) as u32),
+                    ],
+                    [v2_grid(h * 2 * ff), 1, 1],
+                    256,
+                )
+                .map_err(|e| format!("hm_moe_gu_routed_v2: {e}"))?;
+            self.bar()?;
+        }
+        // routed act (h) + shared act + shared gate in one launch
+        let sg_off = (2 * topk * ff) as u32;
+        let shared_act_off = (h * ff) as u32;
         self.be
             .launch(
-                "hm_act_routed",
+                "hm_moe_act_all",
                 &[
                     KernelArg::Ptr(ws.acts),
                     KernelArg::Ptr(ws.gu),
-                    KernelArg::U32(ff as u32),
-                    KernelArg::U32(topk as u32),
-                ],
-                [topk as u32, 1, 1],
-            )
-            .map_err(|e| format!("hm_act_routed: {e}"))?;
-        self.be
-            .launch(
-                "hm_dot_gate",
-                &[
-                    KernelArg::Ptr(ws.g_gate),
                     KernelArg::Ptr(ws.mixed),
                     KernelArg::Ptr(lw.gil),
+                    KernelArg::Ptr(ws.g_gate),
+                    KernelArg::U32(ff as u32),
+                    KernelArg::U32(h as u32),
                     KernelArg::U32(n as u32),
+                    KernelArg::U32(sg_off),
+                    KernelArg::U32(shared_act_off),
                 ],
-                [1, 1, 1],
+                [(h + 2) as u32, 1, 1],
             )
-            .map_err(|e| format!("hm_dot_gate: {e}"))?;
+            .map_err(|e| format!("hm_moe_act_all: {e}"))?;
         self.bar()?;
-        for i in 0..topk {
-            let dw = DevWeight {
-                ptr: bases[i] + (info.gate_bytes + info.up_bytes) as u64,
-                ty: info.down_ty,
-                k: info.ff,
-                n: info.hidden,
-                row_bytes: info.down_bytes / info.hidden,
-            };
-            self.enqueue_gemv(&dw, ws.acts + (i * ff) as u64 * 4, ws.downs + (i * n) as u64 * 4)?;
+        // routed down (h experts, Q4_K) + shared down (Q8_0) in one launch
+        self.be
+            .launch_wg(
+                "hm_moe_down_routed_v2",
+                &[
+                    KernelArg::Ptr(ws.downs),
+                    KernelArg::Ptr(ws.acts),
+                    KernelArg::Ptr(ws.bases),
+                    KernelArg::U32((info.gate_bytes + info.up_bytes) as u32),
+                    KernelArg::Ptr(mw.down.ptr),
+                    KernelArg::U32(mw.down.row_bytes as u32),
+                    KernelArg::U32(ff as u32),
+                    KernelArg::U32(n as u32),
+                    KernelArg::U32(h as u32),
+                    KernelArg::U32((info.down_bytes / n) as u32),
+                ],
+                [((h + 1) * n).div_ceil(32) as u32, 1, 1],
+                256,
+            )
+            .map_err(|e| format!("hm_moe_down_routed_v2: {e}"))?;
+
+        // CPU computes the non-resident experts in parallel with the GPU work
+        if use_cpu {
+            let t_cpu = Instant::now();
+            let mixed_host = unsafe { std::slice::from_raw_parts(self.pinned_mixed as *const f32, n) };
+            let partial = self.cpu_experts_partial(layer, mixed_host, &misses)?;
+            if self.perf.enabled {
+                self.perf.tok_cpu_ns.set(self.perf.tok_cpu_ns.get() + t_cpu.elapsed().as_nanos() as u64);
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(partial.as_ptr(), self.pinned_cpu_partial as *mut f32, n);
+            }
+            self.be
+                .copy_h2d_async(ws.cpu_partial, self.pinned_cpu_partial as *const u8, n * 4)
+                .map_err(|e| format!("copy cpu partial: {e}"))?;
         }
-        self.enqueue_gemv(&mw.down, ws.acts + (topk * ff) as u64 * 4, ws.downs + (topk * n) as u64 * 4)?;
         self.bar()?;
         self.be
             .launch(
-                "hm_moe_combine",
+                "hm_moe_combine_v2",
                 &[
                     KernelArg::Ptr(ws.block_out),
                     KernelArg::Ptr(ws.downs),
                     KernelArg::Ptr(ws.weights),
                     KernelArg::Ptr(ws.g_gate),
+                    KernelArg::Ptr(ws.cpu_partial),
                     KernelArg::U32(n as u32),
-                    KernelArg::U32(topk as u32),
+                    KernelArg::U32(h as u32),
+                    KernelArg::U32(use_cpu as u32),
                 ],
                 [wg(n), 1, 1],
             )
-            .map_err(|e| format!("hm_moe_combine: {e}"))?;
-        self.bar()
+            .map_err(|e| format!("hm_moe_combine_v2: {e}"))?;
+        self.bar()?;
+        Ok(())
     }
 
     // ------------------------------------------------------------------ PLE (device)
@@ -1624,8 +2017,12 @@ impl GpuModel {
             .copy_h2d_async(ws.ple_emb, emb.as_ptr() as *const u8, n * 4)
             .map_err(|e| format!("upload ple emb: {e}"))?;
         self.bar()?;
-        self.enqueue_gemv(&ple.key, ws.ple_emb, ws.ple_key)?;
-        self.enqueue_gemv(&ple.value, ws.ple_emb, ws.ple_value)?;
+        if let Some(pb) = self.batch_ple {
+            self.launch_batch(&pb, 0)?;
+        } else {
+            self.enqueue_gemv(&ple.key, ws.ple_emb, ws.ple_key)?;
+            self.enqueue_gemv(&ple.value, ws.ple_emb, ws.ple_value)?;
+        }
         self.bar()?;
         self.be
             .launch(
@@ -1726,6 +2123,7 @@ impl GpuModel {
         }
         let tok_start = Instant::now();
         let (launch0, barrier0) = self.be.launch_counters();
+        self.admit_left.set(self.admit_max);
         let mut seq_idx = 0usize;
         if seg_ts {
             self.seq_mark(seq_idx)?;
@@ -1785,8 +2183,16 @@ impl GpuModel {
         let (mut t_ple, mut t_gr, mut t_gdn, mut t_qsa, mut t_moe, mut t_head) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
         let t_all = Instant::now();
 
+        // Hyper-connection writes are fused into the next read's norm kernel
+        // (hm_gr_norm_w); trace mode keeps the explicit write for its dumps.
+        let fuse_ok = !trace;
+        let mut pending_write = false;
         for layer in 0..cfg.n_layer {
             if cfg.ple_layer == Some(layer) {
+                if pending_write {
+                    self.gr_write_dev()?;
+                    pending_write = false;
+                }
                 let t = Instant::now();
                 self.ple_update_dev(s)?;
                 if prof {
@@ -1795,7 +2201,8 @@ impl GpuModel {
                 }
             }
             let t = Instant::now();
-            self.gr_read_dev(layer, false)?;
+            self.gr_read_dev(layer, false, fuse_ok && pending_write)?;
+            pending_write = false;
             if seg_ts { self.seq_mark(seq_idx)?; }
             seq_idx += 1;
             if cfg.recurrent_layers[layer] {
@@ -1822,10 +2229,14 @@ impl GpuModel {
             }
             if seg_ts { self.seq_mark(seq_idx)?; }
             seq_idx += 1;
-            self.gr_write_dev()?;
+            let mut trace_attn0 = 0f32;
+            if fuse_ok {
+                pending_write = true;
+            } else {
+                self.gr_write_dev()?;
+            }
             if seg_ts { self.seq_mark(seq_idx)?; }
             seq_idx += 1;
-            let mut trace_attn0 = 0f32;
             if trace {
                 self.bar()?;
                 self.be
@@ -1835,7 +2246,8 @@ impl GpuModel {
                 trace_attn0 = unsafe { *(self.pinned_mixed as *const f32) };
             }
             let t_gr2 = Instant::now();
-            self.gr_read_dev(layer, true)?;
+            self.gr_read_dev(layer, true, fuse_ok && pending_write)?;
+            pending_write = false;
             if seg_ts { self.seq_mark(seq_idx)?; }
             seq_idx += 1;
             if prof {
@@ -1850,7 +2262,11 @@ impl GpuModel {
                 self.be.sync_inner().map_err(|e| e.to_string())?;
                 t_moe += t.elapsed().as_secs_f64();
             }
-            self.gr_write_dev()?;
+            if fuse_ok {
+                pending_write = true;
+            } else {
+                self.gr_write_dev()?;
+            }
             if trace {
                 self.bar()?;
                 self.be
@@ -1872,7 +2288,7 @@ impl GpuModel {
             seq_idx += 1;
         }
         let t = Instant::now();
-        self.gr_read_out_dev()?;
+        self.gr_read_out_dev(fuse_ok && pending_write)?;
         self.enqueue_gemv(&self.head, self.ws.mixed, self.ws.logits)?;
         self.bar()?;
         if seg_ts { self.seq_mark(seq_idx)?; }
@@ -1883,6 +2299,53 @@ impl GpuModel {
         self.be
             .copy_d2h_async(self.pinned_r as *mut u8, self.ws.r, hc_dim * 4)
             .map_err(|e| format!("copy final r: {e}"))?;
+        // P2: stage experts admitted this token (mmap -> pinned -> VRAM). A
+        // barrier orders these copies after all compute that may still read
+        // the evicted slots; the final sync waits for the copies.
+        let pending = std::mem::take(&mut *self.pending_staging.borrow_mut());
+        if !pending.is_empty() {
+            self.bar()?;
+            let sb = self.slot_bytes;
+            let base_addr = self.pinned_exp as usize;
+            let stats = self.perf.enabled;
+            let t_stage = if stats { Some(Instant::now()) } else { None };
+            {
+                use rayon::prelude::*;
+                let g = &self.model.g;
+                let mut tasks: Vec<(usize, &[u8])> = Vec::with_capacity(pending.len() * 3);
+                for (pi, &(layer, e, _slot)) in pending.iter().enumerate() {
+                    let info = &self.expert_info[layer as usize];
+                    let gate = Weight::new(g, &info.gate_name)?;
+                    let up = Weight::new(g, &info.up_name)?;
+                    let down = Weight::new(g, &info.down_name)?;
+                    let e = e as usize;
+                    let dst = pi * sb;
+                    tasks.push((dst, gate.rows_bytes(e * info.ff, info.ff)));
+                    tasks.push((dst + info.gate_bytes, up.rows_bytes(e * info.ff, info.ff)));
+                    tasks.push((dst + info.gate_bytes + info.up_bytes, down.rows_bytes(e * info.hidden, info.hidden)));
+                }
+                tasks.par_iter().for_each(|(off, src)| unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), (base_addr as *mut u8).add(*off), src.len());
+                });
+            }
+            if let Some(t) = t_stage {
+                self.perf.tok_stage_ns.set(self.perf.tok_stage_ns.get() + t.elapsed().as_nanos() as u64);
+                self.perf.tok_miss_bytes.set(self.perf.tok_miss_bytes.get() + (pending.len() * sb) as u64);
+            }
+            let t_h2d = if stats { Some(Instant::now()) } else { None };
+            for (pi, &(_layer, _e, slot)) in pending.iter().enumerate() {
+                self.be
+                    .copy_h2d_async(
+                        self.dev_cache + (slot as usize * sb) as u64,
+                        (base_addr + pi * sb) as *const u8,
+                        sb,
+                    )
+                    .map_err(|e| format!("stage admitted expert: {e}"))?;
+            }
+            if let Some(t) = t_h2d {
+                self.perf.tok_h2d_ns.set(self.perf.tok_h2d_ns.get() + t.elapsed().as_nanos() as u64);
+            }
+        }
         self.be.sync_inner().map_err(|e| e.to_string())?;
         let logits = unsafe { std::slice::from_raw_parts(self.pinned_logits as *const f32, cfg.vocab_size) }.to_vec();
         let r_final = unsafe { std::slice::from_raw_parts(self.pinned_r as *const f32, hc_dim) }.to_vec();
@@ -1978,6 +2441,18 @@ impl GpuModel {
             }
         }
 
+        if !quiet && self.cpu_expert {
+            let ntok = self.token_count.get() + 1;
+            self.token_count.set(ntok);
+            if ntok % 32 == 0 {
+                let mut heat = self.heat.borrow_mut();
+                for layer_heat in heat.iter_mut() {
+                    for h in layer_heat.iter_mut() {
+                        *h >>= 1;
+                    }
+                }
+            }
+        }
         s.tokens.push(token);
         s.pos = pos + 1;
         // gr_write already rounds every r element to bf16, same as the CPU reference tail.

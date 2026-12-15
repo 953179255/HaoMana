@@ -32,6 +32,13 @@ pub const KERNEL_NAMES: &[&str] = &[
     "hm_gemv_q5_k",
     "hm_gemv_q6_k",
     "hm_gemv_iq4_xs",
+    // GEMV v2 (coalesced vector loads, warp-per-row, local x tile)
+    "hm_gemv_bf16_v2",
+    "hm_gemv_q8_0_v2",
+    "hm_gemv_q4_k_v2",
+    "hm_gemv_q5_k_v2",
+    "hm_gemv_q6_k_v2",
+    "hm_gemv_iq4_xs_v2",
     // state / elementwise / reduction kernels (device-resident pipeline)
     "hm_zero",
     "hm_bf16_round",
@@ -57,6 +64,17 @@ pub const KERNEL_NAMES: &[&str] = &[
     "hm_qsa_pool_block",
     "hm_qsa_idx_score",
     "hm_qsa_attn",
+    // P1.2 batch / fused kernels
+    "hm_gemv_batch",
+    "hm_moe_gu_routed_v2",
+    "hm_moe_down_routed_v2",
+    "hm_moe_act_all",
+    "hm_moe_combine_v2",
+    "hm_gr_norm_w",
+    "hm_gdn_conv_gate",
+    "hm_gdn_step2",
+    "hm_gdn_step3",
+    "hm_qsa_norm_rope_m",
 ];
 
 #[cfg(windows)]

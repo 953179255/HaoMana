@@ -10,16 +10,27 @@ use haomana_gguf::Gguf;
 use haomana_kernels::KernelBackend;
 use haomana_kernels_l0::{KernelArg, L0Backend};
 
-fn kernel_for(ty: u32) -> &'static str {
-    match ty {
-        30 => "hm_gemv_bf16",
-        8 => "hm_gemv_q8_0",
-        12 => "hm_gemv_q4_k",
-        13 => "hm_gemv_q5_k",
-        14 => "hm_gemv_q6_k",
-        23 => "hm_gemv_iq4_xs",
-        other => panic!("no kernel for type {other}"),
+fn kernel_for(ty: u32, v2: bool) -> &'static str {
+    match (ty, v2) {
+        (30, false) => "hm_gemv_bf16",
+        (8, false) => "hm_gemv_q8_0",
+        (12, false) => "hm_gemv_q4_k",
+        (13, false) => "hm_gemv_q5_k",
+        (14, false) => "hm_gemv_q6_k",
+        (23, false) => "hm_gemv_iq4_xs",
+        (30, true) => "hm_gemv_bf16_v2",
+        (8, true) => "hm_gemv_q8_0_v2",
+        (12, true) => "hm_gemv_q4_k_v2",
+        (13, true) => "hm_gemv_q5_k_v2",
+        (14, true) => "hm_gemv_q6_k_v2",
+        (23, true) => "hm_gemv_iq4_xs_v2",
+        (other, _) => panic!("no kernel for type {other}"),
     }
+}
+
+fn v2_grid(n: usize) -> u32 {
+    let n = n as u32;
+    n.div_ceil(8).max(1).min(n.div_ceil(32).max(144))
 }
 
 fn main() {
@@ -50,7 +61,7 @@ fn main() {
         };
         let k = w.ne0;
         let n = w.nrows;
-        let kname = kernel_for(w.ty);
+        let v2 = std::env::var("HAOMANA_GEMV_V1").is_err();
 
         // deterministic pseudo-random activation vector in [-0.5, 0.5]
         let mut seed = 0x1234_5678_9abc_def0u64;
@@ -68,38 +79,59 @@ fn main() {
         let dev_y = be.alloc_device(n * 4).expect("alloc y");
         be.copy_h2d(dev_w, src.as_ptr(), bytes).expect("h2d w");
         be.copy_h2d(dev_x, x.as_ptr() as *const u8, k * 4).expect("h2d x");
-        be.launch(
-            kname,
-            &[
-                KernelArg::Ptr(dev_y),
-                KernelArg::Ptr(dev_x),
-                KernelArg::Ptr(dev_w),
-                KernelArg::U32(n as u32),
-                KernelArg::U32(k as u32),
-            ],
-            [n as u32, 1, 1],
-        )
-        .expect("launch");
-        be.synchronize().expect("sync");
-        let mut gpu = vec![0f32; n];
-        be.copy_d2h(gpu.as_mut_ptr() as *mut u8, dev_y, n * 4).expect("d2h y");
+        for pass in 0..2 {
+            let v = if pass == 0 { !v2 } else { v2 };
+            let kname = kernel_for(w.ty, v);
+            if v {
+                be.launch_wg(
+                    kname,
+                    &[
+                        KernelArg::Ptr(dev_y),
+                        KernelArg::Ptr(dev_x),
+                        KernelArg::Ptr(dev_w),
+                        KernelArg::U32(n as u32),
+                        KernelArg::U32(k as u32),
+                        KernelArg::U32(0),
+                    ],
+                    [v2_grid(n), 1, 1],
+                    256,
+                )
+                .expect("launch v2");
+            } else {
+                be.launch(
+                    kname,
+                    &[
+                        KernelArg::Ptr(dev_y),
+                        KernelArg::Ptr(dev_x),
+                        KernelArg::Ptr(dev_w),
+                        KernelArg::U32(n as u32),
+                        KernelArg::U32(k as u32),
+                    ],
+                    [n as u32, 1, 1],
+                )
+                .expect("launch");
+            }
+            be.synchronize().expect("sync");
+            let mut gpu = vec![0f32; n];
+            be.copy_d2h(gpu.as_mut_ptr() as *mut u8, dev_y, n * 4).expect("d2h y");
 
-        let mut max_abs = 0f32;
-        let mut err_sq = 0f64;
-        let mut ref_sq = 0f64;
-        for i in 0..n {
-            let d = (gpu[i] - cpu[i]).abs();
-            max_abs = max_abs.max(d);
-            err_sq += (d as f64) * (d as f64);
-            ref_sq += (cpu[i] as f64) * (cpu[i] as f64);
+            let mut max_abs = 0f32;
+            let mut err_sq = 0f64;
+            let mut ref_sq = 0f64;
+            for i in 0..n {
+                let d = (gpu[i] - cpu[i]).abs();
+                max_abs = max_abs.max(d);
+                err_sq += (d as f64) * (d as f64);
+                ref_sq += (cpu[i] as f64) * (cpu[i] as f64);
+            }
+            let rel = (err_sq / ref_sq.max(1e-30)).sqrt();
+            let ok = rel < 1e-5 && max_abs < 1e-2;
+            all_ok &= ok;
+            println!(
+                "[check] {:22} {:24} n={:5} k={:4} max_abs={:.3e} rel_l2={:.3e} -> {}",
+                kname, label, n, k, max_abs, rel, if ok { "PASS" } else { "FAIL" }
+            );
         }
-        let rel = (err_sq / ref_sq.max(1e-30)).sqrt();
-        let ok = rel < 1e-5 && max_abs < 1e-2;
-        all_ok &= ok;
-        println!(
-            "[check] {:22} {:24} n={:5} k={:4} max_abs={:.3e} rel_l2={:.3e} -> {}",
-            kname, label, n, k, max_abs, rel, if ok { "PASS" } else { "FAIL" }
-        );
         let _ = be.free(dev_w);
         let _ = be.free(dev_x);
         let _ = be.free(dev_y);
