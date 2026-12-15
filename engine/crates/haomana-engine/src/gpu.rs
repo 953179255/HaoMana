@@ -23,8 +23,62 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 const WG: usize = 64;
-/// Device KV/indexer cache capacity (tokens), matching the server's default ctx.
+/// Default device KV/indexer cache capacity (tokens) for `GpuModel::load`.
 const QSA_MAX_CTX: usize = 8192;
+const QSA_MIN_CTX: usize = 256;
+const QSA_MAX_CTX_LIMIT: usize = 65536;
+
+/// Per-token / cumulative performance counters (P0.2). Enabled by
+/// `HAOMANA_STATS=1`; verbose per-token lines by `HAOMANA_STATS_VERBOSE=1`.
+struct PerfCounters {
+    enabled: bool,
+    verbose: bool,
+    tok_hits: Cell<u64>,
+    tok_misses: Cell<u64>,
+    tok_miss_bytes: Cell<u64>,
+    tok_stage_ns: Cell<u64>,
+    tok_h2d_ns: Cell<u64>,
+    tok_cpu_ns: Cell<u64>,
+    tokens: Cell<u64>,
+    sum_hits: Cell<u64>,
+    sum_misses: Cell<u64>,
+    sum_miss_bytes: Cell<u64>,
+    sum_stage_ns: Cell<u64>,
+    sum_h2d_ns: Cell<u64>,
+    sum_cpu_ns: Cell<u64>,
+    sum_token_ns: Cell<u64>,
+    sum_seg_ns: [Cell<u64>; 8],
+    sum_launches: Cell<u64>,
+    sum_barriers: Cell<u64>,
+    token_index: Cell<u64>,
+}
+
+impl PerfCounters {
+    fn new(enabled: bool, verbose: bool) -> Self {
+        PerfCounters {
+            enabled,
+            verbose,
+            tok_hits: Cell::new(0),
+            tok_misses: Cell::new(0),
+            tok_miss_bytes: Cell::new(0),
+            tok_stage_ns: Cell::new(0),
+            tok_h2d_ns: Cell::new(0),
+            tok_cpu_ns: Cell::new(0),
+            tokens: Cell::new(0),
+            sum_hits: Cell::new(0),
+            sum_misses: Cell::new(0),
+            sum_miss_bytes: Cell::new(0),
+            sum_stage_ns: Cell::new(0),
+            sum_h2d_ns: Cell::new(0),
+            sum_cpu_ns: Cell::new(0),
+            sum_token_ns: Cell::new(0),
+            sum_seg_ns: std::array::from_fn(|_| Cell::new(0)),
+            sum_launches: Cell::new(0),
+            sum_barriers: Cell::new(0),
+            token_index: Cell::new(0),
+        }
+    }
+}
 
 #[inline]
 fn wg(n: usize) -> u32 {
@@ -283,11 +337,26 @@ pub struct GpuModel {
     cache_misses: Cell<u64>,
     state_tag: u64,
     quiet: Cell<bool>,
+    qsa_max_ctx: usize,
+    perf: PerfCounters,
 }
 
 impl GpuModel {
     pub fn load(trunk: impl AsRef<std::path::Path>, ple_path: Option<impl AsRef<std::path::Path>>) -> Result<Self, String> {
+        Self::load_with_ctx(trunk, ple_path, QSA_MAX_CTX)
+    }
+
+    /// Load with an explicit device KV/indexer cache capacity (`max_ctx`, clamped
+    /// to [256, 65536]); `load` keeps the default 8192 used by the examples.
+    pub fn load_with_ctx(
+        trunk: impl AsRef<std::path::Path>,
+        ple_path: Option<impl AsRef<std::path::Path>>,
+        max_ctx_req: usize,
+    ) -> Result<Self, String> {
         let t0 = Instant::now();
+        // Query the WDDM budget before our own allocations so CurrentUsage only
+        // reflects other desktop applications.
+        let (budget, budget_src) = crate::vram::effective_budget();
         let model = Model::load(trunk, ple_path)?;
         let cfg = model.cfg.clone();
         let g = &model.g;
@@ -311,7 +380,7 @@ impl GpuModel {
         let hd = cfg.head_dim;
         let ikh = cfg.idx_heads;
         let idim = cfg.idx_dim;
-        let max_ctx = QSA_MAX_CTX;
+        let max_ctx = max_ctx_req.clamp(QSA_MIN_CTX, QSA_MAX_CTX_LIMIT);
         let max_bid = max_ctx / cfg.idx_block.max(1);
         let inv_freq: Vec<f64> = (0..cfg.n_rot / 2)
             .map(|i| (cfg.rope_theta as f64).powf(-2.0 * i as f64 / cfg.n_rot as f64))
@@ -593,7 +662,6 @@ impl GpuModel {
         // 4352 slots) inside the WDDM residency budget; past ~9 GiB the driver
         // starts evicting dense weights to shared system memory (the 417 MB
         // Q6_K head GEMV was measured 4.5 ms resident vs 26 ms evicted).
-        let budget = 7130u64 * 1024 * 1024;
         let extra = 96u64 * 1024 * 1024; // states + workspace + small weights + logits
         let avail = budget.saturating_sub(dense_bytes as u64 + extra);
         let mut want = ((avail / slot_bytes as u64) as usize / 256) * 256;
@@ -623,7 +691,7 @@ impl GpuModel {
         let cache_hand = Cell::new(0usize);
 
         eprintln!(
-            "[gpu] dense weights resident: {:.2} GiB; expert cache: {} slots x {:.2} MiB = {:.2} GiB ({} of {} experts); staging {:.2} MiB; load {:.2}s",
+            "[gpu] dense weights resident: {:.2} GiB; expert cache: {} slots x {:.2} MiB = {:.2} GiB ({} of {} experts); staging {:.2} MiB; budget {:.0} MiB ({}); ctx {}; load {:.2}s",
             dense_bytes as f64 / 1073741824.0,
             cache_slots,
             slot_bytes as f64 / 1048576.0,
@@ -631,6 +699,9 @@ impl GpuModel {
             cache_slots,
             cfg.n_layer * cfg.n_expert,
             pinned_exp_bytes as f64 / 1048576.0,
+            budget as f64 / 1048576.0,
+            budget_src,
+            max_ctx,
             t0.elapsed().as_secs_f32()
         );
         let m = GpuModel {
@@ -666,6 +737,11 @@ impl GpuModel {
             cache_misses: Cell::new(0),
             state_tag: NEXT_STATE_TAG.fetch_add(1, AtomicOrdering::SeqCst),
             quiet: Cell::new(true),
+            qsa_max_ctx: max_ctx,
+            perf: PerfCounters::new(
+                std::env::var_os("HAOMANA_STATS").map(|v| !matches!(v.to_string_lossy().as_ref(), "0" | "false" | "")).unwrap_or(false),
+                std::env::var_os("HAOMANA_STATS_VERBOSE").map(|v| !matches!(v.to_string_lossy().as_ref(), "0" | "false" | "")).unwrap_or(false),
+            ),
         };
         // Warm up every kernel (first launch sets up pipelines) and the expert
         // cache with one dummy forward; the scratch session's state is zeroed
@@ -931,9 +1007,10 @@ impl GpuModel {
         let idim = cfg.idx_dim;
         let rblock = cfg.idx_block;
         let n_kv = pos + 1;
-        if n_kv > QSA_MAX_CTX {
+        let max_ctx = self.qsa_max_ctx;
+        if n_kv > max_ctx {
             return Err(format!(
-                "QSA: position {pos} exceeds device KV cache capacity {QSA_MAX_CTX}"
+                "QSA: position {pos} exceeds device KV cache capacity {max_ctx}"
             ));
         }
         let (q_w, k_w, v_w, o_w, iq_w, ik_w) = match self.layers[layer].attn {
@@ -1064,7 +1141,7 @@ impl GpuModel {
         let scale = 1.0f32 / (hd as f32).sqrt();
         let group = nh / nkv;
         let width_cap = cfg.idx_top_k + rblock - 1;
-        let lstride = QSA_MAX_CTX as u32;
+        let lstride = max_ctx as u32;
         if width_cap >= n_kv {
             // Every cell is attended: contiguous ids, no host round trip.
             self.be
@@ -1215,8 +1292,14 @@ impl GpuModel {
                 used.push(slot);
                 bases[i] = self.dev_cache + (slot * sb) as u64;
                 self.cache_hits.set(self.cache_hits.get() + 1);
+                if self.perf.enabled {
+                    self.perf.tok_hits.set(self.perf.tok_hits.get() + 1);
+                }
             } else {
                 self.cache_misses.set(self.cache_misses.get() + 1);
+                if self.perf.enabled {
+                    self.perf.tok_misses.set(self.perf.tok_misses.get() + 1);
+                }
                 let mut victim = None;
                 // Clock: first pass clears reference bits, second pass picks a victim.
                 for _ in 0..self.cache_slots * 2 {
@@ -1258,10 +1341,20 @@ impl GpuModel {
                 copies.push((dst + info.gate_bytes, up.rows_bytes(e * info.ff, info.ff)));
                 copies.push((dst + info.gate_bytes + info.up_bytes, down.rows_bytes(e * info.hidden, info.hidden)));
             }
+            let stats = self.perf.enabled;
+            let t_stage = if stats { Some(Instant::now()) } else { None };
             use rayon::prelude::*;
             copies.par_iter().for_each(|(off, src)| unsafe {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), (base_addr as *mut u8).add(*off), src.len());
             });
+            let t_h2d = if stats {
+                let ns = t_stage.unwrap().elapsed().as_nanos() as u64;
+                self.perf.tok_stage_ns.set(self.perf.tok_stage_ns.get() + ns);
+                self.perf.tok_miss_bytes.set(self.perf.tok_miss_bytes.get() + (misses.len() * sb) as u64);
+                Some(Instant::now())
+            } else {
+                None
+            };
             for (mi, &(slot, _)) in misses.iter().enumerate() {
                 self.be
                     .copy_h2d_async(
@@ -1271,12 +1364,66 @@ impl GpuModel {
                     )
                     .map_err(|e| format!("stage experts L{layer}: {e}"))?;
             }
+            if let Some(t) = t_h2d {
+                self.perf.tok_h2d_ns.set(self.perf.tok_h2d_ns.get() + t.elapsed().as_nanos() as u64);
+            }
         }
         Ok(bases)
     }
 
     pub fn cache_stats(&self) -> (u64, u64) {
         (self.cache_hits.get(), self.cache_misses.get())
+    }
+
+    /// Whether P0.2 counters are enabled (`HAOMANA_STATS=1`).
+    pub fn stats_enabled(&self) -> bool {
+        self.perf.enabled
+    }
+
+    /// Human/JSON stats line for the tokens since the last call (resets the
+    /// accumulators so `haomana-native` can report per request). `None` when
+    /// stats are disabled.
+    pub fn stats_take(&self) -> Option<String> {
+        if !self.perf.enabled {
+            return None;
+        }
+        let p = &self.perf;
+        let n = p.tokens.get().max(1) as f64;
+        let tot = (p.sum_hits.get() + p.sum_misses.get()).max(1) as f64;
+        let token_ms = p.sum_token_ns.get() as f64 / n / 1e6;
+        let seg: Vec<f64> = (0..8).map(|i| p.sum_seg_ns[i].get() as f64 / n / 1e6).collect();
+        let dense_ms = seg[0] + seg[1] + seg[2] + seg[3] + seg[4] + seg[6];
+        let line = format!(
+            "{{\"tokens\":{},\"token_ms\":{:.3},\"tok_s\":{:.2},\"hit_rate\":{:.4},\"stage_ms\":{:.3},\"h2d_ms\":{:.3},\"cpu_ms\":{:.3},\"head_ms\":{:.3},\"moe_ms\":{:.3},\"dense_ms\":{:.3},\"miss_mb_per_tok\":{:.2},\"launches\":{:.1},\"barriers\":{:.1},\"seg_ms\":{{\"gr1\":{:.3},\"gdn\":{:.3},\"qsa\":{:.3},\"grw1\":{:.3},\"gr2\":{:.3},\"moe\":{:.3},\"grw2\":{:.3},\"head\":{:.3}}}}}",
+            p.tokens.get(),
+            token_ms,
+            1000.0 / token_ms.max(1e-9),
+            p.sum_hits.get() as f64 / tot,
+            p.sum_stage_ns.get() as f64 / n / 1e6,
+            p.sum_h2d_ns.get() as f64 / n / 1e6,
+            p.sum_cpu_ns.get() as f64 / n / 1e6,
+            seg[7],
+            seg[5],
+            dense_ms,
+            p.sum_miss_bytes.get() as f64 / n / 1048576.0,
+            p.sum_launches.get() as f64 / n,
+            p.sum_barriers.get() as f64 / n,
+            seg[0], seg[1], seg[2], seg[3], seg[4], seg[5], seg[6], seg[7],
+        );
+        p.tokens.set(0);
+        p.sum_hits.set(0);
+        p.sum_misses.set(0);
+        p.sum_miss_bytes.set(0);
+        p.sum_stage_ns.set(0);
+        p.sum_h2d_ns.set(0);
+        p.sum_cpu_ns.set(0);
+        p.sum_token_ns.set(0);
+        for i in 0..8 {
+            p.sum_seg_ns[i].set(0);
+        }
+        p.sum_launches.set(0);
+        p.sum_barriers.set(0);
+        Some(line)
     }
 
     fn moe_layer_dev(&self, layer: usize) -> Result<(), String> {
@@ -1567,8 +1714,20 @@ impl GpuModel {
         let prof = !quiet && std::env::var_os("HAOMANA_PROFILE").is_some();
         let trace = !quiet && std::env::var_os("HAOMANA_TRACE").is_some();
         let seg = !quiet && std::env::var_os("HAOMANA_SEG").is_some();
+        let stats_on = !quiet && self.perf.enabled;
+        let seg_ts = seg || stats_on;
+        if stats_on {
+            self.perf.tok_hits.set(0);
+            self.perf.tok_misses.set(0);
+            self.perf.tok_miss_bytes.set(0);
+            self.perf.tok_stage_ns.set(0);
+            self.perf.tok_h2d_ns.set(0);
+            self.perf.tok_cpu_ns.set(0);
+        }
+        let tok_start = Instant::now();
+        let (launch0, barrier0) = self.be.launch_counters();
         let mut seq_idx = 0usize;
-        if seg {
+        if seg_ts {
             self.seq_mark(seq_idx)?;
             seq_idx += 1;
         }
@@ -1637,7 +1796,7 @@ impl GpuModel {
             }
             let t = Instant::now();
             self.gr_read_dev(layer, false)?;
-            if seg { self.seq_mark(seq_idx)?; }
+            if seg_ts { self.seq_mark(seq_idx)?; }
             seq_idx += 1;
             if cfg.recurrent_layers[layer] {
                 if prof {
@@ -1661,10 +1820,10 @@ impl GpuModel {
                     t_qsa += t.elapsed().as_secs_f64();
                 }
             }
-            if seg { self.seq_mark(seq_idx)?; }
+            if seg_ts { self.seq_mark(seq_idx)?; }
             seq_idx += 1;
             self.gr_write_dev()?;
-            if seg { self.seq_mark(seq_idx)?; }
+            if seg_ts { self.seq_mark(seq_idx)?; }
             seq_idx += 1;
             let mut trace_attn0 = 0f32;
             if trace {
@@ -1677,7 +1836,7 @@ impl GpuModel {
             }
             let t_gr2 = Instant::now();
             self.gr_read_dev(layer, true)?;
-            if seg { self.seq_mark(seq_idx)?; }
+            if seg_ts { self.seq_mark(seq_idx)?; }
             seq_idx += 1;
             if prof {
                 self.be.sync_inner().map_err(|e| e.to_string())?;
@@ -1685,7 +1844,7 @@ impl GpuModel {
             }
             let t = Instant::now();
             self.moe_layer_dev(layer)?;
-            if seg { self.seq_mark(seq_idx)?; }
+            if seg_ts { self.seq_mark(seq_idx)?; }
             seq_idx += 1;
             if prof {
                 self.be.sync_inner().map_err(|e| e.to_string())?;
@@ -1709,14 +1868,14 @@ impl GpuModel {
                     trace_attn0, bo[0], rr[0], rr[1], norm
                 );
             }
-            if seg { self.seq_mark(seq_idx)?; }
+            if seg_ts { self.seq_mark(seq_idx)?; }
             seq_idx += 1;
         }
         let t = Instant::now();
         self.gr_read_out_dev()?;
         self.enqueue_gemv(&self.head, self.ws.mixed, self.ws.logits)?;
         self.bar()?;
-        if seg { self.seq_mark(seq_idx)?; }
+        if seg_ts { self.seq_mark(seq_idx)?; }
         seq_idx += 1;
         self.be
             .copy_d2h_async(self.pinned_logits as *mut u8, self.ws.logits, cfg.vocab_size * 4)
@@ -1765,6 +1924,59 @@ impl GpuModel {
             );
         }
         let _ = &t_all;
+        if stats_on {
+            let n_slots = seq_idx;
+            let ts = unsafe { std::slice::from_raw_parts(self.pinned_seq as *const u64, n_slots) };
+            let per = 6usize;
+            let mut segv = [0u64; 8];
+            for l in 0..cfg.n_layer {
+                let b = 1 + l * per;
+                let d = |i: usize| (ts[b + i].wrapping_sub(ts[b + i - 1])) * 51500 / 1000; // 0.0515 us -> ns
+                segv[0] += d(0);
+                if cfg.recurrent_layers[l] { segv[1] += d(1); } else { segv[2] += d(1); }
+                segv[3] += d(2);
+                segv[4] += d(3);
+                segv[5] += d(4);
+                segv[6] += d(5);
+            }
+            segv[7] = ts[n_slots - 1].wrapping_sub(ts[n_slots - 2]) * 51500 / 1000;
+            let token_ns = tok_start.elapsed().as_nanos() as u64;
+            let (l1, b1) = self.be.launch_counters();
+            let p = &self.perf;
+            p.tokens.set(p.tokens.get() + 1);
+            p.sum_hits.set(p.sum_hits.get() + p.tok_hits.get());
+            p.sum_misses.set(p.sum_misses.get() + p.tok_misses.get());
+            p.sum_miss_bytes.set(p.sum_miss_bytes.get() + p.tok_miss_bytes.get());
+            p.sum_stage_ns.set(p.sum_stage_ns.get() + p.tok_stage_ns.get());
+            p.sum_h2d_ns.set(p.sum_h2d_ns.get() + p.tok_h2d_ns.get());
+            p.sum_cpu_ns.set(p.sum_cpu_ns.get() + p.tok_cpu_ns.get());
+            p.sum_token_ns.set(p.sum_token_ns.get() + token_ns);
+            for i in 0..8 {
+                p.sum_seg_ns[i].set(p.sum_seg_ns[i].get() + segv[i]);
+            }
+            p.sum_launches.set(p.sum_launches.get() + (l1 - launch0));
+            p.sum_barriers.set(p.sum_barriers.get() + (b1 - barrier0));
+            let idx = p.token_index.get();
+            p.token_index.set(idx + 1);
+            if p.verbose {
+                let tot = (p.tok_hits.get() + p.tok_misses.get()).max(1);
+                eprintln!(
+                    "[gpu-stats-t] tok={} token_ms={:.2} hits={}/{} miss_bytes={} stage_ms={:.3} h2d_ms={:.3} moe_ms={:.2} head_ms={:.2} launches={} barriers={}",
+                    idx,
+                    token_ns as f64 / 1e6,
+                    p.tok_hits.get(),
+                    p.tok_misses.get(),
+                    p.tok_miss_bytes.get(),
+                    p.tok_stage_ns.get() as f64 / 1e6,
+                    p.tok_h2d_ns.get() as f64 / 1e6,
+                    segv[5] as f64 / 1e6,
+                    segv[7] as f64 / 1e6,
+                    l1 - launch0,
+                    b1 - barrier0,
+                );
+                let _ = tot;
+            }
+        }
 
         s.tokens.push(token);
         s.pos = pos + 1;

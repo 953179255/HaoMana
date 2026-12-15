@@ -64,6 +64,7 @@ mod imp {
     use super::*;
     use std::collections::HashMap;
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 
     /// Offline-compiled native binary (Xe2 / bmg_g21), see kernels/build_kernels.bat.
@@ -283,6 +284,9 @@ mod imp {
         ts_slot: Mutex<u64>,
         info: DeviceInfo,
         props: ZeDeviceProperties,
+        launches: AtomicU64,
+        barriers: AtomicU64,
+        group_sizes: Mutex<HashMap<String, u32>>,
     }
     unsafe impl Send for L0Backend {}
     unsafe impl Sync for L0Backend {}
@@ -441,6 +445,10 @@ mod imp {
                     device_id: props.device_id,
                     vram_bytes: 0, // total VRAM query lands with the memory work in T4
                 };
+                let mut group_sizes = HashMap::new();
+                for &name in super::KERNEL_NAMES {
+                    group_sizes.insert(name.to_string(), 64u32);
+                }
                 Ok(L0Backend {
                     lib,
                     f,
@@ -453,6 +461,9 @@ mod imp {
                     ts_slot: Mutex::new(ts_ptr as u64),
                     info,
                     props,
+                    launches: AtomicU64::new(0),
+                    barriers: AtomicU64::new(0),
+                    group_sizes: Mutex::new(group_sizes),
                 })
             }
         }
@@ -506,6 +517,7 @@ mod imp {
         /// Append a barrier so later commands wait for all earlier ones (in particular
         /// across compute and copy engines: raw appends may otherwise overlap).
         pub fn append_barrier(&self) -> Result<()> {
+            self.barriers.fetch_add(1, Ordering::Relaxed);
             check(
                 unsafe { (self.f.append_barrier)(self.cmd, std::ptr::null_mut(), 0, std::ptr::null_mut()) },
                 "zeCommandListAppendBarrier",
@@ -532,8 +544,40 @@ mod imp {
             )
         }
 
+        /// (total kernel launches, total barriers appended) on the immediate command list.
+        pub fn launch_counters(&self) -> (u64, u64) {
+            (self.launches.load(Ordering::Relaxed), self.barriers.load(Ordering::Relaxed))
+        }
+
+        /// Append a kernel launch with an explicit workgroup size (x dimension only;
+        /// y/z stay 1). The size is cached per kernel and only re-set when it changes.
+        pub fn launch_wg(&self, name: &str, args: &[KernelArg], groups: [u32; 3], local_x: u32) -> Result<()> {
+            let need_set = {
+                let mut gs = self.group_sizes.lock().unwrap();
+                let cur = gs.entry(name.to_string()).or_insert(64);
+                if *cur != local_x {
+                    *cur = local_x;
+                    true
+                } else {
+                    false
+                }
+            };
+            if need_set {
+                let kernel = *self
+                    .kernels
+                    .get(name)
+                    .ok_or_else(|| KernelError::Backend(format!("unknown kernel {name}")))?;
+                check(
+                    unsafe { (self.f.kernel_set_group_size)(kernel, local_x, 1, 1) },
+                    "zeKernelSetGroupSize",
+                )?;
+            }
+            self.launch(name, args, groups)
+        }
+
         /// Append a kernel launch (asynchronous; call `sync_inner` before reusing buffers).
         pub fn launch(&self, name: &str, args: &[KernelArg], groups: [u32; 3]) -> Result<()> {
+            self.launches.fetch_add(1, Ordering::Relaxed);
             let kernel = *self
                 .kernels
                 .get(name)
@@ -748,5 +792,11 @@ impl L0Backend {
     }
     pub fn sync_inner(&self) -> Result<()> {
         Err(KernelError::Unsupported("Level Zero"))
+    }
+    pub fn launch_wg(&self, _name: &str, _args: &[KernelArg], _groups: [u32; 3], _local_x: u32) -> Result<()> {
+        Err(KernelError::Unsupported("Level Zero"))
+    }
+    pub fn launch_counters(&self) -> (u64, u64) {
+        (0, 0)
     }
 }

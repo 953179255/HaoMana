@@ -213,6 +213,13 @@ impl Backend {
             Backend::Gpu(g) => g.model.tok.decode_bytes(ids),
         }
     }
+    fn stats_report(&self) -> Option<String> {
+        match self {
+            Backend::Cpu(_) => None,
+            #[cfg(windows)]
+            Backend::Gpu(g) => g.stats_take(),
+        }
+    }
     fn is_eos(&self, id: u32) -> bool {
         match self {
             Backend::Cpu(m) => {
@@ -360,6 +367,7 @@ fn main() {
     let mut loop_mode = false;
     let mut jsonl = false;
     let mut gpu_flag = false;
+    let mut max_seq: Option<usize> = None;
     let mut i = 0;
     while i < argv.len() {
         let a = argv[i].as_str();
@@ -384,7 +392,12 @@ fn main() {
             "--chat-stream-jsonl" => jsonl = true,
             "--gpu" => gpu_flag = true,
             "--mtp" | "--stream" | "--no-stream" => {}
-            "-s" | "--max-seq" | "--max-new-tokens" => {
+            "-s" | "--max-seq" => {
+                if let Ok(v) = next_val(&mut i).trim().parse::<usize>() {
+                    max_seq = Some(v);
+                }
+            }
+            "--max-new-tokens" => {
                 let _ = next_val(&mut i);
             }
             other => {
@@ -414,7 +427,9 @@ fn main() {
     let backend = if want_gpu {
         #[cfg(windows)]
         {
-            match haomana_engine::gpu::GpuModel::load(&trunk, ple.as_deref()) {
+            let ctx = max_seq.unwrap_or(8192);
+            eprintln!("[native] gpu ctx={ctx}");
+            match haomana_engine::gpu::GpuModel::load_with_ctx(&trunk, ple.as_deref(), ctx) {
                 Ok(g) => Backend::Gpu(g),
                 Err(e) => {
                     eprintln!("[native] gpu load failed: {e}");
@@ -464,6 +479,9 @@ fn main() {
         });
         for req in rx {
             engine.handle(&req);
+            if let Some(line) = engine.backend.stats_report() {
+                eprintln!("[gpu-stats] {line}");
+            }
         }
     } else {
         let mut buf = String::new();
@@ -471,6 +489,9 @@ fn main() {
         if let Ok(req) = serde_json::from_str::<Value>(&buf) {
             let engine = Engine { backend, abort_epoch, sess: RefCell::new(None) };
             engine.handle(&req);
+            if let Some(line) = engine.backend.stats_report() {
+                eprintln!("[gpu-stats] {line}");
+            }
         }
     }
 }

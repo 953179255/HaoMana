@@ -11,6 +11,7 @@ pub mod cpu;
 #[cfg(windows)]
 pub mod gpu;
 pub mod weight;
+pub mod vram;
 
 pub use cpu::{Model, Session};
 

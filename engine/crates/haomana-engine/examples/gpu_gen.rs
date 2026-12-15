@@ -165,5 +165,8 @@ fn main() {
     println!("---\n{text}\n---");
     let (h, m) = model.cache_stats();
     println!("[gpu_gen] expert cache: {} hits / {} misses ({:.1}% hit)", h, m, 100.0 * h as f64 / (h + m).max(1) as f64);
+    if let Some(line) = model.stats_take() {
+        println!("[gpu-stats] {line}");
+    }
     let _ = cfg;
 }
