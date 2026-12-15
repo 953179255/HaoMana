@@ -1,20 +1,31 @@
 //! GPU engine path (plan A): Rust host + Level Zero AOT kernels.
 //!
-//! Dense weights are uploaded once and stay resident in device memory; the MoE
-//! expert weights (16 GiB total, only 8 of 256 used per layer) are streamed
-//! per token into a small device staging buffer. Every matvec runs on the GPU
-//! through the quantised AOT kernels in `kernels/src/haomana.cl`
-//! (BF16/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS). Control flow, norms, gates and the delta
-//! / attention recurrences stay on the host in this first version.
+//! Dense weights are uploaded once and stay resident in device memory. The
+//! hyper-connection (GR) read/write, GDN convolution + delta-rule recurrence
+//! and the MoE activations/combine run as Level Zero kernels on device-resident
+//! buffers and state, so a token only syncs the host where the control flow
+//! needs a value: MoE router logits (expert selection) and the final logits.
+//! QSA attention/indexer and PLE still run on the host for now.
+//!
+//! Expert weights (16 GiB total, 8 of 256 used per layer) live in a VRAM cache
+//! with clock eviction; misses stream through a pinned staging buffer.
 
-use crate::cpu::{self, GdnLayer, Model, QsaLayer, Session};
-use crate::weight::{dot, round_bf16, round_bf16_inplace, sigmoid, silu, softplus, Weight};
+use crate::cpu::{self, Model, QsaLayer, Session};
+use crate::weight::{dot, round_bf16, round_bf16_inplace, sigmoid, silu, Weight};
 use haomana_gguf::{dequant, Gguf};
 use haomana_kernels::KernelBackend;
 use haomana_kernels_l0::{KernelArg, L0Backend};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Instant;
+
+const WG: usize = 64;
+
+#[inline]
+fn wg(n: usize) -> u32 {
+    (n.div_ceil(WG)).max(1) as u32
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct DevWeight {
@@ -52,6 +63,17 @@ struct MoeW {
     down: DevWeight,
 }
 
+/// Device-side GDN layer: small host-side parameters plus persistent state.
+#[derive(Clone, Copy)]
+struct GdnDev {
+    conv_w: u64,     // f32 [conv_c, dc]
+    ssm_norm: u64,   // f32 [s_dim]
+    dt: u64,         // f32 [hv]
+    ssm_a: u64,      // f32 [hv]
+    conv_state: u64, // f32 [dc-1, conv_c]
+    state: u64,      // f32 [hv, s_dim, s_dim]
+}
+
 #[derive(Clone, Copy)]
 struct LayerW {
     hc_attn_down: DevWeight,
@@ -60,15 +82,12 @@ struct LayerW {
     hc_ffn_down: DevWeight,
     hc_ffn_up: DevWeight,
     hc_ffn_inject: DevWeight,
+    hc_attn_norm: u64,
+    hc_ffn_norm: u64,
+    gil: u64, // bf16-rounded f32 [hidden]
+    gdn: Option<GdnDev>,
     attn: AttnW,
     moe: MoeW,
-}
-
-struct GdnHost {
-    conv_w: Vec<f32>,
-    ssm_norm: Vec<f32>,
-    dt: Vec<f32>,
-    ssm_a: Vec<f32>,
 }
 
 struct QsaHost {
@@ -76,14 +95,6 @@ struct QsaHost {
     k_norm: Vec<f32>,
     iq_norm: Vec<f32>,
     ik_norm: Vec<f32>,
-}
-
-struct LayerHost {
-    hc_attn_norm: Vec<f32>,
-    hc_ffn_norm: Vec<f32>,
-    gdn: Option<GdnHost>,
-    qsa: Option<QsaHost>,
-    shexp_gate_in: Vec<f32>,
 }
 
 struct ExpertInfo {
@@ -103,13 +114,48 @@ struct ExpertInfo {
 struct PleDev {
     key: DevWeight,
     value: DevWeight,
+    norm_key: u64,
+    norm_query: u64,
+    norm_conv: u64,
+    conv_w: u64,
 }
 
-struct PleHost {
-    norm_key: Vec<f32>,
-    norm_query: Vec<f32>,
-    norm_conv: Vec<f32>,
-    conv_w: Vec<f32>,
+/// Device-resident activation workspace.
+struct Ws {
+    r: u64,         // [hc, n]
+    xn: u64,        // [hc, n]
+    xq: u64,        // [hc, n]
+    gate: u64,      // [hc, n]
+    lo: u64,        // [lo_len]
+    inj_raw: u64,   // [hc]
+    inject: u64,    // [hc]
+    mixed: u64,     // [n]
+    block_out: u64, // [n]
+    qkv: u64,       // [conv_c]
+    z: u64,         // [v_dim]
+    alpha: u64,     // [hv]
+    beta_raw: u64,  // [hv]
+    dec: u64,       // [hv]
+    beta: u64,      // [hv]
+    h: u64,         // [conv_c]
+    q: u64,         // [qk_dim]
+    k: u64,         // [qk_dim]
+    gy: u64,        // [v_dim]
+    router: u64,    // [n_expert]
+    gu: u64,        // [(2*topk+2)*ff]
+    acts: u64,      // [(topk+1)*ff]
+    downs: u64,     // [(topk+1)*n]
+    weights: u64,   // [topk]
+    g_gate: u64,    // [1]
+    logits: u64,    // [vocab]
+    ple_emb: u64,      // [n]
+    ple_key: u64,      // [hc, n]
+    ple_value: u64,    // [n]
+    ple_key_n: u64,    // [hc, n]
+    ple_query_n: u64,  // [hc, n]
+    ple_gated: u64,    // [hc, n]
+    ple_normed: u64,   // [hc, n]
+    ple_ring: u64,     // [state_len, hc, n]
 }
 
 struct Task {
@@ -144,6 +190,16 @@ fn f32_to_bf16_u16(v: f32) -> u16 {
 
 fn host_vec(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
     Weight::new(g, name)?.dequant_all()
+}
+
+fn upload_f32_vec(be: &L0Backend, v: &[f32]) -> Result<u64, String> {
+    let bytes = v.len().max(1) * 4;
+    let ptr = be.alloc_device(bytes).map_err(|e| format!("alloc f32 vec: {e}"))?;
+    if !v.is_empty() {
+        be.copy_h2d(ptr, v.as_ptr() as *const u8, v.len() * 4)
+            .map_err(|e| format!("h2d f32 vec: {e}"))?;
+    }
+    Ok(ptr)
 }
 
 fn upload_weight(be: &L0Backend, g: &Gguf, name: &str, as_bf16: bool) -> Result<DevWeight, String> {
@@ -181,27 +237,36 @@ fn upload_weight(be: &L0Backend, g: &Gguf, name: &str, as_bf16: bool) -> Result<
     Ok(DevWeight { ptr, ty: t.ggml_type, k: ne0, n: nrows, row_bytes })
 }
 
+static NEXT_STATE_TAG: AtomicU64 = AtomicU64::new(1);
+
 /// GPU-backed Qwen4-Exp model.
 pub struct GpuModel {
     pub model: Model,
     be: L0Backend,
     layers: Vec<LayerW>,
-    hosts: Vec<LayerHost>,
+    qsa_hosts: Vec<Option<QsaHost>>,
     expert_info: Vec<ExpertInfo>,
     head: DevWeight,
-    out_hc_norm: Vec<f32>,
+    out_hc_norm: u64,
     out_hc_down: DevWeight,
     out_hc_up: DevWeight,
     ple: Option<PleDev>,
-    ple_host: Option<PleHost>,
+    // host-staged GEMV workspace (used by the host QSA / PLE paths)
     dev_x: u64,
     dev_y: u64,
     dev_x_bytes: usize,
     dev_y_bytes: usize,
+    // activation / state workspace for the device pipeline
+    ws: Ws,
+    pinned_router: u64,
+    pinned_mixed: u64,
+    pinned_r: u64,
+    pinned_logits: u64,
+    pinned_seq: u64,
+    // expert staging + cache
     pinned_exp: u64,
-    pinned_exp_bytes: usize,
+    _pinned_exp_bytes: usize,
     pub dense_bytes: usize,
-    // Expert VRAM cache: one slot per (layer, expert) record [gate|up|down].
     slot_bytes: usize,
     cache_slots: usize,
     dev_cache: u64,
@@ -211,6 +276,8 @@ pub struct GpuModel {
     cache_hand: Cell<usize>,
     cache_hits: Cell<u64>,
     cache_misses: Cell<u64>,
+    state_tag: u64,
+    quiet: Cell<bool>,
 }
 
 impl GpuModel {
@@ -229,16 +296,16 @@ impl GpuModel {
 
         let mut dense_bytes = 0usize;
         let mut layers = Vec::with_capacity(cfg.n_layer);
-        let mut hosts = Vec::with_capacity(cfg.n_layer);
+        let mut qsa_hosts = Vec::with_capacity(cfg.n_layer);
         let mut expert_info = Vec::with_capacity(cfg.n_layer);
         let n = cfg.hidden_size;
         let ff = cfg.moe_intermediate_size;
+        let hc_dim = cfg.hc * n;
 
         for layer in 0..cfg.n_layer {
             let up = |suffix: &str| -> Result<DevWeight, String> {
                 let name = format!("blk.{layer}.{suffix}");
-                let w = upload_weight(&be, g, &name, false)?;
-                Ok(w)
+                upload_weight(&be, g, &name, false)
             };
             let hc_attn_down = up("hc_attn_down.weight")?;
             let hc_attn_up = up("hc_attn_up.weight")?;
@@ -246,20 +313,35 @@ impl GpuModel {
             let hc_ffn_down = up("hc_ffn_down.weight")?;
             let hc_ffn_up = up("hc_ffn_up.weight")?;
             let hc_ffn_inject = up("hc_ffn_inject.weight")?;
+            let hc_attn_norm =
+                upload_f32_vec(&be, &host_vec(g, &format!("blk.{layer}.hc_attn_norm.weight"))?)?;
+            let hc_ffn_norm =
+                upload_f32_vec(&be, &host_vec(g, &format!("blk.{layer}.hc_ffn_norm.weight"))?)?;
+            let mut gil_v = host_vec(g, &format!("blk.{layer}.ffn_gate_inp_shexp.weight"))?;
+            round_bf16_inplace(&mut gil_v);
+            let gil = upload_f32_vec(&be, &gil_v)?;
 
-            let (attn, gdn_host, qsa_host) = if cfg.recurrent_layers[layer] {
+            let (attn, gdn) = if cfg.recurrent_layers[layer] {
                 let qkv = up("attn_qkv.weight")?;
                 let gate = up("attn_gate.weight")?;
                 let out = up("ssm_out.weight")?;
                 let alpha = up("ssm_alpha.weight")?;
                 let beta = up("ssm_beta.weight")?;
-                let gh = GdnHost {
-                    conv_w: host_vec(g, &format!("blk.{layer}.ssm_conv1d.weight"))?,
-                    ssm_norm: host_vec(g, &format!("blk.{layer}.ssm_norm.weight"))?,
-                    dt: host_vec(g, &format!("blk.{layer}.ssm_dt.bias"))?,
-                    ssm_a: host_vec(g, &format!("blk.{layer}.ssm_a"))?,
-                };
-                (AttnW::Gdn { qkv, gate, out, alpha, beta }, Some(gh), None)
+                let conv_w = upload_f32_vec(&be, &host_vec(g, &format!("blk.{layer}.ssm_conv1d.weight"))?)?;
+                let ssm_norm = upload_f32_vec(&be, &host_vec(g, &format!("blk.{layer}.ssm_norm.weight"))?)?;
+                let dt = upload_f32_vec(&be, &host_vec(g, &format!("blk.{layer}.ssm_dt.bias"))?)?;
+                let ssm_a = upload_f32_vec(&be, &host_vec(g, &format!("blk.{layer}.ssm_a"))?)?;
+                let conv_state = be
+                    .alloc_device((cfg.ssm_d_conv - 1) * cfg.ssm_conv_channels * 4)
+                    .map_err(|e| format!("alloc conv state L{layer}: {e}"))?;
+                let sn = cfg.ssm_v_heads * cfg.ssm_state * cfg.ssm_state;
+                let state = be
+                    .alloc_device(sn * 4)
+                    .map_err(|e| format!("alloc ssm state L{layer} ({} MiB): {e}", sn * 4 / 1048576))?;
+                (
+                    AttnW::Gdn { qkv, gate, out, alpha, beta },
+                    Some(GdnDev { conv_w, ssm_norm, dt, ssm_a, conv_state, state }),
+                )
             } else {
                 let q = up("attn_q.weight")?;
                 let k = up("attn_k.weight")?;
@@ -273,22 +355,18 @@ impl GpuModel {
                     iq_norm: host_vec(g, &format!("blk.{layer}.indexer.q_norm.weight"))?,
                     ik_norm: host_vec(g, &format!("blk.{layer}.indexer.k_norm.weight"))?,
                 };
-                (AttnW::Qsa { q, k, v, o, iq, ik }, None, Some(qh))
+                qsa_hosts.push(Some(qh));
+                (AttnW::Qsa { q, k, v, o, iq, ik }, None)
             };
+            if cfg.recurrent_layers[layer] {
+                qsa_hosts.push(None);
+            }
 
             let router = upload_weight(&be, g, &format!("blk.{layer}.ffn_gate_inp.weight"), true)?;
             let sgate = up("ffn_gate_shexp.weight")?;
             let sup = up("ffn_up_shexp.weight")?;
             let sdown = up("ffn_down_shexp.weight")?;
             let moe = MoeW { router, gate: sgate, up: sup, down: sdown };
-
-            let host = LayerHost {
-                hc_attn_norm: host_vec(g, &format!("blk.{layer}.hc_attn_norm.weight"))?,
-                hc_ffn_norm: host_vec(g, &format!("blk.{layer}.hc_ffn_norm.weight"))?,
-                gdn: gdn_host,
-                qsa: qsa_host,
-                shexp_gate_in: host_vec(g, &format!("blk.{layer}.ffn_gate_inp_shexp.weight"))?,
-            };
 
             // Expert tensor geometry (weights stay in the mmap; staged per token).
             let find_expert = |suffix: &str| -> Result<(String, u32, usize, usize), String> {
@@ -327,29 +405,30 @@ impl GpuModel {
                 hc_ffn_down,
                 hc_ffn_up,
                 hc_ffn_inject,
+                hc_attn_norm,
+                hc_ffn_norm,
+                gil,
+                gdn,
                 attn,
                 moe,
             });
-            hosts.push(host);
         }
 
         let head = upload_weight(&be, g, "output.weight", false)?;
-        let out_hc_norm = host_vec(g, "output_hc_norm.weight")?;
+        let out_hc_norm = upload_f32_vec(&be, &host_vec(g, "output_hc_norm.weight")?)?;
         let out_hc_down = upload_weight(&be, g, "output_hc_down.weight", false)?;
         let out_hc_up = upload_weight(&be, g, "output_hc_up.weight", false)?;
 
-        let (ple, ple_host) = if let Some(pl) = cfg.ple_layer {
+        let ple = if let Some(pl) = cfg.ple_layer {
             let key = upload_weight(&be, g, &format!("blk.{pl}.ple_key.weight"), false)?;
             let value = upload_weight(&be, g, &format!("blk.{pl}.ple_value.weight"), false)?;
-            let ph = PleHost {
-                norm_key: host_vec(g, &format!("blk.{pl}.ple_norm_key.weight"))?,
-                norm_query: host_vec(g, &format!("blk.{pl}.ple_norm_query.weight"))?,
-                norm_conv: host_vec(g, &format!("blk.{pl}.ple_norm_conv.weight"))?,
-                conv_w: host_vec(g, &format!("blk.{pl}.ple_conv1d.weight"))?,
-            };
-            (Some(PleDev { key, value }), Some(ph))
+            let norm_key = upload_f32_vec(&be, &host_vec(g, &format!("blk.{pl}.ple_norm_key.weight"))?)?;
+            let norm_query = upload_f32_vec(&be, &host_vec(g, &format!("blk.{pl}.ple_norm_query.weight"))?)?;
+            let norm_conv = upload_f32_vec(&be, &host_vec(g, &format!("blk.{pl}.ple_norm_conv.weight"))?)?;
+            let conv_w = upload_f32_vec(&be, &host_vec(g, &format!("blk.{pl}.ple_conv1d.weight"))?)?;
+            Some(PleDev { key, value, norm_key, norm_query, norm_conv, conv_w })
         } else {
-            (None, None)
+            None
         };
 
         // Sum up everything uploaded (for the VRAM report).
@@ -389,17 +468,82 @@ impl GpuModel {
         let topk = cfg.n_expert_used;
         let slot_bytes = expert_info[0].gate_bytes + expert_info[0].up_bytes + expert_info[0].down_bytes;
         let pinned_exp_bytes = topk * slot_bytes;
-        let dev_x_bytes = 1usize << 20; // 1 MiB (max x blob: 8192 f32)
-        let dev_y_bytes = 1usize << 21; // 2 MiB (max y: 248320 f32 logits)
+        let dev_x_bytes = 1usize << 20;
+        let dev_y_bytes = 1usize << 21;
         let dev_x = be.alloc_device(dev_x_bytes).map_err(|e| format!("alloc dev_x: {e}"))?;
         let dev_y = be.alloc_device(dev_y_bytes).map_err(|e| format!("alloc dev_y: {e}"))?;
         let pinned_exp = be.alloc_host_pinned(pinned_exp_bytes).map_err(|e| format!("alloc pinned experts: {e}"))?;
 
-        // Expert VRAM cache: fill the remaining VRAM with as many expert slots as fit.
-        // 4096 slots = 6.5 GiB (+1.92 GiB dense) leaves headroom under the 9.71 GiB heap.
+        // Device activation workspace.
+        let f32buf = |count: usize, what: &str| -> Result<u64, String> {
+            be.alloc_device(count.max(1) * 4).map_err(|e| format!("alloc ws {what}: {e}"))
+        };
+        let s_dim = cfg.ssm_state;
+        let hv = cfg.ssm_v_heads;
+        let hk = cfg.ssm_k_heads;
+        let conv_c = cfg.ssm_conv_channels;
+        let v_dim = cfg.ssm_value_dim;
+        let lr = cfg.hc_lr;
+        let lo_len = layers
+            .iter()
+            .map(|l| l.hc_attn_down.n.max(l.hc_ffn_down.n))
+            .max()
+            .unwrap_or(lr)
+            .max(lr)
+            .max(out_hc_down.n);
+        let ws = Ws {
+            r: f32buf(hc_dim, "r")?,
+            xn: f32buf(hc_dim, "xn")?,
+            xq: f32buf(hc_dim, "xq")?,
+            gate: f32buf(hc_dim, "gate")?,
+            lo: f32buf(lo_len, "lo")?,
+            inj_raw: f32buf(cfg.hc, "inj_raw")?,
+            inject: f32buf(cfg.hc, "inject")?,
+            mixed: f32buf(n, "mixed")?,
+            block_out: f32buf(n, "block_out")?,
+            qkv: f32buf(conv_c, "qkv")?,
+            z: f32buf(v_dim, "z")?,
+            alpha: f32buf(hv, "alpha")?,
+            beta_raw: f32buf(hv, "beta_raw")?,
+            dec: f32buf(hv, "dec")?,
+            beta: f32buf(hv, "beta")?,
+            h: f32buf(conv_c, "h")?,
+            q: f32buf(hk * s_dim, "q")?,
+            k: f32buf(hk * s_dim, "k")?,
+            gy: f32buf(v_dim, "gy")?,
+            router: f32buf(cfg.n_expert, "router")?,
+            gu: f32buf((2 * topk + 2) * ff, "gu")?,
+            acts: f32buf((topk + 1) * ff, "acts")?,
+            downs: f32buf((topk + 1) * n, "downs")?,
+            weights: f32buf(topk, "weights")?,
+            g_gate: f32buf(1, "g_gate")?,
+            logits: f32buf(cfg.vocab_size, "logits")?,
+            ple_emb: f32buf(n, "ple_emb")?,
+            ple_key: f32buf(hc_dim, "ple_key")?,
+            ple_value: f32buf(n, "ple_value")?,
+            ple_key_n: f32buf(hc_dim, "ple_key_n")?,
+            ple_query_n: f32buf(hc_dim, "ple_query_n")?,
+            ple_gated: f32buf(hc_dim, "ple_gated")?,
+            ple_normed: f32buf(hc_dim, "ple_normed")?,
+            ple_ring: f32buf((cfg.ple_conv_kernel.max(1) - 1).max(1) * cfg.ple_dilation * hc_dim, "ple_ring")?,
+        };
+        let pinned_router = be.alloc_host_pinned(cfg.n_expert * 4).map_err(|e| format!("alloc pinned_router: {e}"))?;
+        let pinned_mixed = be.alloc_host_pinned(n * 4).map_err(|e| format!("alloc pinned_mixed: {e}"))?;
+        let pinned_r = be.alloc_host_pinned(hc_dim * 4).map_err(|e| format!("alloc pinned_r: {e}"))?;
+        let pinned_logits = be.alloc_host_pinned(cfg.vocab_size * 4).map_err(|e| format!("alloc pinned_logits: {e}"))?;
+        let pinned_seq = be.alloc_host_pinned(2048 * 8).map_err(|e| format!("alloc pinned_seq: {e}"))?;
+
+        // Expert VRAM cache: keep the total resident working set (~8.9 GiB with
+        // 4352 slots) inside the WDDM residency budget; past ~9 GiB the driver
+        // starts evicting dense weights to shared system memory (the 417 MB
+        // Q6_K head GEMV was measured 4.5 ms resident vs 26 ms evicted).
+        let budget = 7500u64 * 1024 * 1024;
+        let extra = 96u64 * 1024 * 1024; // states + workspace + small weights + logits
+        let avail = budget.saturating_sub(dense_bytes as u64 + extra);
+        let mut want = ((avail / slot_bytes as u64) as usize / 256) * 256;
         let mut cache_slots = 0usize;
         let mut dev_cache = 0u64;
-        for want in [4608usize, 4096, 3072, 2048, 1024, 256, 64] {
+        while want >= 64 {
             let bytes = want * slot_bytes;
             match be.alloc_device(bytes) {
                 Ok(p) => {
@@ -407,49 +551,14 @@ impl GpuModel {
                     dev_cache = p;
                     break;
                 }
-                Err(e) => eprintln!("[gpu] expert cache alloc {want} slots failed: {e}"),
+                Err(e) => {
+                    eprintln!("[gpu] expert cache alloc {want} slots failed: {e}");
+                    want -= 256;
+                }
             }
         }
         if cache_slots == 0 {
             return Err("cannot allocate any expert cache slots".into());
-        }
-        // Warm up every kernel once at load so the first request does not pay any
-        // lazy module/pipeline setup (measured: first IQ4_XS/Q4_K launch +270 ms).
-        {
-            let wk = 256usize;
-            let wn = 8usize;
-            let wx = vec![0f32; wk];
-            let dx = be.alloc_device(wk * 4).map_err(|e| format!("warmup dx: {e}"))?;
-            let dy = be.alloc_device(wn * 4).map_err(|e| format!("warmup dy: {e}"))?;
-            let dw = be.alloc_device(8192).map_err(|e| format!("warmup dw: {e}"))?;
-            let zeros = vec![0u8; 8192];
-            be.copy_h2d(dx, wx.as_ptr() as *const u8, wk * 4).map_err(|e| e.to_string())?;
-            be.copy_h2d(dw, zeros.as_ptr(), zeros.len()).map_err(|e| e.to_string())?;
-            for name in [
-                "hm_gemv_bf16",
-                "hm_gemv_q8_0",
-                "hm_gemv_q4_k",
-                "hm_gemv_q5_k",
-                "hm_gemv_q6_k",
-                "hm_gemv_iq4_xs",
-            ] {
-                be.launch(
-                    name,
-                    &[
-                        KernelArg::Ptr(dy),
-                        KernelArg::Ptr(dx),
-                        KernelArg::Ptr(dw),
-                        KernelArg::U32(wn as u32),
-                        KernelArg::U32(wk as u32),
-                    ],
-                    [wn as u32, 1, 1],
-                )
-                .map_err(|e| format!("warmup {name}: {e}"))?;
-            }
-            be.sync_inner().map_err(|e| e.to_string())?;
-            let _ = be.free(dx);
-            let _ = be.free(dy);
-            let _ = be.free(dw);
         }
 
         let cache_map = RefCell::new(HashMap::new());
@@ -468,24 +577,29 @@ impl GpuModel {
             pinned_exp_bytes as f64 / 1048576.0,
             t0.elapsed().as_secs_f32()
         );
-        Ok(GpuModel {
+        let m = GpuModel {
             model,
             be,
             layers,
-            hosts,
+            qsa_hosts,
             expert_info,
             head,
             out_hc_norm,
             out_hc_down,
             out_hc_up,
             ple,
-            ple_host,
             dev_x,
             dev_y,
             dev_x_bytes,
             dev_y_bytes,
+            ws,
+            pinned_router,
+            pinned_mixed,
+            pinned_r,
+            pinned_logits,
+            pinned_seq,
             pinned_exp,
-            pinned_exp_bytes,
+            _pinned_exp_bytes: pinned_exp_bytes,
             dense_bytes,
             slot_bytes,
             cache_slots,
@@ -496,9 +610,53 @@ impl GpuModel {
             cache_hand,
             cache_hits: Cell::new(0),
             cache_misses: Cell::new(0),
-        })
+            state_tag: NEXT_STATE_TAG.fetch_add(1, AtomicOrdering::SeqCst),
+            quiet: Cell::new(true),
+        };
+        // Warm up every kernel (first launch sets up pipelines) and the expert
+        // cache with one dummy forward; the scratch session's state is zeroed
+        // again for the first real session (fresh state tag).
+        if std::env::var_os("HAOMANA_NO_WARMUP").is_none() {
+            let t = Instant::now();
+            let mut scratch = Session::new(&m.model);
+            m.forward_token(&mut scratch, 0)?;
+            m.cache_hits.set(0);
+            m.cache_misses.set(0);
+            eprintln!("[gpu] warmup forward {:.2}s", t.elapsed().as_secs_f32());
+        }
+        m.quiet.set(false);
+        Ok(m)
     }
 
+    #[inline]
+    fn bar(&self) -> Result<(), String> {
+        self.be.append_barrier().map_err(|e| e.to_string())
+    }
+
+    fn seq_mark(&self, idx: usize) -> Result<(), String> {
+        self.be
+            .append_timestamp(self.pinned_seq + (idx as u64) * 8)
+            .map_err(|e| format!("timestamp: {e}"))
+    }
+
+    fn enqueue_gemv(&self, w: &DevWeight, x: u64, y: u64) -> Result<(), String> {
+        let name = kernel_for(w.ty)?;
+        self.be
+            .launch(
+                name,
+                &[
+                    KernelArg::Ptr(y),
+                    KernelArg::Ptr(x),
+                    KernelArg::Ptr(w.ptr),
+                    KernelArg::U32(w.n as u32),
+                    KernelArg::U32(w.k as u32),
+                ],
+                [w.n as u32, 1, 1],
+            )
+            .map_err(|e| format!("launch {name}: {e}"))
+    }
+
+    // ---------------------------------------------------------- host GEMV path
     fn gemv_batch(&self, x: &[f32], ws: &[DevWeight]) -> Result<Vec<Vec<f32>>, String> {
         let mut tasks = Vec::with_capacity(ws.len());
         let mut off = 0usize;
@@ -577,223 +735,107 @@ impl GpuModel {
         Ok(out)
     }
 
-    // ------------------------------------------------------------------ GR
+    // -------------------------------------------------------- device GR kernels
 
-    fn gr_read(&self, layer: usize, ffn: bool, r: &[f32], with_inject: bool) -> Result<(Vec<f32>, Vec<f32>), String> {
+    /// Hyper-connection read entirely on device: r -> xn/xq -> w_down -> lo ->
+    /// w_up -> gate -> mixed (and inject when `w_inject` is present).
+    fn gr_read_core(&self, gamma: u64, w_down: &DevWeight, w_up: &DevWeight, w_inject: Option<&DevWeight>) -> Result<(), String> {
         let cfg = &self.model.cfg;
         let n = cfg.hidden_size;
         let hc = cfg.hc;
         let lr = cfg.hc_lr;
-        let hc_dim = hc * n;
-        let (w_norm, w_down, w_up, w_inject) = if ffn {
-            (
-                &self.hosts[layer].hc_ffn_norm,
-                &self.layers[layer].hc_ffn_down,
-                &self.layers[layer].hc_ffn_up,
-                &self.layers[layer].hc_ffn_inject,
+        let ws = &self.ws;
+        self.be
+            .launch(
+                "hm_gr_norm",
+                &[
+                    KernelArg::Ptr(ws.xn),
+                    KernelArg::Ptr(ws.xq),
+                    KernelArg::Ptr(ws.r),
+                    KernelArg::Ptr(gamma),
+                    KernelArg::U32(n as u32),
+                    KernelArg::U32(hc as u32),
+                    KernelArg::F32(cfg.rms_eps),
+                ],
+                [hc as u32, 1, 1],
             )
-        } else {
-            (
-                &self.hosts[layer].hc_attn_norm,
-                &self.layers[layer].hc_attn_down,
-                &self.layers[layer].hc_attn_up,
-                &self.layers[layer].hc_attn_inject,
+            .map_err(|e| format!("hm_gr_norm: {e}"))?;
+        self.bar()?;
+        self.enqueue_gemv(w_down, ws.xq, ws.lo)?;
+        if let Some(wi) = w_inject {
+            self.enqueue_gemv(wi, ws.xq, ws.inj_raw)?;
+        }
+        self.bar()?;
+        self.be
+            .launch(
+                "hm_gr_lo",
+                &[KernelArg::Ptr(ws.lo), KernelArg::Ptr(ws.lo), KernelArg::U32(lr as u32), KernelArg::F32(hc as f32)],
+                [wg(lr), 1, 1],
             )
-        };
-        let mut xn = vec![0f32; hc_dim];
-        for c in 0..hc {
-            let row = &r[c * n..(c + 1) * n];
-            let ss: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
-            let inv = (1.0 / (ss / n as f64 + cfg.rms_eps as f64).sqrt()) as f32;
-            for d in 0..n {
-                xn[c * n + d] = row[d] * inv * w_norm[c * n + d];
-            }
+            .map_err(|e| format!("hm_gr_lo: {e}"))?;
+        if let Some(wi) = w_inject {
+            self.be
+                .launch(
+                    "hm_gr_inject",
+                    &[KernelArg::Ptr(ws.inject), KernelArg::Ptr(ws.inj_raw), KernelArg::U32(wi.n as u32)],
+                    [wg(wi.n), 1, 1],
+                )
+                .map_err(|e| format!("hm_gr_inject: {e}"))?;
         }
-        let mut xq = xn.clone();
-        round_bf16_inplace(&mut xq);
+        self.bar()?;
+        self.enqueue_gemv(w_up, ws.lo, ws.gate)?;
+        self.bar()?;
+        self.be
+            .launch(
+                "hm_gr_mix",
+                &[
+                    KernelArg::Ptr(ws.mixed),
+                    KernelArg::Ptr(ws.xn),
+                    KernelArg::Ptr(ws.gate),
+                    KernelArg::U32(n as u32),
+                    KernelArg::U32(hc as u32),
+                ],
+                [wg(n), 1, 1],
+            )
+            .map_err(|e| format!("hm_gr_mix: {e}"))?;
+        self.bar()
+    }
 
-        let mut ws = vec![*w_down];
-        if with_inject {
-            ws.push(*w_inject);
-        }
-        let outs = self.gemv_batch(&xq, &ws)?;
-        let mut lo: Vec<f32> = outs[0].iter().map(|&v| round_bf16(silu(v / hc as f32))).collect();
-        if lo.len() < lr {
-            return Err(format!("gr_read: w_down produced {} < hc_lr {lr}", lo.len()));
-        }
-        lo.truncate(lr);
-        let gate = self.gemv1(&lo, w_up)?;
-        if gate.len() != hc_dim {
-            return Err(format!("gr_read: w_up produced {} != hc_dim {hc_dim}", gate.len()));
-        }
-        let mut mixed = vec![0f32; n];
-        for c in 0..hc {
-            for d in 0..n {
-                mixed[d] += xn[c * n + d] * sigmoid(gate[c * n + d]);
-            }
-        }
-        for v in mixed.iter_mut() {
-            *v = round_bf16(*v / hc as f32);
-        }
-        let inject = if with_inject {
-            let mut inj = outs[1].clone();
-            for v in inj.iter_mut() {
-                *v = round_bf16(*v);
-            }
-            inj
+    fn gr_read_dev(&self, layer: usize, ffn: bool) -> Result<(), String> {
+        let lw = &self.layers[layer];
+        if ffn {
+            self.gr_read_core(lw.hc_ffn_norm, &lw.hc_ffn_down, &lw.hc_ffn_up, Some(&lw.hc_ffn_inject))
         } else {
-            vec![0f32; hc]
-        };
-        Ok((mixed, inject))
+            self.gr_read_core(lw.hc_attn_norm, &lw.hc_attn_down, &lw.hc_attn_up, Some(&lw.hc_attn_inject))
+        }
     }
 
-    fn gr_read_output(&self, r: &[f32]) -> Result<Vec<f32>, String> {
+    fn gr_read_out_dev(&self) -> Result<(), String> {
+        self.gr_read_core(self.out_hc_norm, &self.out_hc_down, &self.out_hc_up, None)
+    }
+
+    /// r[c, d] = bf16(r[c, d] + block_out[d] * 2*sigmoid(inject[c] / hc)).
+    fn gr_write_dev(&self) -> Result<(), String> {
         let cfg = &self.model.cfg;
-        let n = cfg.hidden_size;
-        let hc = cfg.hc;
-        let hc_dim = hc * n;
-        let lr = cfg.hc_lr;
-        let w_norm = &self.out_hc_norm;
-        let mut xn = vec![0f32; hc_dim];
-        for c in 0..hc {
-            let row = &r[c * n..(c + 1) * n];
-            let ss: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
-            let inv = (1.0 / (ss / n as f64 + cfg.rms_eps as f64).sqrt()) as f32;
-            for d in 0..n {
-                xn[c * n + d] = row[d] * inv * w_norm[c * n + d];
-            }
-        }
-        let mut xq = xn.clone();
-        round_bf16_inplace(&mut xq);
-        let lo_pre = self.gemv1(&xq, &self.out_hc_down)?;
-        let mut lo: Vec<f32> = lo_pre.iter().map(|&v| round_bf16(silu(v / hc as f32))).collect();
-        lo.truncate(lr);
-        let gate = self.gemv1(&lo, &self.out_hc_up)?;
-        if gate.len() != hc_dim {
-            return Err(format!("output_hc: up produced {} != hc_dim {hc_dim}", gate.len()));
-        }
-        let mut mixed = vec![0f32; n];
-        for c in 0..hc {
-            for d in 0..n {
-                mixed[d] += xn[c * n + d] * sigmoid(gate[c * n + d]);
-            }
-        }
-        for v in mixed.iter_mut() {
-            *v = round_bf16(*v / hc as f32);
-        }
-        Ok(mixed)
+        self.be
+            .launch(
+                "hm_gr_write",
+                &[
+                    KernelArg::Ptr(self.ws.r),
+                    KernelArg::Ptr(self.ws.block_out),
+                    KernelArg::Ptr(self.ws.inject),
+                    KernelArg::U32(cfg.hidden_size as u32),
+                    KernelArg::U32(cfg.hc as u32),
+                ],
+                [cfg.hc as u32, 1, 1],
+            )
+            .map_err(|e| format!("hm_gr_write: {e}"))?;
+        self.bar()
     }
 
-    // ------------------------------------------------------------------ PLE
+    // -------------------------------------------------------- device GDN layer
 
-    fn ple_update(&self, s: &mut Session, r: &mut [f32], _pos: usize) -> Result<(), String> {
-        let cfg = &self.model.cfg;
-        let n = cfg.hidden_size;
-        let hc = cfg.hc;
-        let hc_dim = hc * n;
-        let table = self
-            .model
-            .ple_table
-            .as_ref()
-            .ok_or_else(|| "PLE layer present but no PLE table shard loaded".to_string())?;
-        let n_heads = cfg.ple_heads_per_ngram * (cfg.ple_ngram - 1);
-        let head_dim = cfg.ple_head_dim;
-        if n_heads * head_dim != n {
-            return Err(format!("PLE: {n_heads} heads x {head_dim} != n_embd {n}"));
-        }
-        let eos = cfg.ple_eos;
-        let t0 = s.last_token.ok_or_else(|| "PLE: no current token".to_string())?;
-        let p1 = s.tokens.last().copied().unwrap_or(-1);
-        let p2 = if s.tokens.len() >= 2 { s.tokens[s.tokens.len() - 2] } else { -1 };
-        let s1 = if p1 < 0 || p1 == eos { eos } else { p1 };
-        let s2 = if p2 < 0 || p2 == eos || s1 == eos { eos } else { p2 };
-        let mut rows = vec![0u64; n_heads];
-        for h in 0..n_heads {
-            let (mixed, vocab) = if h < cfg.ple_heads_per_ngram {
-                let m = (t0 as i64 as u64).wrapping_mul(cfg.ple_mult[0])
-                    ^ (s1 as i64 as u64).wrapping_mul(cfg.ple_mult[1]);
-                (m, cfg.ple_vocab[h])
-            } else {
-                let m = (t0 as i64 as u64).wrapping_mul(cfg.ple_mult[0])
-                    ^ (s1 as i64 as u64).wrapping_mul(cfg.ple_mult[1])
-                    ^ (s2 as i64 as u64).wrapping_mul(cfg.ple_mult[2]);
-                (m, cfg.ple_vocab[h])
-            };
-            rows[h] = mixed % vocab + cfg.ple_offsets[h];
-        }
-        let tw = Weight::new(table, "per_layer_token_embd.weight")?;
-        if tw.ne0 != head_dim {
-            return Err(format!("PLE table row width {} != {head_dim}", tw.ne0));
-        }
-        let mut emb = vec![0f32; n];
-        for h in 0..n_heads {
-            let row = rows[h] as usize;
-            if row >= tw.nrows {
-                return Err(format!("PLE row {row} out of range {}", tw.nrows));
-            }
-            let mut buf = vec![0f32; head_dim];
-            tw.dequant_row(row, &mut buf)?;
-            for v in buf.iter_mut() {
-                *v = round_bf16(*v);
-            }
-            emb[h * head_dim..(h + 1) * head_dim].copy_from_slice(&buf);
-        }
-        let (ple, host) = match (&self.ple, &self.ple_host) {
-            (Some(p), Some(h)) => (p, h),
-            _ => return Err("PLE: device weights not loaded".into()),
-        };
-        let outs = self.gemv_batch(&emb, &[ple.key, ple.value])?;
-        let key = &outs[0];
-        let value = &outs[1];
-        if key.len() != hc_dim || value.len() != n {
-            return Err(format!("PLE: key {} (want {hc_dim}), value {} (want {n})", key.len(), value.len()));
-        }
-        let mut key_n = cpu::grouped_norm(key, &host.norm_key, hc, n, cfg.rms_eps);
-        let mut query_n = cpu::grouped_norm(r, &host.norm_query, hc, n, cfg.rms_eps);
-        round_bf16_inplace(&mut key_n);
-        round_bf16_inplace(&mut query_n);
-        let mut value_r = value.clone();
-        round_bf16_inplace(&mut value_r);
-
-        let inv_sqrt = 1.0f32 / (n as f32).sqrt();
-        let mut gated = vec![0f32; hc_dim];
-        for c in 0..hc {
-            let raw = dot(&key_n[c * n..(c + 1) * n], &query_n[c * n..(c + 1) * n]) * inv_sqrt;
-            let sign = if raw >= 0.0 { 1.0 } else { -1.0 };
-            let g = sign * raw.abs().max(1e-6).sqrt();
-            let gate = sigmoid(g);
-            for d in 0..n {
-                gated[c * n + d] = round_bf16(value_r[d] * gate);
-            }
-        }
-        let mut normalized = cpu::grouped_norm(&gated, &host.norm_conv, hc, n, cfg.rms_eps);
-        round_bf16_inplace(&mut normalized);
-
-        let state_len = (cfg.ple_conv_kernel - 1) * cfg.ple_dilation;
-        let head = s.ple_head;
-        let r0 = head;
-        let r1 = (head + cfg.ple_dilation) % state_len;
-        let r2 = (head + 2 * cfg.ple_dilation) % state_len;
-        let ring = &s.ple_ring;
-        for c in 0..hc_dim {
-            let w = &host.conv_w[c * cfg.ple_conv_kernel..(c + 1) * cfg.ple_conv_kernel];
-            let conv_val = ring[r0 * hc_dim + c] * w[0]
-                + ring[r1 * hc_dim + c] * w[1]
-                + ring[r2 * hc_dim + c] * w[2]
-                + normalized[c] * w[3];
-            let elem = round_bf16(gated[c] + silu(conv_val));
-            r[c] = round_bf16(r[c] + elem);
-        }
-        for c in 0..hc_dim {
-            s.ple_ring[head * hc_dim + c] = normalized[c];
-        }
-        s.ple_head = (head + 1) % state_len;
-        Ok(())
-    }
-
-    // ------------------------------------------------------------------ GDN
-
-    fn gdn_layer(&self, layer: usize, st: &mut GdnLayer, x: &[f32]) -> Result<Vec<f32>, String> {
+    fn gdn_layer_dev(&self, layer: usize) -> Result<(), String> {
         let cfg = &self.model.cfg;
         let n = cfg.hidden_size;
         let s_dim = cfg.ssm_state;
@@ -802,120 +844,101 @@ impl GpuModel {
         let conv_c = cfg.ssm_conv_channels;
         let dc = cfg.ssm_d_conv;
         let qk_dim = hk * s_dim;
-        let v_dim = hv * s_dim;
-
-        let (qkv_w, z_w, out_w, alpha_w, beta_w) = match self.layers[layer].attn {
+        let lw = &self.layers[layer];
+        let gd = lw.gdn.ok_or_else(|| format!("gdn L{layer}: missing device state"))?;
+        let (qkv_w, z_w, out_w, alpha_w, beta_w) = match lw.attn {
             AttnW::Gdn { qkv, gate, out, alpha, beta } => (qkv, gate, out, alpha, beta),
-            _ => return Err(format!("gdn_layer called on non-recurrent layer {layer}")),
+            _ => return Err(format!("gdn_layer_dev called on non-recurrent layer {layer}")),
         };
-        let hw = self.hosts[layer].gdn.as_ref().ok_or_else(|| format!("L{layer}: missing GDN host weights"))?;
-        let outs = self.gemv_batch(x, &[qkv_w, z_w, alpha_w, beta_w])?;
-        let qkv = &outs[0];
-        let z = &outs[1];
-        let alpha = &outs[2];
-        let beta_raw = &outs[3];
-        if qkv.len() != conv_c || z.len() != v_dim || alpha.len() != hv || beta_raw.len() != hv {
-            return Err(format!(
-                "gdn L{layer}: shapes qkv {} z {} alpha {} beta {}",
-                qkv.len(),
-                z.len(),
-                alpha.len(),
-                beta_raw.len()
-            ));
-        }
-
-        let mut h = vec![0f32; conv_c];
-        for c in 0..conv_c {
-            let w = &hw.conv_w[c * dc..(c + 1) * dc];
-            let mut acc = 0f32;
-            for i in 0..dc - 1 {
-                acc += st.conv[i * conv_c + c] * w[i];
-            }
-            acc += qkv[c] * w[dc - 1];
-            h[c] = silu(acc);
-        }
-        for i in 0..dc - 2 {
-            for c in 0..conv_c {
-                st.conv[i * conv_c + c] = st.conv[(i + 1) * conv_c + c];
-            }
-        }
-        for c in 0..conv_c {
-            st.conv[(dc - 2) * conv_c + c] = qkv[c];
-        }
-
-        let mut q = h[..qk_dim].to_vec();
-        let mut k = h[qk_dim..2 * qk_dim].to_vec();
-        for head in 0..hk {
-            cpu::l2_norm_row(&mut q[head * s_dim..(head + 1) * s_dim], cfg.rms_eps);
-            cpu::l2_norm_row(&mut k[head * s_dim..(head + 1) * s_dim], cfg.rms_eps);
-        }
+        let ws = &self.ws;
+        self.enqueue_gemv(&qkv_w, ws.mixed, ws.qkv)?;
+        self.enqueue_gemv(&z_w, ws.mixed, ws.z)?;
+        self.enqueue_gemv(&alpha_w, ws.mixed, ws.alpha)?;
+        self.enqueue_gemv(&beta_w, ws.mixed, ws.beta_raw)?;
+        self.bar()?;
+        self.be
+            .launch(
+                "hm_gdn_conv",
+                &[
+                    KernelArg::Ptr(ws.h),
+                    KernelArg::Ptr(ws.qkv),
+                    KernelArg::Ptr(gd.conv_state),
+                    KernelArg::Ptr(gd.conv_w),
+                    KernelArg::U32(conv_c as u32),
+                    KernelArg::U32(dc as u32),
+                ],
+                [wg(conv_c), 1, 1],
+            )
+            .map_err(|e| format!("hm_gdn_conv: {e}"))?;
+        self.bar()?;
         let q_scale = 1.0f32 / (s_dim as f32).sqrt();
-        for v in q.iter_mut() {
-            *v *= q_scale;
-        }
-        let v = &h[2 * qk_dim..2 * qk_dim + v_dim];
-
-        let mut gate = vec![0f32; hv];
-        let mut beta = vec![0f32; hv];
-        for i in 0..hv {
-            gate[i] = hw.ssm_a[i] * softplus(alpha[i] + hw.dt[i]);
-            beta[i] = sigmoid(beta_raw[i]);
-        }
-
-        let mut o = vec![0f32; v_dim];
-        let mut sk = vec![0f32; s_dim];
-        for head in 0..hv {
-            let kh = head % hk;
-            let dec = gate[head].exp();
-            let col = &mut st.state[head * s_dim * s_dim..(head + 1) * s_dim * s_dim];
-            for v0 in col.iter_mut() {
-                *v0 *= dec;
-            }
-            let k_row = &k[kh * s_dim..(kh + 1) * s_dim];
-            sk.fill(0.0);
-            for i in 0..s_dim {
-                let ki = k_row[i];
-                let row = &col[i * s_dim..(i + 1) * s_dim];
-                for j in 0..s_dim {
-                    sk[j] += row[j] * ki;
-                }
-            }
-            let b = beta[head];
-            let mut d = vec![0f32; s_dim];
-            for j in 0..s_dim {
-                d[j] = (v[head * s_dim + j] - sk[j]) * b;
-            }
-            let out_h = &mut o[head * s_dim..(head + 1) * s_dim];
-            out_h.fill(0.0);
-            let q_row = &q[kh * s_dim..(kh + 1) * s_dim];
-            for i in 0..s_dim {
-                let ki = k_row[i];
-                let qi = q_row[i];
-                let row = &mut col[i * s_dim..(i + 1) * s_dim];
-                for j in 0..s_dim {
-                    let sv = row[j] + ki * d[j];
-                    row[j] = sv;
-                    out_h[j] += sv * qi;
-                }
-            }
-        }
-
-        let mut y = vec![0f32; v_dim];
-        for head in 0..hv {
-            let o_row = &o[head * s_dim..(head + 1) * s_dim];
-            let ss: f64 = o_row.iter().map(|&v| (v as f64) * (v as f64)).sum();
-            let inv = (1.0 / (ss / s_dim as f64 + cfg.rms_eps as f64).sqrt()) as f32;
-            for j in 0..s_dim {
-                let zz = sigmoid(z[head * s_dim + j]);
-                y[head * s_dim + j] = round_bf16(o_row[j] * inv * hw.ssm_norm[j] * zz);
-            }
-        }
-        let mut out = self.gemv1(&y, &out_w)?;
-        round_bf16_inplace(&mut out);
-        Ok(out)
+        self.be
+            .launch(
+                "hm_gdn_l2",
+                &[
+                    KernelArg::Ptr(ws.q),
+                    KernelArg::Ptr(ws.k),
+                    KernelArg::Ptr(ws.h),
+                    KernelArg::F32(cfg.rms_eps),
+                    KernelArg::U32(s_dim as u32),
+                    KernelArg::U32(hk as u32),
+                    KernelArg::F32(q_scale),
+                ],
+                [hk as u32, 1, 1],
+            )
+            .map_err(|e| format!("hm_gdn_l2: {e}"))?;
+        self.be
+            .launch(
+                "hm_gdn_gate",
+                &[
+                    KernelArg::Ptr(ws.dec),
+                    KernelArg::Ptr(ws.beta),
+                    KernelArg::Ptr(ws.alpha),
+                    KernelArg::Ptr(ws.beta_raw),
+                    KernelArg::Ptr(gd.ssm_a),
+                    KernelArg::Ptr(gd.dt),
+                    KernelArg::U32(hv as u32),
+                ],
+                [wg(hv), 1, 1],
+            )
+            .map_err(|e| format!("hm_gdn_gate: {e}"))?;
+        self.bar()?;
+        let v_ptr = ws.h + (2 * qk_dim) as u64 * 4;
+        self.be
+            .launch(
+                "hm_gdn_step",
+                &[
+                    KernelArg::Ptr(ws.gy),
+                    KernelArg::Ptr(gd.state),
+                    KernelArg::Ptr(ws.q),
+                    KernelArg::Ptr(ws.k),
+                    KernelArg::Ptr(v_ptr),
+                    KernelArg::Ptr(ws.dec),
+                    KernelArg::Ptr(ws.beta),
+                    KernelArg::Ptr(ws.z),
+                    KernelArg::Ptr(gd.ssm_norm),
+                    KernelArg::F32(cfg.rms_eps),
+                    KernelArg::U32(s_dim as u32),
+                    KernelArg::U32(hk as u32),
+                    KernelArg::U32(hv as u32),
+                ],
+                [hv as u32, 1, 1],
+            )
+            .map_err(|e| format!("hm_gdn_step: {e}"))?;
+        self.bar()?;
+        self.enqueue_gemv(&out_w, ws.gy, ws.block_out)?;
+        self.bar()?;
+        self.be
+            .launch(
+                "hm_bf16_round",
+                &[KernelArg::Ptr(ws.block_out), KernelArg::U32(n as u32)],
+                [wg(n), 1, 1],
+            )
+            .map_err(|e| format!("hm_bf16_round: {e}"))?;
+        self.bar()
     }
 
-    // ------------------------------------------------------------------ QSA
+    // -------------------------------------------------------- host QSA layer (unchanged math)
 
     fn qsa_layer(&self, layer: usize, st: &mut QsaLayer, x: &[f32], pos: usize) -> Result<Vec<f32>, String> {
         let cfg = &self.model.cfg;
@@ -932,7 +955,7 @@ impl GpuModel {
             AttnW::Qsa { q, k, v, o, iq, ik } => (q, k, v, o, iq, ik),
             _ => return Err(format!("qsa_layer called on recurrent layer {layer}")),
         };
-        let hw = self.hosts[layer].qsa.as_ref().ok_or_else(|| format!("L{layer}: missing QSA host weights"))?;
+        let hw = self.qsa_hosts[layer].as_ref().ok_or_else(|| format!("L{layer}: missing QSA host weights"))?;
         let outs = self.gemv_batch(x, &[q_w, k_w, v_w, iq_w, ik_w])?;
         let q_full = &outs[0];
         let mut kcur = outs[1].clone();
@@ -1069,7 +1092,7 @@ impl GpuModel {
         Ok(out)
     }
 
-    // ------------------------------------------------------------------ MoE
+    // -------------------------------------------------------- device MoE layer
 
     /// Resolve the selected experts for `layer` in the VRAM expert cache.
     /// Returns the device base address of each expert record (layout
@@ -1168,22 +1191,45 @@ impl GpuModel {
         (self.cache_hits.get(), self.cache_misses.get())
     }
 
-    fn moe_layer(&self, layer: usize, x: &[f32]) -> Result<Vec<f32>, String> {
+    fn moe_layer_dev(&self, layer: usize) -> Result<(), String> {
         let cfg = &self.model.cfg;
         let n = cfg.hidden_size;
         let ff = cfg.moe_intermediate_size;
         let topk = cfg.n_expert_used;
-        let mw = &self.layers[layer].moe;
-        let host = &self.hosts[layer];
+        let n_exp = cfg.n_expert;
+        let lw = &self.layers[layer];
+        let mw = lw.moe;
+        let ws = &self.ws;
 
-        let dbg = std::env::var("HAOMANA_MOE_TRACE").is_ok();
-        let tt = Instant::now();
-        // router + shared expert gate/up in one batch
-        let outs = self.gemv_batch(x, &[mw.router, mw.gate, mw.up])?;
-        let t_b1 = tt.elapsed().as_secs_f64();
-        let mut logits = outs[0].clone();
-        if logits.len() != cfg.n_expert {
-            return Err(format!("moe L{layer}: router {} != {}", logits.len(), cfg.n_expert));
+        // router + shared gate/up in one batch
+        self.enqueue_gemv(&mw.router, ws.mixed, ws.router)?;
+        let gu_sg = ws.gu + ((2 * topk) * ff) as u64 * 4;
+        let gu_su = ws.gu + ((2 * topk + 1) * ff) as u64 * 4;
+        self.enqueue_gemv(&mw.gate, ws.mixed, gu_sg)?;
+        self.enqueue_gemv(&mw.up, ws.mixed, gu_su)?;
+        self.bar()?;
+        // shared-expert activation runs on device while the host waits for router logits
+        self.be
+            .launch(
+                "hm_silu_mul_bf16",
+                &[
+                    KernelArg::Ptr(ws.acts + (topk * ff) as u64 * 4),
+                    KernelArg::Ptr(gu_sg),
+                    KernelArg::Ptr(gu_su),
+                    KernelArg::U32(ff as u32),
+                ],
+                [wg(ff), 1, 1],
+            )
+            .map_err(|e| format!("hm_silu_mul_bf16: {e}"))?;
+        self.bar()?;
+        self.be
+            .copy_d2h_async(self.pinned_router as *mut u8, ws.router, n_exp * 4)
+            .map_err(|e| format!("copy router logits: {e}"))?;
+        self.be.sync_inner().map_err(|e| e.to_string())?;
+
+        let mut logits = unsafe { std::slice::from_raw_parts(self.pinned_router as *const f32, n_exp) }.to_vec();
+        if logits.len() != n_exp {
+            return Err(format!("moe L{layer}: router {} != {}", logits.len(), n_exp));
         }
         cpu::softmax_inplace(&mut logits);
         let mut order: Vec<usize> = (0..logits.len()).collect();
@@ -1197,102 +1243,228 @@ impl GpuModel {
         let wsum: f32 = sel.iter().map(|&e| logits[e]).sum();
         let weights: Vec<f32> = sel.iter().map(|&e| logits[e] / wsum).collect();
 
-        let sg = &outs[1];
-        let su = &outs[2];
-        if sg.len() != ff || su.len() != ff {
-            return Err(format!("moe L{layer}: shared gate/up {} {}", sg.len(), su.len()));
-        }
-        let mut gil = host.shexp_gate_in.clone();
-        round_bf16_inplace(&mut gil);
-        let g_gate = sigmoid(dot(x, &gil));
-        let mut act = vec![0f32; ff];
-        for i in 0..ff {
-            act[i] = round_bf16(silu(sg[i]) * su[i]);
-        }
-        let tt = Instant::now();
-        let t_sd = tt.elapsed().as_secs_f64();
-
-        // routed experts: resolve cache slots (staging misses), then gate/up batch
+        // stage expert weights (misses) + upload routing weights to device
         let info = &self.expert_info[layer];
-        let tt = Instant::now();
         let bases = self.resolve_experts(layer, sel)?;
-        let t_st = tt.elapsed().as_secs_f64();
-        let mut tasks = Vec::with_capacity(2 * topk);
+        self.be
+            .copy_h2d_async(ws.weights, weights.as_ptr() as *const u8, topk * 4)
+            .map_err(|e| format!("copy routing weights: {e}"))?;
+        self.bar()?;
+
+        // routed gate/up
         for i in 0..topk {
-            tasks.push(Task {
-                w_ptr: bases[i],
+            let gw = DevWeight {
+                ptr: bases[i],
                 ty: info.gate_ty,
-                n: info.ff,
                 k: info.hidden,
-                x_off: 0,
-                y_off: i * info.ff,
-            });
-            tasks.push(Task {
-                w_ptr: bases[i] + (info.gate_bytes as u64),
+                n: info.ff,
+                row_bytes: info.gate_bytes / info.ff,
+            };
+            let uw = DevWeight {
+                ptr: bases[i] + info.gate_bytes as u64,
                 ty: info.up_ty,
-                n: info.ff,
                 k: info.hidden,
-                x_off: 0,
-                y_off: (topk + i) * info.ff,
-            });
+                n: info.ff,
+                row_bytes: info.up_bytes / info.ff,
+            };
+            self.enqueue_gemv(&gw, ws.mixed, ws.gu + (i * ff) as u64 * 4)?;
+            self.enqueue_gemv(&uw, ws.mixed, ws.gu + ((topk + i) * ff) as u64 * 4)?;
         }
-        let tt = Instant::now();
-        let gu = self.run_tasks(x, &tasks, 2 * topk * info.ff)?;
-        let t_gu = tt.elapsed().as_secs_f64();
-        let mut acts = vec![0f32; topk * info.ff];
+        self.bar()?;
+        self.be
+            .launch(
+                "hm_act_routed",
+                &[
+                    KernelArg::Ptr(ws.acts),
+                    KernelArg::Ptr(ws.gu),
+                    KernelArg::U32(ff as u32),
+                    KernelArg::U32(topk as u32),
+                ],
+                [topk as u32, 1, 1],
+            )
+            .map_err(|e| format!("hm_act_routed: {e}"))?;
+        self.be
+            .launch(
+                "hm_dot_gate",
+                &[
+                    KernelArg::Ptr(ws.g_gate),
+                    KernelArg::Ptr(ws.mixed),
+                    KernelArg::Ptr(lw.gil),
+                    KernelArg::U32(n as u32),
+                ],
+                [1, 1, 1],
+            )
+            .map_err(|e| format!("hm_dot_gate: {e}"))?;
+        self.bar()?;
         for i in 0..topk {
-            let g = &gu[i * info.ff..(i + 1) * info.ff];
-            let u = &gu[(topk + i) * info.ff..(topk + i + 1) * info.ff];
-            for j in 0..info.ff {
-                acts[i * info.ff + j] = round_bf16(silu(g[j]) * u[j]);
-            }
-        }
-        // One down batch for the routed experts plus the shared expert: the shared
-        // activation is appended as an extra input slice and its output lands after
-        // the routed outputs.
-        let mut acts_all = acts;
-        acts_all.extend_from_slice(&act);
-        let mut dtasks = Vec::with_capacity(topk + 1);
-        for i in 0..topk {
-            dtasks.push(Task {
-                w_ptr: bases[i] + ((info.gate_bytes + info.up_bytes) as u64),
+            let dw = DevWeight {
+                ptr: bases[i] + (info.gate_bytes + info.up_bytes) as u64,
                 ty: info.down_ty,
-                n: info.hidden,
                 k: info.ff,
-                x_off: i * info.ff,
-                y_off: i * info.hidden,
-            });
+                n: info.hidden,
+                row_bytes: info.down_bytes / info.hidden,
+            };
+            self.enqueue_gemv(&dw, ws.acts + (i * ff) as u64 * 4, ws.downs + (i * n) as u64 * 4)?;
         }
-        dtasks.push(Task {
-            w_ptr: mw.down.ptr,
-            ty: mw.down.ty,
-            n: info.hidden,
-            k: info.ff,
-            x_off: topk * info.ff,
-            y_off: topk * info.hidden,
-        });
-        let tt = Instant::now();
-        let ds = self.run_tasks(&acts_all, &dtasks, (topk + 1) * info.hidden)?;
-        let t_dn = tt.elapsed().as_secs_f64();
-        let mut y = vec![0f32; n];
-        for j in 0..n {
-            y[j] = ds[topk * info.hidden + j] * g_gate;
+        self.enqueue_gemv(&mw.down, ws.acts + (topk * ff) as u64 * 4, ws.downs + (topk * n) as u64 * 4)?;
+        self.bar()?;
+        self.be
+            .launch(
+                "hm_moe_combine",
+                &[
+                    KernelArg::Ptr(ws.block_out),
+                    KernelArg::Ptr(ws.downs),
+                    KernelArg::Ptr(ws.weights),
+                    KernelArg::Ptr(ws.g_gate),
+                    KernelArg::U32(n as u32),
+                    KernelArg::U32(topk as u32),
+                ],
+                [wg(n), 1, 1],
+            )
+            .map_err(|e| format!("hm_moe_combine: {e}"))?;
+        self.bar()
+    }
+
+    // ------------------------------------------------------------------ PLE (device)
+
+    /// PLE update on device: host only gathers the 3-gram table rows into `emb`;
+    /// projections, grouped norms, the gate-value and the dilated-conv residual
+    /// all run as kernels on the device-resident r and ple_ring.
+    fn ple_update_dev(&self, s: &mut Session) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        let n = cfg.hidden_size;
+        let hc = cfg.hc;
+        let hc_dim = hc * n;
+        let table = self
+            .model
+            .ple_table
+            .as_ref()
+            .ok_or_else(|| "PLE layer present but no PLE table shard loaded".to_string())?;
+        let n_heads = cfg.ple_heads_per_ngram * (cfg.ple_ngram - 1);
+        let head_dim = cfg.ple_head_dim;
+        if n_heads * head_dim != n {
+            return Err(format!("PLE: {n_heads} heads x {head_dim} != n_embd {n}"));
         }
-        for i in 0..topk {
-            let d = &ds[i * info.hidden..(i + 1) * info.hidden];
-            let w = weights[i];
-            for j in 0..n {
-                y[j] += w * d[j];
+        let eos = cfg.ple_eos;
+        let t0 = s.last_token.ok_or_else(|| "PLE: no current token".to_string())?;
+        let p1 = s.tokens.last().copied().unwrap_or(-1);
+        let p2 = if s.tokens.len() >= 2 { s.tokens[s.tokens.len() - 2] } else { -1 };
+        let s1 = if p1 < 0 || p1 == eos { eos } else { p1 };
+        let s2 = if p2 < 0 || p2 == eos || s1 == eos { eos } else { p2 };
+        let mut rows = vec![0u64; n_heads];
+        for h in 0..n_heads {
+            let (mixed, vocab) = if h < cfg.ple_heads_per_ngram {
+                let m = (t0 as i64 as u64).wrapping_mul(cfg.ple_mult[0])
+                    ^ (s1 as i64 as u64).wrapping_mul(cfg.ple_mult[1]);
+                (m, cfg.ple_vocab[h])
+            } else {
+                let m = (t0 as i64 as u64).wrapping_mul(cfg.ple_mult[0])
+                    ^ (s1 as i64 as u64).wrapping_mul(cfg.ple_mult[1])
+                    ^ (s2 as i64 as u64).wrapping_mul(cfg.ple_mult[2]);
+                (m, cfg.ple_vocab[h])
+            };
+            rows[h] = mixed % vocab + cfg.ple_offsets[h];
+        }
+        let tw = Weight::new(table, "per_layer_token_embd.weight")?;
+        if tw.ne0 != head_dim {
+            return Err(format!("PLE table row width {} != {head_dim}", tw.ne0));
+        }
+        let mut emb = vec![0f32; n];
+        for h in 0..n_heads {
+            let row = rows[h] as usize;
+            if row >= tw.nrows {
+                return Err(format!("PLE row {row} out of range {}", tw.nrows));
             }
+            let mut buf = vec![0f32; head_dim];
+            tw.dequant_row(row, &mut buf)?;
+            for v in buf.iter_mut() {
+                *v = round_bf16(*v);
+            }
+            emb[h * head_dim..(h + 1) * head_dim].copy_from_slice(&buf);
         }
-        round_bf16_inplace(&mut y);
-        if dbg && layer < 3 {
-            eprintln!(
-                "[moe L{layer}] b1={:.3}ms sdown={:.3}ms stage={:.3}ms gu={:.3}ms down={:.3}ms",
-                t_b1 * 1e3, t_sd * 1e3, t_st * 1e3, t_gu * 1e3, t_dn * 1e3
-            );
-        }
-        Ok(y)
+        let ple = self.ple.as_ref().ok_or_else(|| "PLE: device weights not loaded".to_string())?;
+        let ws = &self.ws;
+
+        self.be
+            .copy_h2d_async(ws.ple_emb, emb.as_ptr() as *const u8, n * 4)
+            .map_err(|e| format!("upload ple emb: {e}"))?;
+        self.bar()?;
+        self.enqueue_gemv(&ple.key, ws.ple_emb, ws.ple_key)?;
+        self.enqueue_gemv(&ple.value, ws.ple_emb, ws.ple_value)?;
+        self.bar()?;
+        self.be
+            .launch(
+                "hm_ple_prep",
+                &[
+                    KernelArg::Ptr(ws.ple_key_n),
+                    KernelArg::Ptr(ws.ple_query_n),
+                    KernelArg::Ptr(ws.ple_key),
+                    KernelArg::Ptr(ws.r),
+                    KernelArg::Ptr(ple.norm_key),
+                    KernelArg::Ptr(ple.norm_query),
+                    KernelArg::U32(n as u32),
+                    KernelArg::U32(hc as u32),
+                    KernelArg::F32(cfg.rms_eps),
+                ],
+                [hc as u32, 1, 1],
+            )
+            .map_err(|e| format!("hm_ple_prep: {e}"))?;
+        self.bar()?;
+        let inv_sqrt = 1.0f32 / (n as f32).sqrt();
+        self.be
+            .launch(
+                "hm_ple_gate",
+                &[
+                    KernelArg::Ptr(ws.ple_gated),
+                    KernelArg::Ptr(ws.ple_key_n),
+                    KernelArg::Ptr(ws.ple_query_n),
+                    KernelArg::Ptr(ws.ple_value),
+                    KernelArg::U32(n as u32),
+                    KernelArg::U32(hc as u32),
+                    KernelArg::F32(inv_sqrt),
+                ],
+                [hc as u32, 1, 1],
+            )
+            .map_err(|e| format!("hm_ple_gate: {e}"))?;
+        self.bar()?;
+        self.be
+            .launch(
+                "hm_ple_norm",
+                &[
+                    KernelArg::Ptr(ws.ple_normed),
+                    KernelArg::Ptr(ws.ple_gated),
+                    KernelArg::Ptr(ple.norm_conv),
+                    KernelArg::U32(n as u32),
+                    KernelArg::U32(hc as u32),
+                    KernelArg::F32(cfg.rms_eps),
+                ],
+                [hc as u32, 1, 1],
+            )
+            .map_err(|e| format!("hm_ple_norm: {e}"))?;
+        self.bar()?;
+        let state_len = (cfg.ple_conv_kernel - 1) * cfg.ple_dilation;
+        let head = s.ple_head;
+        self.be
+            .launch(
+                "hm_ple_commit",
+                &[
+                    KernelArg::Ptr(ws.r),
+                    KernelArg::Ptr(ws.ple_ring),
+                    KernelArg::Ptr(ws.ple_gated),
+                    KernelArg::Ptr(ws.ple_normed),
+                    KernelArg::Ptr(ple.conv_w),
+                    KernelArg::U32(head as u32),
+                    KernelArg::U32(state_len as u32),
+                    KernelArg::U32(hc_dim as u32),
+                    KernelArg::U32(cfg.ple_conv_kernel as u32),
+                    KernelArg::U32(cfg.ple_dilation as u32),
+                ],
+                [wg(hc_dim), 1, 1],
+            )
+            .map_err(|e| format!("hm_ple_commit: {e}"))?;
+        self.bar()?;
+        s.ple_head = (head + 1) % state_len;
+        Ok(())
     }
 
     // ------------------------------------------------------------- forward
@@ -1301,7 +1473,19 @@ impl GpuModel {
         let cfg = &self.model.cfg;
         let pos = s.pos;
         let n = cfg.hidden_size;
+        let hc = cfg.hc;
+        let hc_dim = hc * n;
+        let quiet = self.quiet.get();
+        let prof = !quiet && std::env::var_os("HAOMANA_PROFILE").is_some();
+        let trace = !quiet && std::env::var_os("HAOMANA_TRACE").is_some();
+        let seg = !quiet && std::env::var_os("HAOMANA_SEG").is_some();
+        let mut seq_idx = 0usize;
+        if seg {
+            self.seq_mark(seq_idx)?;
+            seq_idx += 1;
+        }
 
+        // embedding on the host (one row from the mmap'd table), broadcast to all hc streams
         let emb_w = Weight::new(&self.model.g, "token_embd.weight")?;
         let mut emb = vec![0f32; n];
         if token < 0 || token as usize >= emb_w.nrows {
@@ -1309,77 +1493,207 @@ impl GpuModel {
         }
         emb_w.dequant_row(token as usize, &mut emb)?;
         round_bf16_inplace(&mut emb);
-        let mut r = vec![0f32; cfg.hc * n];
-        for c in 0..cfg.hc {
-            r[c * n..(c + 1) * n].copy_from_slice(&emb);
+        let mut r_host = vec![0f32; hc_dim];
+        for c in 0..hc {
+            r_host[c * n..(c + 1) * n].copy_from_slice(&emb);
         }
+
+        // (re)initialise device-side recurrent state for a fresh session
+        if s.gpu_tag != self.state_tag || pos == 0 {
+            let conv_len = (cfg.ssm_d_conv - 1) * cfg.ssm_conv_channels;
+            let st_len = cfg.ssm_v_heads * cfg.ssm_state * cfg.ssm_state;
+            for lw in &self.layers {
+                if let Some(gd) = lw.gdn {
+                    self.be
+                        .launch(
+                            "hm_zero",
+                            &[KernelArg::Ptr(gd.conv_state), KernelArg::U32(conv_len as u32)],
+                            [wg(conv_len), 1, 1],
+                        )
+                        .map_err(|e| format!("zero conv state: {e}"))?;
+                    self.be
+                        .launch("hm_zero", &[KernelArg::Ptr(gd.state), KernelArg::U32(st_len as u32)], [wg(st_len), 1, 1])
+                        .map_err(|e| format!("zero ssm state: {e}"))?;
+                }
+            }
+            if self.ple.is_some() {
+                let ring_len = (cfg.ple_conv_kernel - 1) * cfg.ple_dilation * hc_dim;
+                self.be
+                    .launch(
+                        "hm_zero",
+                        &[KernelArg::Ptr(self.ws.ple_ring), KernelArg::U32(ring_len as u32)],
+                        [wg(ring_len), 1, 1],
+                    )
+                    .map_err(|e| format!("zero ple ring: {e}"))?;
+            }
+            self.bar()?;
+            s.gpu_tag = self.state_tag;
+        }
+        self.be
+            .copy_h2d_async(self.ws.r, r_host.as_ptr() as *const u8, hc_dim * 4)
+            .map_err(|e| format!("upload r: {e}"))?;
+        self.bar()?;
+
         s.last_token = Some(token);
-
-        let prof = std::env::var("HAOMANA_PROFILE").is_ok();
-        let trace = std::env::var("HAOMANA_TRACE").is_ok();
-        let (mut t_ple, mut t_gr, mut t_gdn, mut t_qsa, mut t_moe, mut t_head) =
-            (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
-
-        let mut gi = 0usize;
+        let (mut t_ple, mut t_gr, mut t_gdn, mut t_qsa, mut t_moe, mut t_head) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
         let mut qi = 0usize;
+        let t_all = Instant::now();
+
         for layer in 0..cfg.n_layer {
             if cfg.ple_layer == Some(layer) {
                 let t = Instant::now();
-                self.ple_update(s, &mut r, pos)?;
-                t_ple += t.elapsed().as_secs_f64();
+                self.ple_update_dev(s)?;
+                if prof {
+                    self.be.sync_inner().map_err(|e| e.to_string())?;
+                    t_ple += t.elapsed().as_secs_f64();
+                }
             }
             let t = Instant::now();
-            let (mixed, inject) = self.gr_read(layer, false, &r, true)?;
-            let block_out = if cfg.recurrent_layers[layer] {
-                t_gr += t.elapsed().as_secs_f64();
+            self.gr_read_dev(layer, false)?;
+            if seg { self.seq_mark(seq_idx)?; }
+            seq_idx += 1;
+            if cfg.recurrent_layers[layer] {
+                if prof {
+                    self.be.sync_inner().map_err(|e| e.to_string())?;
+                    t_gr += t.elapsed().as_secs_f64();
+                }
                 let t = Instant::now();
-                let out = self.gdn_layer(layer, &mut s.gdn[gi], &mixed)?;
-                t_gdn += t.elapsed().as_secs_f64();
-                gi += 1;
-                out
+                self.gdn_layer_dev(layer)?;
+                if prof {
+                    self.be.sync_inner().map_err(|e| e.to_string())?;
+                    t_gdn += t.elapsed().as_secs_f64();
+                }
             } else {
-                t_gr += t.elapsed().as_secs_f64();
+                // QSA runs on the host for now: fetch the mixed activation and return block_out
+                self.be
+                    .copy_d2h_async(self.pinned_mixed as *mut u8, self.ws.mixed, n * 4)
+                    .map_err(|e| format!("d2h mixed: {e}"))?;
+                self.be.sync_inner().map_err(|e| e.to_string())?;
+                let mixed_host = unsafe { std::slice::from_raw_parts(self.pinned_mixed as *const f32, n) }.to_vec();
+                if prof {
+                    t_gr += t.elapsed().as_secs_f64();
+                }
                 let t = Instant::now();
-                let out = self.qsa_layer(layer, &mut s.qsa[qi], &mixed, pos)?;
-                t_qsa += t.elapsed().as_secs_f64();
+                let out = self.qsa_layer(layer, &mut s.qsa[qi], &mixed_host, pos)?;
                 qi += 1;
-                out
-            };
-            cpu::gr_write(&mut r, &block_out, &inject, cfg);
-
-            let t = Instant::now();
-            let (mixed2, inject2) = self.gr_read(layer, true, &r, true)?;
-            t_gr += t.elapsed().as_secs_f64();
-            let t = Instant::now();
-            let block_out2 = self.moe_layer(layer, &mixed2)?;
-            t_moe += t.elapsed().as_secs_f64();
-            cpu::gr_write(&mut r, &block_out2, &inject2, cfg);
+                self.be
+                    .copy_h2d_async(self.ws.block_out, out.as_ptr() as *const u8, n * 4)
+                    .map_err(|e| format!("upload block_out: {e}"))?;
+                self.bar()?;
+                if prof {
+                    self.be.sync_inner().map_err(|e| e.to_string())?;
+                    t_qsa += t.elapsed().as_secs_f64();
+                }
+            }
+            if seg { self.seq_mark(seq_idx)?; }
+            seq_idx += 1;
+            self.gr_write_dev()?;
+            if seg { self.seq_mark(seq_idx)?; }
+            seq_idx += 1;
+            let mut trace_attn0 = 0f32;
             if trace {
-                let norm: f64 = r.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+                self.bar()?;
+                self.be
+                    .copy_d2h_async(self.pinned_mixed as *mut u8, self.ws.block_out, 4)
+                    .map_err(|e| format!("trace attn block_out: {e}"))?;
+                self.be.sync_inner().map_err(|e| e.to_string())?;
+                trace_attn0 = unsafe { *(self.pinned_mixed as *const f32) };
+            }
+            let t_gr2 = Instant::now();
+            self.gr_read_dev(layer, true)?;
+            if seg { self.seq_mark(seq_idx)?; }
+            seq_idx += 1;
+            if prof {
+                self.be.sync_inner().map_err(|e| e.to_string())?;
+                t_gr += t_gr2.elapsed().as_secs_f64();
+            }
+            let t = Instant::now();
+            self.moe_layer_dev(layer)?;
+            if seg { self.seq_mark(seq_idx)?; }
+            seq_idx += 1;
+            if prof {
+                self.be.sync_inner().map_err(|e| e.to_string())?;
+                t_moe += t.elapsed().as_secs_f64();
+            }
+            self.gr_write_dev()?;
+            if trace {
+                self.bar()?;
+                self.be
+                    .copy_d2h_async(self.pinned_r as *mut u8, self.ws.r, hc_dim * 4)
+                    .map_err(|e| format!("trace r: {e}"))?;
+                self.be
+                    .copy_d2h_async(self.pinned_mixed as *mut u8, self.ws.block_out, n * 4)
+                    .map_err(|e| format!("trace block_out: {e}"))?;
+                self.be.sync_inner().map_err(|e| e.to_string())?;
+                let rr = unsafe { std::slice::from_raw_parts(self.pinned_r as *const f32, hc_dim) };
+                let bo = unsafe { std::slice::from_raw_parts(self.pinned_mixed as *const f32, n) };
+                let norm: f64 = rr.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
                 eprintln!(
                     "[trace-gpu] L{layer} attn0={:.6} ffn0={:.6} r0={:.6} r1={:.6} |r|={:.4}",
-                    block_out[0], block_out2[0], r[0], r[1], norm
+                    trace_attn0, bo[0], rr[0], rr[1], norm
                 );
             }
+            if seg { self.seq_mark(seq_idx)?; }
+            seq_idx += 1;
         }
         let t = Instant::now();
-        let mixed_final = self.gr_read_output(&r)?;
-        let mut mf = mixed_final;
-        round_bf16_inplace(&mut mf);
-        let logits = self.gemv1(&mf, &self.head)?;
+        self.gr_read_out_dev()?;
+        self.enqueue_gemv(&self.head, self.ws.mixed, self.ws.logits)?;
+        self.bar()?;
+        if seg { self.seq_mark(seq_idx)?; }
+        seq_idx += 1;
+        self.be
+            .copy_d2h_async(self.pinned_logits as *mut u8, self.ws.logits, cfg.vocab_size * 4)
+            .map_err(|e| format!("copy logits: {e}"))?;
+        self.be
+            .copy_d2h_async(self.pinned_r as *mut u8, self.ws.r, hc_dim * 4)
+            .map_err(|e| format!("copy final r: {e}"))?;
+        self.be.sync_inner().map_err(|e| e.to_string())?;
+        let logits = unsafe { std::slice::from_raw_parts(self.pinned_logits as *const f32, cfg.vocab_size) }.to_vec();
+        let r_final = unsafe { std::slice::from_raw_parts(self.pinned_r as *const f32, hc_dim) }.to_vec();
         t_head += t.elapsed().as_secs_f64();
-        if prof {
+        if seg {
+            let n_slots = seq_idx;
+            let ts = unsafe { std::slice::from_raw_parts(self.pinned_seq as *const u64, n_slots) };
+            let per = 6usize;
+            let (mut g_gr1, mut g_grw1, mut g_gr2, mut g_moe, mut g_grw2) = (0f64, 0f64, 0f64, 0f64, 0f64);
+            let (mut g_gdn, mut g_qsa) = (0f64, 0f64);
+            for l in 0..cfg.n_layer {
+                let b = 1 + l * per;
+                let d = |i: usize| (ts[b + i] as f64 - ts[b + i - 1] as f64) * 0.0515;
+                g_gr1 += d(0);
+                if cfg.recurrent_layers[l] { g_gdn += d(1); } else { g_qsa += d(1); }
+                g_grw1 += d(2);
+                g_gr2 += d(3);
+                g_moe += d(4);
+                g_grw2 += d(5);
+            }
+            let total_us = (ts[n_slots - 1] as f64 - ts[0] as f64) * 0.0515;
             eprintln!(
-                "[gpu-prof] pos={pos} ple={:.3} gr={:.3} gdn={:.3} qsa={:.3} moe={:.3} head={:.3} total={:.3}",
-                t_ple, t_gr, t_gdn, t_qsa, t_moe, t_head,
-                t_ple + t_gr + t_gdn + t_qsa + t_moe + t_head
+                "[seg] pos={pos} gr1={:.1} gdn={:.1} qsa={:.1} grw1={:.1} gr2={:.1} moe={:.1} grw2={:.1} head={:.1} total={:.2}ms",
+                g_gr1, g_gdn, g_qsa, g_grw1, g_gr2, g_moe, g_grw2,
+                (ts[n_slots - 1] as f64 - ts[n_slots - 2] as f64) * 0.0515, total_us / 1000.0
             );
         }
+        if prof {
+            eprintln!(
+                "[gpu-prof] pos={pos} ple={:.3} gr={:.3} gdn={:.3} qsa={:.3} moe={:.3} head={:.3} total={:.3} (wall {:.3})",
+                t_ple,
+                t_gr,
+                t_gdn,
+                t_qsa,
+                t_moe,
+                t_head,
+                t_ple + t_gr + t_gdn + t_qsa + t_moe + t_head,
+                t_all.elapsed().as_secs_f64()
+            );
+        }
+        let _ = &t_all;
 
         s.tokens.push(token);
         s.pos = pos + 1;
-        round_bf16_inplace(&mut r);
-        s.last_r = r;
+        // gr_write already rounds every r element to bf16, same as the CPU reference tail.
+        s.last_r = r_final;
         Ok(logits)
     }
 }

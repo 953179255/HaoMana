@@ -286,3 +286,378 @@ __kernel void hm_gemv_iq4_xs(__global float *y,
     float total = wg_reduce(buf, lid, acc);
     if (lid == 0) y[row] = total;
 }
+
+// ================================================================ state kernels
+// Elementwise / reduction / recurrence kernels that keep activations and
+// recurrent state resident on the device, so a token needs only ~1 host sync
+// per MoE layer (router logits) instead of one per GEMV batch.
+
+static inline float round_bf16_f32(float v) {
+    uint b = as_uint(v);
+    if (((b >> 23) & 0xffu) == 0xffu) return as_float(b & 0xffff0000u);
+    uint r = 0x7fffu + ((b >> 16) & 1u);
+    return as_float((b + r) & 0xffff0000u);
+}
+
+static inline float sigmoid_f(float x) {
+    return 1.0f / (1.0f + exp(-x));
+}
+
+static inline float silu_f(float x) {
+    return x / (1.0f + exp(-x));
+}
+
+static inline float softplus_f(float x) {
+    return x > 20.0f ? x : log1p(exp(x));
+}
+
+// ---------------------------------------------------------------- zero / bf16
+__kernel void hm_zero(__global float *p, uint n) {
+    uint i = get_global_id(0);
+    if (i < n) p[i] = 0.0f;
+}
+
+__kernel void hm_bf16_round(__global float *p, uint n) {
+    uint i = get_global_id(0);
+    if (i < n) p[i] = round_bf16_f32(p[i]);
+}
+
+// ---------------------------------------------------------------- hyper-connection read
+// Per-stream RMSNorm of r[hc, n]: xn = r * inv * gamma (f32), xq = bf16(xn).
+__kernel void hm_gr_norm(__global float *xn, __global float *xq,
+                         __global const float *r, __global const float *gamma,
+                         uint n, uint hc, float eps) {
+    uint c = get_group_id(0);
+    if (c >= hc) return;
+    uint lid = get_local_id(0);
+    __local double lb[HM_WG];
+    __global const float *row = r + (ulong)c * n;
+    __global const float *g = gamma + (ulong)c * n;
+    double ss = 0.0;
+    for (uint d = lid; d < n; d += HM_WG) {
+        double v = (double)row[d];
+        ss += v * v;
+    }
+    lb[lid] = ss;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_WG / 2; s > 0; s >>= 1) {
+        if (lid < s) lb[lid] += lb[lid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = (float)(1.0 / sqrt(lb[0] / (double)n + (double)eps));
+    __global float *xnc = xn + (ulong)c * n;
+    __global float *xqc = xq + (ulong)c * n;
+    for (uint d = lid; d < n; d += HM_WG) {
+        float v = row[d] * inv * g[d];
+        xnc[d] = v;
+        xqc[d] = round_bf16_f32(v);
+    }
+}
+
+// lo[i] = bf16(silu(y[i] / div))  (in-place with y == lo allowed)
+__kernel void hm_gr_lo(__global float *lo, __global const float *y, uint count, float div) {
+    uint i = get_global_id(0);
+    if (i < count) lo[i] = round_bf16_f32(silu_f(y[i] / div));
+}
+
+// inject[i] = bf16(y[i])
+__kernel void hm_gr_inject(__global float *inject, __global const float *y, uint count) {
+    uint i = get_global_id(0);
+    if (i < count) inject[i] = round_bf16_f32(y[i]);
+}
+
+// mixed[d] = bf16(mean_c xn[c, d] * sigmoid(gate[c, d]))
+__kernel void hm_gr_mix(__global float *mixed, __global const float *xn,
+                        __global const float *gate, uint n, uint hc) {
+    uint d = get_global_id(0);
+    if (d >= n) return;
+    float acc = 0.0f;
+    for (uint c = 0; c < hc; c++)
+        acc += xn[(ulong)c * n + d] * sigmoid_f(gate[(ulong)c * n + d]);
+    mixed[d] = round_bf16_f32(acc / (float)hc);
+}
+
+// r[c, d] = bf16(r[c, d] + block_out[d] * 2*sigmoid(inject[c] / hc))
+__kernel void hm_gr_write(__global float *r, __global const float *block_out,
+                          __global const float *inject, uint n, uint hc) {
+    uint c = get_group_id(0);
+    if (c >= hc) return;
+    uint lid = get_local_id(0);
+    float w = 2.0f * sigmoid_f(inject[c] / (float)hc);
+    __global float *row = r + (ulong)c * n;
+    for (uint d = lid; d < n; d += HM_WG) {
+        row[d] = round_bf16_f32(row[d] + block_out[d] * w);
+    }
+}
+
+// ---------------------------------------------------------------- GDN
+// Depthwise causal conv (kernel dc) with state ring, then SiLU.
+__kernel void hm_gdn_conv(__global float *h, __global const float *qkv,
+                          __global float *conv_state, __global const float *conv_w,
+                          uint conv_c, uint dc) {
+    uint c = get_global_id(0);
+    if (c >= conv_c) return;
+    float acc = 0.0f;
+    for (uint i = 0; i + 1 < dc; i++)
+        acc += conv_state[(ulong)i * conv_c + c] * conv_w[(ulong)c * dc + i];
+    acc += qkv[c] * conv_w[(ulong)c * dc + (dc - 1)];
+    for (uint i = 0; i + 2 < dc; i++)
+        conv_state[(ulong)i * conv_c + c] = conv_state[(ulong)(i + 1) * conv_c + c];
+    conv_state[(ulong)(dc - 2) * conv_c + c] = qkv[c];
+    h[c] = silu_f(acc);
+}
+
+// Per-head L2 norm of q and k (first 2*hk*s_dim of h); q also scaled by 1/sqrt(s_dim).
+__kernel void hm_gdn_l2(__global float *q, __global float *k, __global const float *h,
+                        float eps, uint s_dim, uint hk, float q_scale) {
+    uint head = get_group_id(0);
+    if (head >= hk) return;
+    uint lid = get_local_id(0);
+    __local double lbq[HM_WG];
+    __local double lbk[HM_WG];
+    __global const float *qr = h + (ulong)head * s_dim;
+    __global const float *kr = h + (ulong)hk * s_dim + (ulong)head * s_dim;
+    double ssq = 0.0, ssk = 0.0;
+    for (uint i = lid; i < s_dim; i += HM_WG) {
+        double vq = (double)qr[i];
+        double vk = (double)kr[i];
+        ssq += vq * vq;
+        ssk += vk * vk;
+    }
+    lbq[lid] = ssq;
+    lbk[lid] = ssk;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_WG / 2; s > 0; s >>= 1) {
+        if (lid < s) {
+            lbq[lid] += lbq[lid + s];
+            lbk[lid] += lbk[lid + s];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float invq = (float)(1.0 / sqrt(lbq[0] + (double)eps));
+    float invk = (float)(1.0 / sqrt(lbk[0] + (double)eps));
+    __global float *qo = q + (ulong)head * s_dim;
+    __global float *ko = k + (ulong)head * s_dim;
+    for (uint i = lid; i < s_dim; i += HM_WG) {
+        qo[i] = qr[i] * invq * q_scale;
+        ko[i] = kr[i] * invk;
+    }
+}
+
+// dec[i] = exp(ssm_a[i] * softplus(alpha[i] + dt[i])); beta[i] = sigmoid(beta_raw[i]).
+__kernel void hm_gdn_gate(__global float *dec, __global float *beta,
+                          __global const float *alpha, __global const float *beta_raw,
+                          __global const float *ssm_a, __global const float *dt, uint hv) {
+    uint i = get_global_id(0);
+    if (i >= hv) return;
+    float g = ssm_a[i] * softplus_f(alpha[i] + dt[i]);
+    dec[i] = exp(g);
+    beta[i] = sigmoid_f(beta_raw[i]);
+}
+
+// One GDN delta-rule step per v-head. State layout [head][i][j], i,j < s_dim.
+__kernel void hm_gdn_step(__global float *y, __global float *state,
+                          __global const float *q, __global const float *k,
+                          __global const float *v,
+                          __global const float *dec, __global const float *beta,
+                          __global const float *z, __global const float *ssm_norm,
+                          float eps, uint s_dim, uint hk, uint hv) {
+    uint head = get_group_id(0);
+    if (head >= hv) return;
+    uint lid = get_local_id(0);
+    uint kh = head % hk;
+    __global const float *kr = k + (ulong)kh * s_dim;
+    __global const float *qr = q + (ulong)kh * s_dim;
+    __global const float *vr = v + (ulong)head * s_dim;
+    __global float *col = state + (ulong)head * s_dim * s_dim;
+    float dhead = dec[head];
+    float bhead = beta[head];
+    __local float o_loc[256];
+    __local double red[HM_WG];
+    double ssq = 0.0;
+    for (uint j = lid; j < s_dim; j += HM_WG) {
+        // decay the column (materialised, matching the reference float rounding)
+        for (uint i = 0; i < s_dim; i++)
+            col[(ulong)i * s_dim + j] *= dhead;
+        float sk = 0.0f;
+        for (uint i = 0; i < s_dim; i++)
+            sk += col[(ulong)i * s_dim + j] * kr[i];
+        float d = (vr[j] - sk) * bhead;
+        float o = 0.0f;
+        for (uint i = 0; i < s_dim; i++) {
+            float sv = col[(ulong)i * s_dim + j] + kr[i] * d;
+            col[(ulong)i * s_dim + j] = sv;
+            o += sv * qr[i];
+        }
+        o_loc[j] = o;
+        ssq += (double)o * (double)o;
+    }
+    red[lid] = ssq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_WG / 2; s > 0; s >>= 1) {
+        if (lid < s) red[lid] += red[lid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = (float)(1.0 / sqrt(red[0] / (double)s_dim + (double)eps));
+    __global float *yo = y + (ulong)head * s_dim;
+    for (uint j = lid; j < s_dim; j += HM_WG) {
+        float zz = sigmoid_f(z[(ulong)head * s_dim + j]);
+        yo[j] = round_bf16_f32(o_loc[j] * inv * ssm_norm[j] * zz);
+    }
+}
+
+// ---------------------------------------------------------------- MoE
+// dst[i] = bf16(silu(gate[i]) * up[i])
+__kernel void hm_silu_mul_bf16(__global float *dst, __global const float *gate,
+                               __global const float *up, uint count) {
+    uint i = get_global_id(0);
+    if (i < count) dst[i] = round_bf16_f32(silu_f(gate[i]) * up[i]);
+}
+
+// Routed expert activation: gu = [topk gates][topk ups], acts = [topk].
+__kernel void hm_act_routed(__global float *acts, __global const float *gu,
+                            uint ff, uint topk) {
+    uint i = get_group_id(0);
+    if (i >= topk) return;
+    uint lid = get_local_id(0);
+    for (uint j = lid; j < ff; j += HM_WG) {
+        float g = gu[(ulong)i * ff + j];
+        float u = gu[(ulong)(topk + i) * ff + j];
+        acts[(ulong)i * ff + j] = round_bf16_f32(silu_f(g) * u);
+    }
+}
+
+// Shared expert gate: out[0] = sigmoid(dot(x, gil)), gil pre-rounded to bf16.
+__kernel void hm_dot_gate(__global float *out, __global const float *x,
+                          __global const float *gil, uint n) {
+    uint lid = get_local_id(0);
+    __local float buf[HM_WG];
+    float acc = 0.0f;
+    for (uint i = lid; i < n; i += HM_WG) acc += x[i] * gil[i];
+    float total = wg_reduce(buf, lid, acc);
+    if (lid == 0) out[0] = sigmoid_f(total);
+}
+
+// y[j] = bf16(g_gate*shared_down[j] + sum_i w[i]*routed_down[i][j])
+__kernel void hm_moe_combine(__global float *y, __global const float *downs,
+                             __global const float *weights, __global const float *ggate,
+                             uint n, uint topk) {
+    uint j = get_global_id(0);
+    if (j >= n) return;
+    float v = downs[(ulong)topk * n + j] * ggate[0];
+    for (uint i = 0; i < topk; i++)
+        v += weights[i] * downs[(ulong)i * n + j];
+    y[j] = round_bf16_f32(v);
+}
+
+// ---------------------------------------------------------------- PLE
+// Grouped RMSNorm of the PLE key projection and of the residual r, bf16-rounded.
+__kernel void hm_ple_prep(__global float *key_n, __global float *query_n,
+                          __global const float *key, __global const float *r,
+                          __global const float *norm_key, __global const float *norm_query,
+                          uint n, uint hc, float eps) {
+    uint c = get_group_id(0);
+    if (c >= hc) return;
+    uint lid = get_local_id(0);
+    __local double b1[HM_WG];
+    __local double b2[HM_WG];
+    double s1 = 0.0, s2 = 0.0;
+    for (uint d = lid; d < n; d += HM_WG) {
+        double vk = (double)key[(ulong)c * n + d];
+        double vq = (double)r[(ulong)c * n + d];
+        s1 += vk * vk;
+        s2 += vq * vq;
+    }
+    b1[lid] = s1;
+    b2[lid] = s2;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_WG / 2; s > 0; s >>= 1) {
+        if (lid < s) {
+            b1[lid] += b1[lid + s];
+            b2[lid] += b2[lid + s];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv1 = (float)(1.0 / sqrt(b1[0] / (double)n + (double)eps));
+    float inv2 = (float)(1.0 / sqrt(b2[0] / (double)n + (double)eps));
+    for (uint d = lid; d < n; d += HM_WG) {
+        key_n[(ulong)c * n + d] =
+            round_bf16_f32(key[(ulong)c * n + d] * inv1 * norm_key[(ulong)c * n + d]);
+        query_n[(ulong)c * n + d] =
+            round_bf16_f32(r[(ulong)c * n + d] * inv2 * norm_query[(ulong)c * n + d]);
+    }
+}
+
+// Per-stream gate-value: raw = dot(key_n, query_n) / sqrt(n); gated = bf16(value_r * gate).
+__kernel void hm_ple_gate(__global float *gated, __global const float *key_n,
+                          __global const float *query_n, __global const float *value,
+                          uint n, uint hc, float inv_sqrt) {
+    uint c = get_group_id(0);
+    if (c >= hc) return;
+    uint lid = get_local_id(0);
+    __local float buf[HM_WG];
+    __local float gate_s[1];
+    float acc = 0.0f;
+    for (uint d = lid; d < n; d += HM_WG)
+        acc += key_n[(ulong)c * n + d] * query_n[(ulong)c * n + d];
+    float total = wg_reduce(buf, lid, acc);
+    if (lid == 0) {
+        float raw = total * inv_sqrt;
+        float sign = raw >= 0.0f ? 1.0f : -1.0f;
+        float g = sign * sqrt(fmax(fabs(raw), 1e-6f));
+        gate_s[0] = sigmoid_f(g);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float gate = gate_s[0];
+    for (uint d = lid; d < n; d += HM_WG) {
+        float vr = round_bf16_f32(value[d]);
+        gated[(ulong)c * n + d] = round_bf16_f32(vr * gate);
+    }
+}
+
+// Grouped RMSNorm of the gated values with norm_conv, bf16-rounded.
+__kernel void hm_ple_norm(__global float *normalized, __global const float *gated,
+                          __global const float *norm_conv, uint n, uint hc, float eps) {
+    uint c = get_group_id(0);
+    if (c >= hc) return;
+    uint lid = get_local_id(0);
+    __local double b[HM_WG];
+    double s = 0.0;
+    for (uint d = lid; d < n; d += HM_WG) {
+        double v = (double)gated[(ulong)c * n + d];
+        s += v * v;
+    }
+    b[lid] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint st = HM_WG / 2; st > 0; st >>= 1) {
+        if (lid < st) b[lid] += b[lid + st];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = (float)(1.0 / sqrt(b[0] / (double)n + (double)eps));
+    for (uint d = lid; d < n; d += HM_WG)
+        normalized[(ulong)c * n + d] =
+            round_bf16_f32(gated[(ulong)c * n + d] * inv * norm_conv[(ulong)c * n + d]);
+}
+
+// Dilated conv over the ring (3 taps) + SiLU + gated residual into r; ring <- normalized.
+__kernel void hm_ple_commit(__global float *r, __global float *ring,
+                            __global const float *gated, __global const float *normalized,
+                            __global const float *conv_w, uint head, uint state_len,
+                            uint hc_dim, uint kconv, uint dilation) {
+    uint i = get_global_id(0);
+    if (i >= hc_dim) return;
+    uint r0 = head;
+    uint r1 = (head + dilation) % state_len;
+    uint r2 = (head + 2u * dilation) % state_len;
+    float w0 = conv_w[(ulong)i * kconv];
+    float w1 = conv_w[(ulong)i * kconv + 1];
+    float w2 = conv_w[(ulong)i * kconv + 2];
+    float w3 = conv_w[(ulong)i * kconv + 3];
+    float conv_val = ring[(ulong)r0 * hc_dim + i] * w0
+                   + ring[(ulong)r1 * hc_dim + i] * w1
+                   + ring[(ulong)r2 * hc_dim + i] * w2
+                   + normalized[i] * w3;
+    float elem = round_bf16_f32(gated[i] + silu_f(conv_val));
+    r[i] = round_bf16_f32(r[i] + elem);
+    ring[(ulong)head * hc_dim + i] = normalized[i];
+}

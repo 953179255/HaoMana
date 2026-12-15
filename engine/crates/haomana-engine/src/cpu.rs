@@ -786,6 +786,9 @@ pub struct Session {
     pub ple_ring: Vec<f32>, // (conv_kernel-1)*dilation rows x hc*n_embd
     pub ple_head: usize,
     pub last_r: Vec<f32>,
+    /// Identity of the device-side recurrent state this session refers to
+    /// (set by the GPU backend; 0 means no device state yet).
+    pub gpu_tag: u64,
 }
 
 impl Session {
@@ -816,6 +819,7 @@ impl Session {
             ple_ring: vec![0f32; state_len * cfg.hc * cfg.hidden_size],
             ple_head: 0,
             last_r: Vec::new(),
+            gpu_tag: 0,
         }
     }
 

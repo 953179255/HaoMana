@@ -32,6 +32,26 @@ pub const KERNEL_NAMES: &[&str] = &[
     "hm_gemv_q5_k",
     "hm_gemv_q6_k",
     "hm_gemv_iq4_xs",
+    // state / elementwise / reduction kernels (device-resident pipeline)
+    "hm_zero",
+    "hm_bf16_round",
+    "hm_gr_norm",
+    "hm_gr_lo",
+    "hm_gr_inject",
+    "hm_gr_mix",
+    "hm_gr_write",
+    "hm_gdn_conv",
+    "hm_gdn_l2",
+    "hm_gdn_gate",
+    "hm_gdn_step",
+    "hm_silu_mul_bf16",
+    "hm_act_routed",
+    "hm_dot_gate",
+    "hm_moe_combine",
+    "hm_ple_prep",
+    "hm_ple_gate",
+    "hm_ple_norm",
+    "hm_ple_commit",
 ];
 
 #[cfg(windows)]
