@@ -4,14 +4,16 @@
 //! hyper-connection (GR) read/write, GDN convolution + delta-rule recurrence
 //! and the MoE activations/combine run as Level Zero kernels on device-resident
 //! buffers and state, so a token only syncs the host where the control flow
-//! needs a value: MoE router logits (expert selection) and the final logits.
-//! QSA attention/indexer and PLE still run on the host for now.
+//! needs a value: MoE router logits (expert selection), the final logits and
+//! (past the indexer top-k width) the indexer block scores. PLE, QSA attention
+//! and the indexer projections/pooling/scoring run on the device with a
+//! per-layer KV/raw cache in VRAM.
 //!
 //! Expert weights (16 GiB total, 8 of 256 used per layer) live in a VRAM cache
 //! with clock eviction; misses stream through a pinned staging buffer.
 
-use crate::cpu::{self, Model, QsaLayer, Session};
-use crate::weight::{dot, round_bf16, round_bf16_inplace, sigmoid, silu, Weight};
+use crate::cpu::{self, Model, Session};
+use crate::weight::{round_bf16, round_bf16_inplace, Weight};
 use haomana_gguf::{dequant, Gguf};
 use haomana_kernels::KernelBackend;
 use haomana_kernels_l0::{KernelArg, L0Backend};
@@ -21,6 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 const WG: usize = 64;
+/// Device KV/indexer cache capacity (tokens), matching the server's default ctx.
+const QSA_MAX_CTX: usize = 8192;
 
 #[inline]
 fn wg(n: usize) -> u32 {
@@ -90,11 +94,17 @@ struct LayerW {
     moe: MoeW,
 }
 
-struct QsaHost {
-    q_norm: Vec<f32>,
-    k_norm: Vec<f32>,
-    iq_norm: Vec<f32>,
-    ik_norm: Vec<f32>,
+#[derive(Clone, Copy)]
+struct QsaDev {
+    q_norm: u64,
+    k_norm: u64,
+    iq_norm: u64,
+    ik_norm: u64,
+    k_cache: u64,   // [max_ctx][nkv*hd]
+    v_cache: u64,   // [max_ctx][nkv*hd]
+    raw_cache: u64, // [max_ctx][idim] raw indexer keys
+    pooled: u64,    // [max_bid][idim] pooled+normed+roped indexer keys
+    dead: u64,      // [idim] normed+roped key of token 0 (spare for tail cells)
 }
 
 struct ExpertInfo {
@@ -156,15 +166,13 @@ struct Ws {
     ple_gated: u64,    // [hc, n]
     ple_normed: u64,   // [hc, n]
     ple_ring: u64,     // [state_len, hc, n]
-}
-
-struct Task {
-    w_ptr: u64,
-    ty: u32,
-    n: usize,
-    k: usize,
-    x_off: usize,
-    y_off: usize,
+    qsa_qfull: u64,    // [nh, 2*hd] q projection (q | gate)
+    qsa_qn: u64,       // [nh, hd] normed+roped q
+    qsa_iq: u64,       // [ikh, idim] normed+roped indexer q
+    qsa_attn: u64,     // [nh, hd] gated attention output
+    qsa_scores: u64,   // [max_bid + 1] indexer block scores (+ dead key)
+    qsa_logits: u64,   // [nh, max_ctx] attention score scratch
+    qsa_ids: u64,      // [max_ctx] selected indexer cell ids (u32)
 }
 
 fn kernel_for(ty: u32) -> Result<&'static str, String> {
@@ -244,18 +252,14 @@ pub struct GpuModel {
     pub model: Model,
     be: L0Backend,
     layers: Vec<LayerW>,
-    qsa_hosts: Vec<Option<QsaHost>>,
+    qsa_devs: Vec<Option<QsaDev>>,
+    rope_inv: u64, // [n_rot/2] f64 RoPE inverse frequencies
     expert_info: Vec<ExpertInfo>,
     head: DevWeight,
     out_hc_norm: u64,
     out_hc_down: DevWeight,
     out_hc_up: DevWeight,
     ple: Option<PleDev>,
-    // host-staged GEMV workspace (used by the host QSA / PLE paths)
-    dev_x: u64,
-    dev_y: u64,
-    dev_x_bytes: usize,
-    dev_y_bytes: usize,
     // activation / state workspace for the device pipeline
     ws: Ws,
     pinned_router: u64,
@@ -263,6 +267,7 @@ pub struct GpuModel {
     pinned_r: u64,
     pinned_logits: u64,
     pinned_seq: u64,
+    pinned_scores: u64,
     // expert staging + cache
     pinned_exp: u64,
     _pinned_exp_bytes: usize,
@@ -296,11 +301,27 @@ impl GpuModel {
 
         let mut dense_bytes = 0usize;
         let mut layers = Vec::with_capacity(cfg.n_layer);
-        let mut qsa_hosts = Vec::with_capacity(cfg.n_layer);
+        let mut qsa_devs = Vec::with_capacity(cfg.n_layer);
         let mut expert_info = Vec::with_capacity(cfg.n_layer);
         let n = cfg.hidden_size;
         let ff = cfg.moe_intermediate_size;
         let hc_dim = cfg.hc * n;
+        let nh = cfg.n_head;
+        let nkv = cfg.n_head_kv;
+        let hd = cfg.head_dim;
+        let ikh = cfg.idx_heads;
+        let idim = cfg.idx_dim;
+        let max_ctx = QSA_MAX_CTX;
+        let max_bid = max_ctx / cfg.idx_block.max(1);
+        let inv_freq: Vec<f64> = (0..cfg.n_rot / 2)
+            .map(|i| (cfg.rope_theta as f64).powf(-2.0 * i as f64 / cfg.n_rot as f64))
+            .collect();
+        let inv_freq_bytes = inv_freq.len() * 8;
+        let rope_inv = be
+            .alloc_device(inv_freq_bytes.max(1))
+            .map_err(|e| format!("alloc rope inv freq: {e}"))?;
+        be.copy_h2d(rope_inv, inv_freq.as_ptr() as *const u8, inv_freq_bytes)
+            .map_err(|e| format!("h2d rope inv freq: {e}"))?;
 
         for layer in 0..cfg.n_layer {
             let up = |suffix: &str| -> Result<DevWeight, String> {
@@ -321,7 +342,7 @@ impl GpuModel {
             round_bf16_inplace(&mut gil_v);
             let gil = upload_f32_vec(&be, &gil_v)?;
 
-            let (attn, gdn) = if cfg.recurrent_layers[layer] {
+            let (attn, gdn, qdev) = if cfg.recurrent_layers[layer] {
                 let qkv = up("attn_qkv.weight")?;
                 let gate = up("attn_gate.weight")?;
                 let out = up("ssm_out.weight")?;
@@ -341,6 +362,7 @@ impl GpuModel {
                 (
                     AttnW::Gdn { qkv, gate, out, alpha, beta },
                     Some(GdnDev { conv_w, ssm_norm, dt, ssm_a, conv_state, state }),
+                    None,
                 )
             } else {
                 let q = up("attn_q.weight")?;
@@ -349,18 +371,46 @@ impl GpuModel {
                 let o = up("attn_output.weight")?;
                 let iq = up("indexer.q_proj.weight")?;
                 let ik = up("indexer.k_proj.weight")?;
-                let qh = QsaHost {
-                    q_norm: host_vec(g, &format!("blk.{layer}.attn_q_norm.weight"))?,
-                    k_norm: host_vec(g, &format!("blk.{layer}.attn_k_norm.weight"))?,
-                    iq_norm: host_vec(g, &format!("blk.{layer}.indexer.q_norm.weight"))?,
-                    ik_norm: host_vec(g, &format!("blk.{layer}.indexer.k_norm.weight"))?,
-                };
-                qsa_hosts.push(Some(qh));
-                (AttnW::Qsa { q, k, v, o, iq, ik }, None)
+                let q_norm =
+                    upload_f32_vec(&be, &host_vec(g, &format!("blk.{layer}.attn_q_norm.weight"))?)?;
+                let k_norm =
+                    upload_f32_vec(&be, &host_vec(g, &format!("blk.{layer}.attn_k_norm.weight"))?)?;
+                let iq_norm =
+                    upload_f32_vec(&be, &host_vec(g, &format!("blk.{layer}.indexer.q_norm.weight"))?)?;
+                let ik_norm =
+                    upload_f32_vec(&be, &host_vec(g, &format!("blk.{layer}.indexer.k_norm.weight"))?)?;
+                let k_cache = be
+                    .alloc_device(max_ctx * nkv * hd * 4)
+                    .map_err(|e| format!("alloc qsa k cache L{layer}: {e}"))?;
+                let v_cache = be
+                    .alloc_device(max_ctx * nkv * hd * 4)
+                    .map_err(|e| format!("alloc qsa v cache L{layer}: {e}"))?;
+                let raw_cache = be
+                    .alloc_device(max_ctx * idim * 4)
+                    .map_err(|e| format!("alloc qsa raw cache L{layer}: {e}"))?;
+                let pooled = be
+                    .alloc_device(max_bid * idim * 4)
+                    .map_err(|e| format!("alloc qsa pooled L{layer}: {e}"))?;
+                let dead = be
+                    .alloc_device(idim * 4)
+                    .map_err(|e| format!("alloc qsa dead key L{layer}: {e}"))?;
+                (
+                    AttnW::Qsa { q, k, v, o, iq, ik },
+                    None,
+                    Some(QsaDev {
+                        q_norm,
+                        k_norm,
+                        iq_norm,
+                        ik_norm,
+                        k_cache,
+                        v_cache,
+                        raw_cache,
+                        pooled,
+                        dead,
+                    }),
+                )
             };
-            if cfg.recurrent_layers[layer] {
-                qsa_hosts.push(None);
-            }
+            qsa_devs.push(qdev);
 
             let router = upload_weight(&be, g, &format!("blk.{layer}.ffn_gate_inp.weight"), true)?;
             let sgate = up("ffn_gate_shexp.weight")?;
@@ -468,10 +518,6 @@ impl GpuModel {
         let topk = cfg.n_expert_used;
         let slot_bytes = expert_info[0].gate_bytes + expert_info[0].up_bytes + expert_info[0].down_bytes;
         let pinned_exp_bytes = topk * slot_bytes;
-        let dev_x_bytes = 1usize << 20;
-        let dev_y_bytes = 1usize << 21;
-        let dev_x = be.alloc_device(dev_x_bytes).map_err(|e| format!("alloc dev_x: {e}"))?;
-        let dev_y = be.alloc_device(dev_y_bytes).map_err(|e| format!("alloc dev_y: {e}"))?;
         let pinned_exp = be.alloc_host_pinned(pinned_exp_bytes).map_err(|e| format!("alloc pinned experts: {e}"))?;
 
         // Device activation workspace.
@@ -526,18 +572,28 @@ impl GpuModel {
             ple_gated: f32buf(hc_dim, "ple_gated")?,
             ple_normed: f32buf(hc_dim, "ple_normed")?,
             ple_ring: f32buf((cfg.ple_conv_kernel.max(1) - 1).max(1) * cfg.ple_dilation * hc_dim, "ple_ring")?,
+            qsa_qfull: f32buf(nh * 2 * hd, "qsa_qfull")?,
+            qsa_qn: f32buf(nh * hd, "qsa_qn")?,
+            qsa_iq: f32buf(ikh * idim, "qsa_iq")?,
+            qsa_attn: f32buf(nh * hd, "qsa_attn")?,
+            qsa_scores: f32buf(max_bid + 2, "qsa_scores")?,
+            qsa_logits: f32buf(nh * max_ctx, "qsa_logits")?,
+            qsa_ids: f32buf(max_ctx, "qsa_ids")?,
         };
         let pinned_router = be.alloc_host_pinned(cfg.n_expert * 4).map_err(|e| format!("alloc pinned_router: {e}"))?;
         let pinned_mixed = be.alloc_host_pinned(n * 4).map_err(|e| format!("alloc pinned_mixed: {e}"))?;
         let pinned_r = be.alloc_host_pinned(hc_dim * 4).map_err(|e| format!("alloc pinned_r: {e}"))?;
         let pinned_logits = be.alloc_host_pinned(cfg.vocab_size * 4).map_err(|e| format!("alloc pinned_logits: {e}"))?;
         let pinned_seq = be.alloc_host_pinned(2048 * 8).map_err(|e| format!("alloc pinned_seq: {e}"))?;
+        let pinned_scores = be
+            .alloc_host_pinned((max_bid + 2) * 4)
+            .map_err(|e| format!("alloc pinned_scores: {e}"))?;
 
         // Expert VRAM cache: keep the total resident working set (~8.9 GiB with
         // 4352 slots) inside the WDDM residency budget; past ~9 GiB the driver
         // starts evicting dense weights to shared system memory (the 417 MB
         // Q6_K head GEMV was measured 4.5 ms resident vs 26 ms evicted).
-        let budget = 7500u64 * 1024 * 1024;
+        let budget = 7130u64 * 1024 * 1024;
         let extra = 96u64 * 1024 * 1024; // states + workspace + small weights + logits
         let avail = budget.saturating_sub(dense_bytes as u64 + extra);
         let mut want = ((avail / slot_bytes as u64) as usize / 256) * 256;
@@ -581,23 +637,21 @@ impl GpuModel {
             model,
             be,
             layers,
-            qsa_hosts,
+            qsa_devs,
+            rope_inv,
             expert_info,
             head,
             out_hc_norm,
             out_hc_down,
             out_hc_up,
             ple,
-            dev_x,
-            dev_y,
-            dev_x_bytes,
-            dev_y_bytes,
             ws,
             pinned_router,
             pinned_mixed,
             pinned_r,
             pinned_logits,
             pinned_seq,
+            pinned_scores,
             pinned_exp,
             _pinned_exp_bytes: pinned_exp_bytes,
             dense_bytes,
@@ -654,85 +708,6 @@ impl GpuModel {
                 [w.n as u32, 1, 1],
             )
             .map_err(|e| format!("launch {name}: {e}"))
-    }
-
-    // ---------------------------------------------------------- host GEMV path
-    fn gemv_batch(&self, x: &[f32], ws: &[DevWeight]) -> Result<Vec<Vec<f32>>, String> {
-        let mut tasks = Vec::with_capacity(ws.len());
-        let mut off = 0usize;
-        for w in ws {
-            if w.k != x.len() {
-                return Err(format!("gemv K mismatch: x {} vs W K {}", x.len(), w.k));
-            }
-            tasks.push(Task { w_ptr: w.ptr, ty: w.ty, n: w.n, k: w.k, x_off: 0, y_off: off });
-            off += w.n;
-        }
-        let out = self.run_tasks(x, &tasks, off)?;
-        let mut res = Vec::with_capacity(ws.len());
-        let mut pos = 0;
-        for w in ws {
-            res.push(out[pos..pos + w.n].to_vec());
-            pos += w.n;
-        }
-        Ok(res)
-    }
-
-    fn gemv1(&self, x: &[f32], w: &DevWeight) -> Result<Vec<f32>, String> {
-        Ok(self.gemv_batch(x, &[*w])?.pop().unwrap())
-    }
-
-    fn run_tasks(&self, x: &[f32], tasks: &[Task], total_y: usize) -> Result<Vec<f32>, String> {
-        let x_bytes = x.len() * 4;
-        if x_bytes > self.dev_x_bytes {
-            return Err(format!("x blob {x_bytes} B > dev_x {}", self.dev_x_bytes));
-        }
-        if total_y * 4 > self.dev_y_bytes {
-            return Err(format!("y {total_y} f32 > dev_y capacity {}", self.dev_y_bytes / 4));
-        }
-        if x_bytes > 0 {
-            self.be
-                .copy_h2d_async(self.dev_x, x.as_ptr() as *const u8, x_bytes)
-                .map_err(|e| e.to_string())?;
-        }
-        // Copies and kernels can be reordered across the copy/compute engines
-        // without an explicit barrier (measured on B570: launch+d2h raced 19/20).
-        self.be.append_barrier().map_err(|e| e.to_string())?;
-        let mut max_y = 0usize;
-        for t in tasks {
-            if t.y_off + t.n > self.dev_y_bytes / 4 {
-                return Err("task y range exceeds dev_y".into());
-            }
-            if (t.x_off + t.k) * 4 > self.dev_x_bytes {
-                return Err("task x range exceeds dev_x".into());
-            }
-            let name = kernel_for(t.ty)?;
-            let y_ptr = self.dev_y + (t.y_off as u64) * 4;
-            let x_ptr = self.dev_x + (t.x_off as u64) * 4;
-            self.be
-                .launch(
-                    name,
-                    &[
-                        KernelArg::Ptr(y_ptr),
-                        KernelArg::Ptr(x_ptr),
-                        KernelArg::Ptr(t.w_ptr),
-                        KernelArg::U32(t.n as u32),
-                        KernelArg::U32(t.k as u32),
-                    ],
-                    [t.n as u32, 1, 1],
-                )
-                .map_err(|e| e.to_string())?;
-            max_y = max_y.max(t.y_off + t.n);
-        }
-        self.be.append_barrier().map_err(|e| e.to_string())?;
-        let mut out = vec![0f32; total_y.max(max_y)];
-        if !out.is_empty() {
-            self.be
-                .copy_d2h_async(out.as_mut_ptr() as *mut u8, self.dev_y, out.len() * 4)
-                .map_err(|e| e.to_string())?;
-        }
-        self.be.sync_inner().map_err(|e| e.to_string())?;
-        out.truncate(total_y);
-        Ok(out)
     }
 
     // -------------------------------------------------------- device GR kernels
@@ -938,10 +913,16 @@ impl GpuModel {
         self.bar()
     }
 
-    // -------------------------------------------------------- host QSA layer (unchanged math)
+    // -------------------------------------------------------- device QSA layer
 
-    fn qsa_layer(&self, layer: usize, st: &mut QsaLayer, x: &[f32], pos: usize) -> Result<Vec<f32>, String> {
+    /// Full QSA attention/indexer layer on device: projections, per-head
+    /// weighted RMSNorm + RoPE, KV/raw cache append, indexer block pooling and
+    /// scoring, top-k selection (host only past the top-k cell width) and
+    /// gated GQA attention. Everything is device-resident; within the indexer
+    /// width there is no host synchronisation at all.
+    fn qsa_layer_dev(&self, layer: usize, pos: usize) -> Result<(), String> {
         let cfg = &self.model.cfg;
+        let n = cfg.hidden_size;
         let nh = cfg.n_head;
         let nkv = cfg.n_head_kv;
         let hd = cfg.head_dim;
@@ -950,95 +931,204 @@ impl GpuModel {
         let idim = cfg.idx_dim;
         let rblock = cfg.idx_block;
         let n_kv = pos + 1;
-
+        if n_kv > QSA_MAX_CTX {
+            return Err(format!(
+                "QSA: position {pos} exceeds device KV cache capacity {QSA_MAX_CTX}"
+            ));
+        }
         let (q_w, k_w, v_w, o_w, iq_w, ik_w) = match self.layers[layer].attn {
             AttnW::Qsa { q, k, v, o, iq, ik } => (q, k, v, o, iq, ik),
-            _ => return Err(format!("qsa_layer called on recurrent layer {layer}")),
+            _ => return Err(format!("qsa_layer_dev called on recurrent layer {layer}")),
         };
-        let hw = self.qsa_hosts[layer].as_ref().ok_or_else(|| format!("L{layer}: missing QSA host weights"))?;
-        let outs = self.gemv_batch(x, &[q_w, k_w, v_w, iq_w, ik_w])?;
-        let q_full = &outs[0];
-        let mut kcur = outs[1].clone();
-        let vcur = outs[2].clone();
-        let mut q_idx = outs[3].clone();
-        let raw = outs[4].clone();
-        if q_full.len() != nh * 2 * hd {
-            return Err(format!("qsa L{layer}: attn_q returned {}", q_full.len()));
-        }
-        if kcur.len() != nkv * hd || vcur.len() != nkv * hd {
-            return Err(format!("qsa L{layer}: k/v shape {} {}", kcur.len(), vcur.len()));
-        }
-        if raw.len() != idim || q_idx.len() != ikh * idim {
-            return Err(format!("qsa L{layer}: indexer shape {} {}", raw.len(), q_idx.len()));
-        }
+        let qd = self.qsa_devs[layer].ok_or_else(|| format!("L{layer}: missing QSA device state"))?;
+        let ws = &self.ws;
+        let x = ws.mixed;
 
-        for h in 0..nkv {
-            let row = &mut kcur[h * hd..(h + 1) * hd];
-            cpu::rmsnorm_weighted(row, &hw.k_norm, cfg.rms_eps);
-            cpu::rope_neox(row, n_rot, pos, cfg.rope_theta);
+        // Q/K/V/indexer projections straight into device cache slots/buffers.
+        let kslot = qd.k_cache + (pos * nkv * hd) as u64 * 4;
+        let vslot = qd.v_cache + (pos * nkv * hd) as u64 * 4;
+        let rawslot = qd.raw_cache + (pos * idim) as u64 * 4;
+        self.enqueue_gemv(&q_w, x, ws.qsa_qfull)?;
+        self.enqueue_gemv(&k_w, x, kslot)?;
+        self.enqueue_gemv(&v_w, x, vslot)?;
+        self.enqueue_gemv(&iq_w, x, ws.qsa_iq)?;
+        self.enqueue_gemv(&ik_w, x, rawslot)?;
+        if nkv == 0 || idim == 0 {
+            return Err(format!("qsa L{layer}: zero geometry"));
         }
-        let mut qn_vec = vec![0f32; nh * hd];
-        for h in 0..nh {
-            let src = &q_full[h * 2 * hd..h * 2 * hd + hd];
-            let dst = &mut qn_vec[h * hd..(h + 1) * hd];
-            dst.copy_from_slice(src);
-            cpu::rmsnorm_weighted(dst, &hw.q_norm, cfg.rms_eps);
-            cpu::rope_neox(dst, n_rot, pos, cfg.rope_theta);
-        }
-        for h in 0..ikh {
-            let row = &mut q_idx[h * idim..(h + 1) * idim];
-            cpu::rmsnorm_weighted(row, &hw.iq_norm, cfg.rms_eps);
-            cpu::rope_neox(row, n_rot, pos, cfg.rope_theta);
-        }
+        self.bar()?;
 
-        st.k.extend_from_slice(&kcur);
-        st.v.extend_from_slice(&vcur);
-        st.raw.extend_from_slice(&raw);
+        // Norms + RoPE. K is done in place in the cache slot; Q writes the
+        // first half of each [q | gate] block with the gate left in q_full.
+        let invf = self.rope_inv;
+        let eps = cfg.rms_eps;
+        self.be
+            .launch(
+                "hm_qsa_norm_rope",
+                &[
+                    KernelArg::Ptr(kslot),
+                    KernelArg::Ptr(kslot),
+                    KernelArg::Ptr(qd.k_norm),
+                    KernelArg::Ptr(invf),
+                    KernelArg::U32(nkv as u32),
+                    KernelArg::U32(hd as u32),
+                    KernelArg::U32(hd as u32),
+                    KernelArg::U32(n_rot as u32),
+                    KernelArg::U32(pos as u32),
+                    KernelArg::F32(eps),
+                ],
+                [nkv as u32, 1, 1],
+            )
+            .map_err(|e| format!("hm_qsa_norm_rope k: {e}"))?;
+        self.be
+            .launch(
+                "hm_qsa_norm_rope",
+                &[
+                    KernelArg::Ptr(ws.qsa_qn),
+                    KernelArg::Ptr(ws.qsa_qfull),
+                    KernelArg::Ptr(qd.q_norm),
+                    KernelArg::Ptr(invf),
+                    KernelArg::U32(nh as u32),
+                    KernelArg::U32(hd as u32),
+                    KernelArg::U32((2 * hd) as u32),
+                    KernelArg::U32(n_rot as u32),
+                    KernelArg::U32(pos as u32),
+                    KernelArg::F32(eps),
+                ],
+                [nh as u32, 1, 1],
+            )
+            .map_err(|e| format!("hm_qsa_norm_rope q: {e}"))?;
+        self.be
+            .launch(
+                "hm_qsa_norm_rope",
+                &[
+                    KernelArg::Ptr(ws.qsa_iq),
+                    KernelArg::Ptr(ws.qsa_iq),
+                    KernelArg::Ptr(qd.iq_norm),
+                    KernelArg::Ptr(invf),
+                    KernelArg::U32(ikh as u32),
+                    KernelArg::U32(idim as u32),
+                    KernelArg::U32(idim as u32),
+                    KernelArg::U32(n_rot as u32),
+                    KernelArg::U32(pos as u32),
+                    KernelArg::F32(eps),
+                ],
+                [ikh as u32, 1, 1],
+            )
+            .map_err(|e| format!("hm_qsa_norm_rope iq: {e}"))?;
+        if pos == 0 {
+            // spare "dead" key for incomplete tail cells: raw[0] normed + RoPE(0)
+            self.be
+                .launch(
+                    "hm_qsa_norm_rope",
+                    &[
+                        KernelArg::Ptr(qd.dead),
+                        KernelArg::Ptr(qd.raw_cache),
+                        KernelArg::Ptr(qd.ik_norm),
+                        KernelArg::Ptr(invf),
+                        KernelArg::U32(1),
+                        KernelArg::U32(idim as u32),
+                        KernelArg::U32(idim as u32),
+                        KernelArg::U32(n_rot as u32),
+                        KernelArg::U32(0),
+                        KernelArg::F32(eps),
+                    ],
+                    [1, 1, 1],
+                )
+                .map_err(|e| format!("hm_qsa_norm_rope dead: {e}"))?;
+        }
         let n_bid = n_kv / rblock;
-
-        let mut pooled = vec![0f32; n_bid * idim];
-        for b in 0..n_bid {
-            let mut m = vec![0f32; idim];
-            for i in 0..rblock {
-                let r = &st.raw[(b * rblock + i) * idim..(b * rblock + i + 1) * idim];
-                for d in 0..idim {
-                    m[d] += r[d];
-                }
-            }
-            for v in m.iter_mut() {
-                *v /= rblock as f32;
-            }
-            cpu::rmsnorm_weighted(&mut m, &hw.ik_norm, cfg.rms_eps);
-            cpu::rope_neox(&mut m, n_rot, (b * rblock) as usize, cfg.rope_theta);
-            pooled[b * idim..(b + 1) * idim].copy_from_slice(&m);
+        if n_kv % rblock == 0 {
+            let b = (n_bid - 1) as u32;
+            self.be
+                .launch(
+                    "hm_qsa_pool_block",
+                    &[
+                        KernelArg::Ptr(qd.pooled),
+                        KernelArg::Ptr(qd.raw_cache),
+                        KernelArg::Ptr(qd.ik_norm),
+                        KernelArg::Ptr(invf),
+                        KernelArg::U32(b),
+                        KernelArg::U32(b * rblock as u32),
+                        KernelArg::U32(rblock as u32),
+                        KernelArg::U32(idim as u32),
+                        KernelArg::U32(n_rot as u32),
+                        KernelArg::F32(eps),
+                    ],
+                    [1, 1, 1],
+                )
+                .map_err(|e| format!("hm_qsa_pool_block: {e}"))?;
         }
-        let mut dead = st.raw[0..idim].to_vec();
-        cpu::rmsnorm_weighted(&mut dead, &hw.ik_norm, cfg.rms_eps);
-        cpu::rope_neox(&mut dead, n_rot, 0, cfg.rope_theta);
+        self.bar()?;
 
-        let mut scores = vec![0f32; n_kv];
-        let tail_start = n_bid * rblock;
-        for j in 0..n_kv {
-            let cb = (j / rblock).min(n_bid);
-            let key = if cb < n_bid {
-                &pooled[cb * idim..(cb + 1) * idim]
-            } else {
-                &dead[..]
-            };
-            let mut sc = 0f32;
-            for h in 0..ikh {
-                let d = dot(&q_idx[h * idim..(h + 1) * idim], key);
-                sc += d.max(0.0);
-            }
-            if j >= tail_start {
-                sc += 1e9;
-            }
-            scores[j] = sc;
-        }
-        let width = n_kv.min(cfg.idx_top_k + rblock - 1);
-        let ids: Vec<usize> = if width >= n_kv {
-            (0..n_kv).collect()
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let group = nh / nkv;
+        let width_cap = cfg.idx_top_k + rblock - 1;
+        let lstride = QSA_MAX_CTX as u32;
+        if width_cap >= n_kv {
+            // Every cell is attended: contiguous ids, no host round trip.
+            self.be
+                .launch(
+                    "hm_qsa_attn",
+                    &[
+                        KernelArg::Ptr(ws.qsa_attn),
+                        KernelArg::Ptr(ws.qsa_logits),
+                        KernelArg::Ptr(ws.qsa_qn),
+                        KernelArg::Ptr(ws.qsa_qfull),
+                        KernelArg::Ptr(qd.k_cache),
+                        KernelArg::Ptr(qd.v_cache),
+                        KernelArg::Ptr(ws.qsa_ids),
+                        KernelArg::U32(0),
+                        KernelArg::U32(n_kv as u32),
+                        KernelArg::U32(n_kv as u32),
+                        KernelArg::U32(nkv as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(group as u32),
+                        KernelArg::U32(lstride),
+                        KernelArg::F32(scale),
+                    ],
+                    [nh as u32, 1, 1],
+                )
+                .map_err(|e| format!("hm_qsa_attn (all): {e}"))?;
         } else {
+            // Indexer: score pooled blocks (and the spare dead key), then select
+            // the top `width_cap` cells on the host from the small block score
+            // vector, exactly mirroring the reference ordering.
+            self.be
+                .launch(
+                    "hm_qsa_idx_score",
+                    &[
+                        KernelArg::Ptr(ws.qsa_scores),
+                        KernelArg::Ptr(ws.qsa_iq),
+                        KernelArg::Ptr(qd.pooled),
+                        KernelArg::Ptr(qd.dead),
+                        KernelArg::U32(idim as u32),
+                        KernelArg::U32(ikh as u32),
+                        KernelArg::U32(n_bid as u32),
+                    ],
+                    [(n_bid + 1) as u32, 1, 1],
+                )
+                .map_err(|e| format!("hm_qsa_idx_score: {e}"))?;
+            self.bar()?;
+            self.be
+                .copy_d2h_async(
+                    self.pinned_scores as *mut u8,
+                    ws.qsa_scores,
+                    (n_bid + 1) * 4,
+                )
+                .map_err(|e| format!("d2h indexer scores: {e}"))?;
+            self.be.sync_inner().map_err(|e| e.to_string())?;
+            let bs = unsafe { std::slice::from_raw_parts(self.pinned_scores as *const f32, n_bid + 1) };
+            let tail_start = n_bid * rblock;
+            let mut scores = vec![0f32; n_kv];
+            for (j, slot) in scores.iter_mut().enumerate() {
+                *slot = if j < tail_start {
+                    bs[j / rblock]
+                } else {
+                    bs[n_bid] + 1e9
+                };
+            }
+            let width = width_cap.min(n_kv);
             let mut idx: Vec<usize> = (0..n_kv).collect();
             idx.sort_by(|&a, &b| {
                 scores[b]
@@ -1048,48 +1138,46 @@ impl GpuModel {
             });
             idx.truncate(width);
             idx.sort_unstable();
-            idx
-        };
-
-        let scale = 1.0f32 / (hd as f32).sqrt();
-        let mut attn = vec![0f32; nh * hd];
-        let group = nh / nkv;
-        let mut logits = vec![0f32; ids.len()];
-        for h in 0..nh {
-            let kv = h / group;
-            let qh = &qn_vec[h * hd..(h + 1) * hd];
-            let mut mx = f32::NEG_INFINITY;
-            for (t, &id) in ids.iter().enumerate() {
-                let krow = &st.k[id * nkv * hd + kv * hd..id * nkv * hd + (kv + 1) * hd];
-                let s = dot(qh, krow) * scale;
-                logits[t] = s;
-                if s > mx {
-                    mx = s;
-                }
-            }
-            let mut sum = 0f32;
-            for v in logits.iter_mut() {
-                *v = (*v - mx).exp();
-                sum += *v;
-            }
-            let inv = 1.0 / sum;
-            let out_row = &mut attn[h * hd..(h + 1) * hd];
-            out_row.fill(0.0);
-            for (t, &id) in ids.iter().enumerate() {
-                let w = logits[t] * inv;
-                let vrow = &st.v[id * nkv * hd + kv * hd..id * nkv * hd + (kv + 1) * hd];
-                for d in 0..hd {
-                    out_row[d] += w * vrow[d];
-                }
-            }
-            let gbase = h * 2 * hd + hd;
-            for d in 0..hd {
-                out_row[d] = round_bf16(out_row[d] * sigmoid(q_full[gbase + d]));
-            }
+            let ids: Vec<u32> = idx.iter().map(|&v| v as u32).collect();
+            self.be
+                .copy_h2d_async(ws.qsa_ids, ids.as_ptr() as *const u8, width * 4)
+                .map_err(|e| format!("upload qsa ids: {e}"))?;
+            self.bar()?;
+            self.be
+                .launch(
+                    "hm_qsa_attn",
+                    &[
+                        KernelArg::Ptr(ws.qsa_attn),
+                        KernelArg::Ptr(ws.qsa_logits),
+                        KernelArg::Ptr(ws.qsa_qn),
+                        KernelArg::Ptr(ws.qsa_qfull),
+                        KernelArg::Ptr(qd.k_cache),
+                        KernelArg::Ptr(qd.v_cache),
+                        KernelArg::Ptr(ws.qsa_ids),
+                        KernelArg::U32(1),
+                        KernelArg::U32(n_kv as u32),
+                        KernelArg::U32(width as u32),
+                        KernelArg::U32(nkv as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(group as u32),
+                        KernelArg::U32(lstride),
+                        KernelArg::F32(scale),
+                    ],
+                    [nh as u32, 1, 1],
+                )
+                .map_err(|e| format!("hm_qsa_attn (selected): {e}"))?;
         }
-        let mut out = self.gemv1(&attn, &o_w)?;
-        round_bf16_inplace(&mut out);
-        Ok(out)
+        self.bar()?;
+        self.enqueue_gemv(&o_w, ws.qsa_attn, ws.block_out)?;
+        self.bar()?;
+        self.be
+            .launch(
+                "hm_bf16_round",
+                &[KernelArg::Ptr(ws.block_out), KernelArg::U32(n as u32)],
+                [wg(n), 1, 1],
+            )
+            .map_err(|e| format!("hm_bf16_round block_out: {e}"))?;
+        self.bar()
     }
 
     // -------------------------------------------------------- device MoE layer
@@ -1536,7 +1624,6 @@ impl GpuModel {
 
         s.last_token = Some(token);
         let (mut t_ple, mut t_gr, mut t_gdn, mut t_qsa, mut t_moe, mut t_head) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
-        let mut qi = 0usize;
         let t_all = Instant::now();
 
         for layer in 0..cfg.n_layer {
@@ -1564,22 +1651,11 @@ impl GpuModel {
                     t_gdn += t.elapsed().as_secs_f64();
                 }
             } else {
-                // QSA runs on the host for now: fetch the mixed activation and return block_out
-                self.be
-                    .copy_d2h_async(self.pinned_mixed as *mut u8, self.ws.mixed, n * 4)
-                    .map_err(|e| format!("d2h mixed: {e}"))?;
-                self.be.sync_inner().map_err(|e| e.to_string())?;
-                let mixed_host = unsafe { std::slice::from_raw_parts(self.pinned_mixed as *const f32, n) }.to_vec();
                 if prof {
                     t_gr += t.elapsed().as_secs_f64();
                 }
                 let t = Instant::now();
-                let out = self.qsa_layer(layer, &mut s.qsa[qi], &mixed_host, pos)?;
-                qi += 1;
-                self.be
-                    .copy_h2d_async(self.ws.block_out, out.as_ptr() as *const u8, n * 4)
-                    .map_err(|e| format!("upload block_out: {e}"))?;
-                self.bar()?;
+                self.qsa_layer_dev(layer, pos)?;
                 if prof {
                     self.be.sync_inner().map_err(|e| e.to_string())?;
                     t_qsa += t.elapsed().as_secs_f64();

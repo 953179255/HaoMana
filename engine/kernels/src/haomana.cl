@@ -661,3 +661,175 @@ __kernel void hm_ple_commit(__global float *r, __global float *ring,
     r[i] = round_bf16_f32(r[i] + elem);
     ring[(ulong)head * hc_dim + i] = normalized[i];
 }
+
+
+// ---------------------------------------------------------------- QSA / indexer
+// Per-head weighted RMSNorm (f64 sum of squares) followed by NEOX partial RoPE
+// on the first n_rot dims. `src_stride` lets the Q projection read the first
+// half of each [q | gate] 2*hd block while writing the normed copy densely.
+__kernel void hm_qsa_norm_rope(__global float *dst, __global const float *src,
+                               __global const float *gamma,
+                               __global const double *inv_freq,
+                               uint heads, uint dim, uint src_stride,
+                               uint n_rot, uint pos, float eps) {
+    uint h = get_group_id(0);
+    if (h >= heads) return;
+    uint lid = get_local_id(0);
+    __local double lb[HM_WG];
+    __local float rowbuf[256];
+    __global const float *row = src + (ulong)h * src_stride;
+    __global float *out = dst + (ulong)h * dim;
+    double ss = 0.0;
+    for (uint d = lid; d < dim; d += HM_WG) {
+        double v = (double)row[d];
+        ss += v * v;
+    }
+    lb[lid] = ss;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_WG / 2; s > 0; s >>= 1) {
+        if (lid < s) lb[lid] += lb[lid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = (float)(1.0 / sqrt(lb[0] / (double)dim + (double)eps));
+    for (uint d = lid; d < dim; d += HM_WG)
+        rowbuf[d] = row[d] * inv * gamma[d];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint hrot = n_rot >> 1;
+    for (uint i = lid; i < hrot; i += HM_WG) {
+        double ang = (double)pos * inv_freq[i];
+        float c = (float)cos(ang);
+        float s = (float)sin(ang);
+        float a = rowbuf[i];
+        float b = rowbuf[i + hrot];
+        out[i] = a * c - b * s;
+        out[i + hrot] = a * s + b * c;
+    }
+    for (uint d = n_rot + lid; d < dim; d += HM_WG)
+        out[d] = rowbuf[d];
+}
+
+// Pool one completed indexer block: mean of rblock raw keys -> weighted RMSNorm
+// -> NEOX RoPE at block_pos, stored into pooled[block].
+__kernel void hm_qsa_pool_block(__global float *pooled, __global const float *raw_cache,
+                                __global const float *gamma, __global const double *inv_freq,
+                                uint block, uint block_pos, uint rblock,
+                                uint dim, uint n_rot, float eps) {
+    uint lid = get_local_id(0);
+    __local float row[256];
+    __local double lb[HM_WG];
+    __global const float *base = raw_cache + (ulong)block * rblock * dim;
+    double ss = 0.0;
+    for (uint d = lid; d < dim; d += HM_WG) {
+        float m = 0.0f;
+        for (uint i = 0; i < rblock; i++) m += base[i * dim + d];
+        m /= (float)rblock;
+        row[d] = m;
+        double v = (double)m;
+        ss += v * v;
+    }
+    lb[lid] = ss;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_WG / 2; s > 0; s >>= 1) {
+        if (lid < s) lb[lid] += lb[lid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = (float)(1.0 / sqrt(lb[0] / (double)dim + (double)eps));
+    for (uint d = lid; d < dim; d += HM_WG)
+        row[d] = row[d] * inv * gamma[d];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint hrot = n_rot >> 1;
+    for (uint i = lid; i < hrot; i += HM_WG) {
+        double ang = (double)block_pos * inv_freq[i];
+        float c = (float)cos(ang);
+        float s = (float)sin(ang);
+        float a = row[i];
+        float b = row[i + hrot];
+        row[i] = a * c - b * s;
+        row[i + hrot] = a * s + b * c;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    __global float *out = pooled + (ulong)block * dim;
+    for (uint d = lid; d < dim; d += HM_WG) out[d] = row[d];
+}
+
+// Indexer block score: sum over indexer heads of max(dot(q_head, key), 0).
+// Workgroup b in [0, n_bid] scores pooled[b] (or the dead key at b == n_bid).
+__kernel void hm_qsa_idx_score(__global float *scores,
+                               __global const float *q_idx,
+                               __global const float *pooled,
+                               __global const float *dead,
+                               uint idim, uint ikh, uint n_bid) {
+    uint b = get_group_id(0);
+    if (b > n_bid) return;
+    uint lid = get_local_id(0);
+    __local float buf[HM_WG];
+    __global const float *key = (b < n_bid) ? pooled + (ulong)b * idim : dead;
+    float total = 0.0f;
+    for (uint h = 0; h < ikh; h++) {
+        __global const float *qr = q_idx + (ulong)h * idim;
+        float acc = 0.0f;
+        for (uint d = lid; d < idim; d += HM_WG) acc += qr[d] * key[d];
+        float dsum = wg_reduce(buf, lid, acc);
+        if (dsum > 0.0f) total += dsum;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) scores[b] = total;
+}
+
+// Attention over selected KV cells for every query head (GQA q / (nh/nkv)):
+// qn carries normed+roped queries, q_full supplies the per-head output gate.
+// use_ids == 0: cells are contiguous 0..n_sel-1; use_ids == 1: gather ids[t].
+__kernel void hm_qsa_attn(__global float *attn, __global float *logits_buf,
+                          __global const float *qn, __global const float *q_full,
+                          __global const float *k_cache, __global const float *v_cache,
+                          __global const uint *ids, uint use_ids,
+                          uint n_kv, uint n_sel, uint nkv, uint hd, uint group,
+                          uint lstride, float scale) {
+    uint h = get_group_id(0);
+    uint lid = get_local_id(0);
+    uint kv = h / group;
+    __global const float *qh = qn + (ulong)h * hd;
+    ulong ctx_stride = (ulong)nkv * hd;
+    __global const float *kbase = k_cache + (ulong)kv * hd;
+    __global const float *vbase = v_cache + (ulong)kv * hd;
+    __global float *lg = logits_buf + (ulong)h * lstride;
+    __local float buf[HM_WG];
+    float mx = -3.402823466e+38f;
+    for (uint t = lid; t < n_sel; t += HM_WG) {
+        uint id = use_ids ? ids[t] : t;
+        __global const float *kr = kbase + (ulong)id * ctx_stride;
+        float s = 0.0f;
+        for (uint d = 0; d < hd; d++) s += qh[d] * kr[d];
+        s *= scale;
+        lg[t] = s;
+        if (s > mx) mx = s;
+    }
+    buf[lid] = mx;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_WG / 2; s > 0; s >>= 1) {
+        if (lid < s && buf[lid + s] > buf[lid]) buf[lid] = buf[lid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float mxv = buf[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float part = 0.0f;
+    for (uint t = lid; t < n_sel; t += HM_WG) {
+        float e = exp(lg[t] - mxv);
+        lg[t] = e;
+        part += e;
+    }
+    float total = wg_reduce(buf, lid, part);
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+    float inv = 1.0f / total;
+    __global float *out = attn + (ulong)h * hd;
+    __global const float *gate = q_full + (ulong)h * 2 * hd + hd;
+    for (uint d = lid; d < hd; d += HM_WG) {
+        float acc = 0.0f;
+        for (uint t = 0; t < n_sel; t++) {
+            uint id = use_ids ? ids[t] : t;
+            __global const float *vr = vbase + (ulong)id * ctx_stride;
+            acc += (lg[t] * inv) * vr[d];
+        }
+        out[d] = round_bf16_f32(acc * sigmoid_f(gate[d]));
+    }
+}

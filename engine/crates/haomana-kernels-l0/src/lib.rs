@@ -52,6 +52,11 @@ pub const KERNEL_NAMES: &[&str] = &[
     "hm_ple_gate",
     "hm_ple_norm",
     "hm_ple_commit",
+    // QSA attention / indexer
+    "hm_qsa_norm_rope",
+    "hm_qsa_pool_block",
+    "hm_qsa_idx_score",
+    "hm_qsa_attn",
 ];
 
 #[cfg(windows)]

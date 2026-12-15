@@ -22,7 +22,12 @@ impl Model {
     /// (the 10.7 GiB n-gram table). Without it the PLE block is skipped.
     pub fn load(trunk: impl AsRef<Path>, ple_path: Option<impl AsRef<Path>>) -> Result<Self, String> {
         let g = Gguf::open(trunk.as_ref()).map_err(|e| format!("open trunk: {e}"))?;
-        let cfg = ModelConfig::from_gguf(&g).map_err(|e| format!("config: {e}"))?;
+        let mut cfg = ModelConfig::from_gguf(&g).map_err(|e| format!("config: {e}"))?;
+        if let Ok(v) = std::env::var("HAOMANA_IDX_TOPK") {
+            if let Ok(k) = v.trim().parse::<usize>() {
+                cfg.idx_top_k = k;
+            }
+        }
         let tok = Tokenizer::from_gguf(&g).map_err(|e| format!("tokenizer: {e}"))?;
         let ple_table = match ple_path {
             Some(p) => Some(Gguf::open(p.as_ref()).map_err(|e| format!("open ple: {e}"))?),
