@@ -87,6 +87,43 @@ fn dot_q4_k_row_scalar(w: &[u8], x: &[f32]) -> f32 {
 
 // ------------------------------------------------------------------ AVX2
 
+/// q8 activation vector: 32-element groups with one f32 scale each (plus the
+/// exact per-group sum of the original f32 values, used by Q4_K's min term).
+pub struct Q8Vec {
+    pub q: Vec<i8>,
+    pub scale: Vec<f32>,
+    pub sum: Vec<f32>,
+}
+
+/// Quantise `x` to int8 in groups of 32 elements (max-abs scaling to [-127,127]).
+pub fn quantize_q8(x: &[f32]) -> Q8Vec {
+    let ng = x.len() / 32;
+    let mut q = vec![0i8; ng * 32];
+    let mut scale = vec![0f32; ng];
+    let mut sum = vec![0f32; ng];
+    for g in 0..ng {
+        let xs = &x[g * 32..(g + 1) * 32];
+        let mut amax = 0f32;
+        let mut s = 0f32;
+        for &v in xs {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+            s += v;
+        }
+        let sc = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+        let inv = if sc > 0.0 { 1.0 / sc } else { 0.0 };
+        for i in 0..32 {
+            let v = (xs[i] * inv).round().clamp(-127.0, 127.0);
+            q[g * 32 + i] = v as i8;
+        }
+        scale[g] = sc;
+        sum[g] = s;
+    }
+    Q8Vec { q, scale, sum }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::*;
@@ -101,6 +138,123 @@ mod avx2 {
         let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
         let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
         _mm_cvtss_f32(s)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn prefetch(p: *const u8, bytes: usize) {
+        let mut off = 0usize;
+        while off < bytes {
+            _mm_prefetch(p.add(off) as *const i8, _MM_HINT_T0);
+            off += 64;
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn gemv_iq4_xs_q8_avx2(w: &[u8], nrows: usize, q: &Q8Vec, out: &mut [f32]) {
+        let rb = q.q.len() / 256 * 136;
+        for r in 0..nrows {
+            out[r] = dot_iq4_xs_row_q8_avx2(&w[r * rb..(r + 1) * rb], q);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn gemv_q4_k_q8_avx2(w: &[u8], nrows: usize, q: &Q8Vec, out: &mut [f32]) {
+        let rb = q.q.len() / 256 * 144;
+        for r in 0..nrows {
+            out[r] = dot_q4_k_row_q8_avx2(&w[r * rb..(r + 1) * rb], q);
+        }
+    }
+
+    /// IQ4_XS row dot against a q8-quantised activation vector (AVX2 int8 MACs).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_iq4_xs_row_q8_avx2(w: &[u8], q: &Q8Vec) -> f32 {
+        let k = q.q.len();
+        let kv = _mm_setr_epi8(
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        );
+        let mask = _mm_set1_epi8(0x0f);
+        let ones = _mm256_set1_epi16(1);
+        let mut accv = _mm256_setzero_ps();
+        for blk in 0..k / 256 {
+            let b = &w[blk * 136..(blk + 1) * 136];
+            let d = fp16_to_f32(read_u16(b));
+            let sh = read_u16(&b[2..]);
+            let sl = &b[4..8];
+            let qs = &b[8..136];
+            for ib in 0..8 {
+                let ls = (((sl[ib >> 1] >> (4 * (ib & 1))) & 15) as i32)
+                    | ((((sh >> (2 * ib)) & 3) as i32) << 4);
+                let dl = d * (ls - 32) as f32;
+                let q16 = _mm_loadu_si128(qs.as_ptr().add(16 * ib) as *const __m128i);
+                let lo = _mm_and_si128(q16, mask);
+                let hi = _mm_and_si128(_mm_srli_epi16(q16, 4), mask);
+                let lv = _mm_shuffle_epi8(kv, lo);
+                let hv = _mm_shuffle_epi8(kv, hi);
+                let wv = _mm256_inserti128_si256(_mm256_castsi128_si256(lv), hv, 1);
+                let g = blk * 8 + ib;
+                let xq = _mm256_loadu_si256(q.q.as_ptr().add(g * 32) as *const __m256i);
+                // signed int8 weights x signed int8 activations via abs/sign
+                let aw = _mm256_abs_epi8(wv);
+                let sx = _mm256_sign_epi8(xq, wv);
+                let p16 = _mm256_maddubs_epi16(aw, sx);
+                let p32 = _mm256_madd_epi16(p16, ones);
+                let f = _mm256_cvtepi32_ps(p32);
+                let sc = _mm256_set1_ps(dl * q.scale[g]);
+                accv = _mm256_fmadd_ps(f, sc, accv);
+            }
+        }
+        hsum256(accv)
+    }
+
+    /// Q4_K row dot against a q8-quantised activation vector (AVX2 int8 MACs).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_q4_k_row_q8_avx2(w: &[u8], q: &Q8Vec) -> f32 {
+        let k = q.q.len();
+        let ones = _mm256_set1_epi16(1);
+        let mask = _mm256_set1_epi8(0x0f);
+        let mut accv = _mm256_setzero_ps();
+        let mut total = 0f32;
+        for blk in 0..k / 256 {
+            let b = &w[blk * 144..(blk + 1) * 144];
+            let d = fp16_to_f32(read_u16(b));
+            let dmin = fp16_to_f32(read_u16(&b[2..]));
+            let scales = &b[4..16];
+            let qs = &b[16..144];
+            for g in 0..4 {
+                let (sc0, m0) = get_scale_min_k4(2 * g, scales);
+                let (sc1, m1) = get_scale_min_k4(2 * g + 1, scales);
+                let dl0 = d * sc0 as f32;
+                let ml0 = dmin * m0 as f32;
+                let dl1 = d * sc1 as f32;
+                let ml1 = dmin * m1 as f32;
+                let qv = _mm256_loadu_si256(qs.as_ptr().add(32 * g) as *const __m256i);
+                let lo = _mm256_and_si256(qv, mask);
+                let hi = _mm256_and_si256(_mm256_srli_epi16(qv, 4), mask);
+                let g0 = blk * 8 + 2 * g;
+                let g1 = g0 + 1;
+                let xq0 = _mm256_loadu_si256(q.q.as_ptr().add(g0 * 32) as *const __m256i);
+                let xq1 = _mm256_loadu_si256(q.q.as_ptr().add(g1 * 32) as *const __m256i);
+                let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(lo, xq0), ones);
+                let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(hi, xq1), ones);
+                accv = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(p0),
+                    _mm256_set1_ps(dl0 * q.scale[g0]),
+                    accv,
+                );
+                accv = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(p1),
+                    _mm256_set1_ps(dl1 * q.scale[g1]),
+                    accv,
+                );
+                total -= ml0 * q.sum[g0] + ml1 * q.sum[g1];
+            }
+        }
+        total + hsum256(accv)
     }
 
     #[inline]
@@ -222,6 +376,121 @@ fn has_avx2_fma() -> bool {
     }
 }
 
+/// GEMV over a contiguous block of IQ4_XS rows with q8 activations, with
+/// software prefetch of the following rows (the rows are cold in DRAM during
+/// inference, so memory-level parallelism dominates).
+pub fn gemv_iq4_xs_q8(w: &[u8], nrows: usize, q: &Q8Vec, out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            return unsafe { avx2::gemv_iq4_xs_q8_avx2(w, nrows, q, out) };
+        }
+    }
+    let rb = q.q.len() / 256 * 136;
+    for r in 0..nrows {
+        out[r] = dot_iq4_xs_row_q8_scalar(&w[r * rb..(r + 1) * rb], q);
+    }
+}
+
+/// GEMV over a contiguous block of Q4_K rows with q8 activations + prefetch.
+pub fn gemv_q4_k_q8(w: &[u8], nrows: usize, q: &Q8Vec, out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            return unsafe { avx2::gemv_q4_k_q8_avx2(w, nrows, q, out) };
+        }
+    }
+    let rb = q.q.len() / 256 * 144;
+    for r in 0..nrows {
+        out[r] = dot_q4_k_row_q8_scalar(&w[r * rb..(r + 1) * rb], q);
+    }
+}
+
+/// Dot product of one IQ4_XS row with a q8-quantised activation vector.
+#[inline]
+pub fn dot_iq4_xs_row_q8(w: &[u8], q: &Q8Vec) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            return unsafe { avx2::dot_iq4_xs_row_q8_avx2(w, q) };
+        }
+    }
+    dot_iq4_xs_row_q8_scalar(w, q)
+}
+
+/// Dot product of one Q4_K row with a q8-quantised activation vector.
+#[inline]
+pub fn dot_q4_k_row_q8(w: &[u8], q: &Q8Vec) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            return unsafe { avx2::dot_q4_k_row_q8_avx2(w, q) };
+        }
+    }
+    dot_q4_k_row_q8_scalar(w, q)
+}
+
+fn dot_iq4_xs_row_q8_scalar(w: &[u8], q: &Q8Vec) -> f32 {
+    let k = q.q.len();
+    let mut acc = 0f32;
+    for blk in 0..k / 256 {
+        let b = &w[blk * 136..(blk + 1) * 136];
+        let d = fp16_to_f32(read_u16(b));
+        let sh = read_u16(&b[2..]);
+        let sl = &b[4..8];
+        let qs = &b[8..136];
+        for ib in 0..8 {
+            let ls = (((sl[ib >> 1] >> (4 * (ib & 1))) & 15) as i32)
+                | ((((sh >> (2 * ib)) & 3) as i32) << 4);
+            let dl = d * (ls - 32) as f32;
+            let g = blk * 8 + ib;
+            let xq = &q.q[g * 32..(g + 1) * 32];
+            let mut s = 0i32;
+            for j in 0..16 {
+                let byte = qs[16 * ib + j];
+                s += dequant::KVALUES_IQ4NL[(byte & 15) as usize] as i32 * xq[j] as i32;
+                s += dequant::KVALUES_IQ4NL[(byte >> 4) as usize] as i32 * xq[16 + j] as i32;
+            }
+            acc += dl * q.scale[g] * s as f32;
+        }
+    }
+    acc
+}
+
+fn dot_q4_k_row_q8_scalar(w: &[u8], q: &Q8Vec) -> f32 {
+    let k = q.q.len();
+    let mut acc = 0f32;
+    for blk in 0..k / 256 {
+        let b = &w[blk * 144..(blk + 1) * 144];
+        let d = fp16_to_f32(read_u16(b));
+        let dmin = fp16_to_f32(read_u16(&b[2..]));
+        let scales = &b[4..16];
+        let qs = &b[16..144];
+        for g in 0..4 {
+            let (sc0, m0) = get_scale_min_k4(2 * g, scales);
+            let (sc1, m1) = get_scale_min_k4(2 * g + 1, scales);
+            let dl0 = d * sc0 as f32;
+            let ml0 = dmin * m0 as f32;
+            let dl1 = d * sc1 as f32;
+            let ml1 = dmin * m1 as f32;
+            let g0 = blk * 8 + 2 * g;
+            let g1 = g0 + 1;
+            let xq0 = &q.q[g0 * 32..(g0 + 1) * 32];
+            let xq1 = &q.q[g1 * 32..(g1 + 1) * 32];
+            let mut s0 = 0i32;
+            let mut s1 = 0i32;
+            for l in 0..32 {
+                let byte = qs[32 * g + l];
+                s0 += (byte & 15) as i32 * xq0[l] as i32;
+                s1 += (byte >> 4) as i32 * xq1[l] as i32;
+            }
+            acc += dl0 * q.scale[g0] * s0 as f32 - ml0 * q.sum[g0];
+            acc += dl1 * q.scale[g1] * s1 as f32 - ml1 * q.sum[g1];
+        }
+    }
+    acc
+}
+
 /// Dot product of one IQ4_XS row (`w.len() == x.len()/256*136`) with `x`.
 #[inline]
 pub fn dot_iq4_xs_row(w: &[u8], x: &[f32]) -> f32 {
@@ -315,6 +584,57 @@ mod tests {
             let rel_s = ((scalar - reference) as f64).abs() / (reference as f64).abs().max(1e-12);
             assert!(rel < 1e-5, "iq4_xs row {r}: avx2={} ref={} rel={rel}", out[r], reference);
             assert!(rel_s < 1e-5, "iq4_xs row {r}: scalar rel={rel_s}");
+        }
+    }
+
+    #[test]
+    fn q8_paths_match_f32_reference() {
+        let mut seed = 0x0bad_c0de_1234_5678u64;
+        // IQ4_XS K=2048, 3 rows
+        let k = 2048usize;
+        let nrows = 3usize;
+        let rb = k / 256 * 136;
+        let mut w = vec![0u8; rb * nrows];
+        for blk in 0..w.len() / 136 {
+            let b = &mut w[blk * 136..(blk + 1) * 136];
+            let d = 0x2800u16 + (lcg(&mut seed) as u16 % 0x1000);
+            b[0..2].copy_from_slice(&d.to_le_bytes());
+            for v in b[2..].iter_mut() {
+                *v = lcg(&mut seed) as u8;
+            }
+        }
+        let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.007).sin() * 0.7).collect();
+        let xq = quantize_q8(&x);
+        for r in 0..nrows {
+            let row = &w[r * rb..(r + 1) * rb];
+            let ref_f = dot_iq4_xs_row(row, &x);
+            let got = dot_iq4_xs_row_q8(row, &xq);
+            let rel = ((got - ref_f) as f64).abs() / (ref_f as f64).abs().max(1e-12);
+            assert!(rel < 5e-3, "iq4_xs q8 row {r}: got={got} ref={ref_f} rel={rel}");
+        }
+        // Q4_K K=512, 4 rows
+        let k = 512usize;
+        let nrows = 4usize;
+        let rb = k / 256 * 144;
+        let mut w = vec![0u8; rb * nrows];
+        for blk in 0..w.len() / 144 {
+            let b = &mut w[blk * 144..(blk + 1) * 144];
+            let d = 0x2800u16 + (lcg(&mut seed) as u16 % 0x1000);
+            let dm = 0x2800u16 + (lcg(&mut seed) as u16 % 0x1000);
+            b[0..2].copy_from_slice(&d.to_le_bytes());
+            b[2..4].copy_from_slice(&dm.to_le_bytes());
+            for v in b[4..].iter_mut() {
+                *v = lcg(&mut seed) as u8;
+            }
+        }
+        let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.011).cos() * 0.7).collect();
+        let xq = quantize_q8(&x);
+        for r in 0..nrows {
+            let row = &w[r * rb..(r + 1) * rb];
+            let ref_f = dot_q4_k_row(row, &x);
+            let got = dot_q4_k_row_q8(row, &xq);
+            let rel = ((got - ref_f) as f64).abs() / (ref_f as f64).abs().max(1e-12);
+            assert!(rel < 5e-3, "q4_k q8 row {r}: got={got} ref={ref_f} rel={rel}");
         }
     }
 

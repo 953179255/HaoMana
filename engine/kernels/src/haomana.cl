@@ -857,16 +857,26 @@ static inline float load_u16_l(__local const uchar *p) {
     return 0.0f + ((uint)p[0] | ((uint)p[1] << 8));
 }
 
+// Warp reduction. The compiler may pick SIMD16 or SIMD8x4 subgroups for a
+// kernel, so sub_group_reduce_add alone is not a full-warp sum: the per-subgroup
+// leader sums are combined through local memory (warp-private scratch). Both
+// barriers are unconditional so every work-item reaches them in lock-step.
+static inline float hm_warp_sum(__local float *red, uint lane, uint team, float acc) {
+    float v = sub_group_reduce_add(acc);
+    uint sgs = get_sub_group_size();
+    __local float *r = red + team * HM_V2_TEAM;
+    r[lane] = (get_sub_group_local_id() == 0u) ? v : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float t = 0.0f;
+    for (uint k = 0; k < HM_V2_TEAM; k += sgs) t += r[k];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return t;
+}
+
 static inline void hm_v2_reduce(__local float *red, uint lane, uint team,
                                 __global float *y, uint row, uint N, float acc, uint flags) {
-    red[team * HM_V2_TEAM + lane] = acc;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (uint s = HM_V2_TEAM / 2; s > 0; s >>= 1) {
-        if (lane < s) red[team * HM_V2_TEAM + lane] += red[team * HM_V2_TEAM + lane + s];
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
+    float v = hm_warp_sum(red, lane, team, acc);
     if (lane == 0 && row < N) {
-        float v = red[team * HM_V2_TEAM];
         if (flags & 1u) v = round_bf16_f32(v);
         y[row] = v;
     }
@@ -895,6 +905,18 @@ static inline float hm_dot_s8_16(uint4 qw, __local const float *xp) {
     s += hm_s8(qw.z, 0) * xp[8] + hm_s8(qw.z, 8) * xp[9] + hm_s8(qw.z, 16) * xp[10] + hm_s8(qw.z, 24) * xp[11];
     s += hm_s8(qw.w, 0) * xp[12] + hm_s8(qw.w, 8) * xp[13] + hm_s8(qw.w, 16) * xp[14] + hm_s8(qw.w, 24) * xp[15];
     return s;
+}
+
+// Q8_0 block dot on a staged block in local memory. The 34-byte block stride
+// means the int8 payload starts at a 2-byte (not 4/16-byte) aligned address,
+// so vector loads are not allowed; scalar byte loads are used instead (the
+// constant trip count is fully unrolled by the compiler).
+static inline float hm_q8_block_dot(__local const uchar *p, __local const float *xp) {
+    float d = fp16_to_f32((ushort)load_u16_l(p));
+    __local const uchar *q = p + 2;
+    float s = 0.0f;
+    for (int i = 0; i < 32; i++) s += (float)((char)q[i]) * xp[i];
+    return d * s;
 }
 
 static inline void hm_q4k_sm(uint j, __global const uchar *sc, uint *sv, uint *mv) {
@@ -984,7 +1006,9 @@ __kernel void hm_gemv_bf16_v2(__global float *y, __global const float *x,
         hm_v2_load_x(xs, x, k0, tile, lid);
         barrier(CLK_LOCAL_MEM_FENCE);
         for (int r = 0; r < HM_V2_RB; r++) {
-            uint row = gid * HM_V2_TEAMS + (uint)r * stride + team;
+            uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+            if (r0 >= N) break; // whole workgroup has no rows in this batch
+            uint row = r0 + team;
             if (row < N) {
                 __global const uint4 *wr = (__global const uint4 *)(w + (ulong)row * (ulong)K * 2u);
                 uint u_per_tile = tile >> 3;
@@ -1008,8 +1032,9 @@ __kernel void hm_gemv_bf16_v2(__global float *y, __global const float *x,
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     for (int r = 0; r < HM_V2_RB; r++) {
-        uint row = gid * HM_V2_TEAMS + (uint)r * stride + team;
-        hm_v2_reduce(red, lane, team, y, row, N, acc[r], flags);
+        uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+        if (r0 >= N) break;
+        hm_v2_reduce(red, lane, team, y, r0 + team, N, acc[r], flags);
     }
 }
 
@@ -1038,7 +1063,9 @@ __kernel void hm_gemv_q8_0_v2(__global float *y, __global const float *x,
         uint n16 = seg >> 4;
         uint rem = seg & 15u;
         for (int r = 0; r < HM_V2_RB; r++) {
-            uint row = gid * HM_V2_TEAMS + (uint)r * stride + team;
+            uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+            if (r0 >= N) break;
+            uint row = r0 + team;
             uint srow = (row < N) ? row : 0u;
             __global const uchar *src = w + (ulong)srow * (ulong)rb + (ulong)(k0 >> 5) * 34u;
             for (uint c = lane; c < n16; c += HM_V2_TEAM) {
@@ -1050,12 +1077,7 @@ __kernel void hm_gemv_q8_0_v2(__global float *y, __global const float *x,
             if (row < N) {
                 float a = 0.0f;
                 for (uint bt = lane; bt < nb; bt += HM_V2_TEAM) {
-                    __local const uchar *p = dst + bt * 34u;
-                    float d = fp16_to_f32((ushort)load_u16_l(p));
-                    uchar16 q0 = vload16(0, p + 2);
-                    uchar16 q1 = vload16(0, p + 18);
-                    __local const float *xp = xs + (bt << 5);
-                    a += d * (hm_dot_s8_16(as_uint4(q0), xp) + hm_dot_s8_16(as_uint4(q1), xp + 16));
+                    a += hm_q8_block_dot(dst + bt * 34u, xs + (bt << 5));
                 }
                 acc[r] += a;
             }
@@ -1063,8 +1085,9 @@ __kernel void hm_gemv_q8_0_v2(__global float *y, __global const float *x,
         }
     }
     for (int r = 0; r < HM_V2_RB; r++) {
-        uint row = gid * HM_V2_TEAMS + (uint)r * stride + team;
-        hm_v2_reduce(red, lane, team, y, row, N, acc[r], flags);
+        uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+        if (r0 >= N) break;
+        hm_v2_reduce(red, lane, team, y, r0 + team, N, acc[r], flags);
     }
 }
 
@@ -1085,7 +1108,9 @@ __kernel void hm_gemv_q4_k_v2(__global float *y, __global const float *x,
         hm_v2_load_x(xs, x, k0, tile, lid);
         barrier(CLK_LOCAL_MEM_FENCE);
         for (int r = 0; r < HM_V2_RB; r++) {
-            uint row = gid * HM_V2_TEAMS + (uint)r * stride + team;
+            uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+            if (r0 >= N) break;
+            uint row = r0 + team;
             if (row < N) {
                 __global const uchar *wr = w + (ulong)row * (ulong)(K >> 8) * 144u;
                 uint nu = tile >> 6;
@@ -1124,8 +1149,9 @@ __kernel void hm_gemv_q4_k_v2(__global float *y, __global const float *x,
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     for (int r = 0; r < HM_V2_RB; r++) {
-        uint row = gid * HM_V2_TEAMS + (uint)r * stride + team;
-        hm_v2_reduce(red, lane, team, y, row, N, acc[r], flags);
+        uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+        if (r0 >= N) break;
+        hm_v2_reduce(red, lane, team, y, r0 + team, N, acc[r], flags);
     }
 }
 
@@ -1146,7 +1172,9 @@ __kernel void hm_gemv_q5_k_v2(__global float *y, __global const float *x,
         hm_v2_load_x(xs, x, k0, tile, lid);
         barrier(CLK_LOCAL_MEM_FENCE);
         for (int r = 0; r < HM_V2_RB; r++) {
-            uint row = gid * HM_V2_TEAMS + (uint)r * stride + team;
+            uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+            if (r0 >= N) break;
+            uint row = r0 + team;
             if (row < N) {
                 __global const uchar *wr = w + (ulong)row * (ulong)(K >> 8) * 176u;
                 uint nu = tile >> 6;
@@ -1190,14 +1218,73 @@ __kernel void hm_gemv_q5_k_v2(__global float *y, __global const float *x,
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     for (int r = 0; r < HM_V2_RB; r++) {
-        uint row = gid * HM_V2_TEAMS + (uint)r * stride + team;
-        hm_v2_reduce(red, lane, team, y, row, N, acc[r], flags);
+        uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+        if (r0 >= N) break;
+        hm_v2_reduce(red, lane, team, y, r0 + team, N, acc[r], flags);
     }
 }
 
+// ---------------------------------------------------------------- Q6_K lane-8
+// Q6_K row dot over the tile [k0, k0+tile). Each lane owns 8 *consecutive*
+// elements inside one 128-element half of a 256-element super-block
+// (lane l: half = l>>4, 8-element group l&15), so the lane's 8 ql bytes and
+// 8 qh bytes are contiguous 64-bit words (assembled from aligned 32-bit loads
+// because the 210-byte block stride only guarantees 2-byte alignment) and its
+// 8 activations are contiguous in xs. K is a multiple of 256.
+static inline ulong hm_load_u64_g(__global const uchar *p) {
+    uint mis = (uint)((ulong)p & 3u);
+    if (mis == 0u) {
+        uint a = *(const __global uint *)p;
+        uint b = *(const __global uint *)(p + 4);
+        return (ulong)a | ((ulong)b << 32);
+    } else if (mis == 2u) {
+        uint a = *(const __global uint *)(p - 2);
+        uint b = *(const __global uint *)(p + 2);
+        uint c = *(const __global uint *)(p + 6);
+        uint w0 = (a >> 16) | (b << 16);
+        uint w1 = (b >> 16) | (c << 16);
+        return (ulong)w0 | ((ulong)w1 << 32);
+    }
+    ulong v = 0;
+    for (uint i = 0; i < 8u; i++) v |= (ulong)p[i] << (8u * i);
+    return v;
+}
+
+static inline float hm_row_q6_k_lane8(__global const uchar *wrow, uint k0, uint tile,
+                                      __local const float *xs, uint lane) {
+    uint nb = tile >> 8;
+    __global const uchar *src = wrow + (ulong)(k0 >> 8) * 210u;
+    uint hf = lane >> 4;
+    uint l16 = lane & 15u;
+    uint quad = l16 >> 2;
+    uint o8 = l16 & 3u;
+    uint ql_off = 64u * hf + 32u * (quad & 1u) + 8u * o8;
+    uint qh_off = 128u + 32u * hf + 8u * o8;
+    uint qsh = 2u * quad;
+    uint nib = 4u * (quad >> 1);
+    uint sc_off = 8u * hf + (l16 >> 1);
+    uint xbase = (hf << 7) + (l16 << 3);
+    float a = 0.0f;
+    for (uint bt = 0; bt < nb; bt++) {
+        __global const uchar *blk = src + (ulong)bt * 210u;
+        float d = fp16_to_f32((ushort)load_u16(blk + 208u));
+        float sc = (float)(int)(signed char)blk[192u + sc_off];
+        ulong ql64 = hm_load_u64_g(blk + ql_off);
+        ulong qh64 = hm_load_u64_g(blk + qh_off);
+        __local const float *xb = xs + (bt << 8) + xbase;
+        float s = 0.0f;
+        for (uint j = 0; j < 8u; j++) {
+            uint qlv = (uint)(ql64 >> (8u * j + nib)) & 15u;
+            uint qhv = (uint)(qh64 >> (8u * j + qsh)) & 3u;
+            int q = (int)(qlv | (qhv << 4)) - 32;
+            s += (float)q * xb[j];
+        }
+        a += d * sc * s;
+    }
+    return a;
+}
+
 // ---------------------------------------------------------------- Q6_K v2
-// 210-byte blocks are staged per row into local memory (aligned 16B loads
-// when the row length is a multiple of 16, byte copy otherwise).
 __kernel void hm_gemv_q6_k_v2(__global float *y, __global const float *x,
                               __global const uchar *w, uint N, uint K, uint flags) {
     uint lid = get_local_id(0);
@@ -1207,84 +1294,28 @@ __kernel void hm_gemv_q6_k_v2(__global float *y, __global const float *x,
     uint stride = get_num_groups(0) * HM_V2_TEAMS;
     __local float xs[HM_V2_TILE];
     __local float red[HM_V2_WG];
-    __local uchar lw[HM_V2_TEAMS * HM_V2_STAGE];
-    __local uchar *dst = lw + team * HM_V2_STAGE;
     float acc[HM_V2_RB];
     for (int r = 0; r < HM_V2_RB; r++) acc[r] = 0.0f;
     uint rb = (K >> 8) * 210u;
-    int aligned = (rb & 15u) == 0u;
     for (uint k0 = 0; k0 < K; k0 += HM_V2_TILE) {
         uint tile = min((uint)HM_V2_TILE, K - k0);
         hm_v2_load_x(xs, x, k0, tile, lid);
         barrier(CLK_LOCAL_MEM_FENCE);
-        uint nb = tile >> 8;
-        uint seg = nb * 210u;
-        uint n16 = seg >> 4;
-        uint rem = seg & 15u;
         for (int r = 0; r < HM_V2_RB; r++) {
-            uint row = gid * HM_V2_TEAMS + (uint)r * stride + team;
-            uint srow = (row < N) ? row : 0u;
-            __global const uchar *src = w + (ulong)srow * (ulong)rb + (ulong)(k0 >> 8) * 210u;
-            if (aligned) {
-                for (uint c = lane; c < n16; c += HM_V2_TEAM) {
-                    uint4 v = *(__global const uint4 *)(src + (c << 4));
-                    *(__local uint4 *)(dst + (c << 4)) = v;
-                }
-                if (lane < rem) dst[(n16 << 4) + lane] = src[(n16 << 4) + lane];
-            } else {
-                for (uint c = lane; c < seg; c += HM_V2_TEAM) dst[c] = src[c];
-            }
-            barrier(CLK_LOCAL_MEM_FENCE);
+            uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+            if (r0 >= N) break;
+            uint row = r0 + team;
             if (row < N) {
-                float a = 0.0f;
-                uint nu = tile >> 6;
-                for (uint ut = lane; ut < nu; ut += HM_V2_TEAM) {
-                    uint t = ut & 3u;
-                    uint n = t >> 1;
-                    uint hf = t & 1u;
-                    uint bt = ut >> 2;
-                    __local const uchar *blk = dst + bt * 210u;
-                    float d = fp16_to_f32((ushort)load_u16_l(blk + 208));
-                    uchar16 qla = vload16(0, blk + 64u * n + 16u * hf);
-                    uchar16 qlc = vload16(0, blk + 64u * n + 32u + 16u * hf);
-                    uchar16 qh = vload16(0, blk + 128u + 32u * n + 16u * hf);
-                    uint4 la = as_uint4(qla);
-                    uint4 lc = as_uint4(qlc);
-                    uint4 hh = as_uint4(qh);
-                    __local const char *sc = (__local const char *)(blk + 192u);
-                    uint s0 = 8u * n + hf;
-                    float sc0 = (float)sc[s0];
-                    float sc1 = (float)sc[s0 + 2];
-                    float sc2 = (float)sc[s0 + 4];
-                    float sc3 = (float)sc[s0 + 6];
-                    __local const float *xb = xs + bt * 256u + 128u * n + 16u * hf;
-                    float s = 0.0f;
-                    HM_Q6K_STEP(la.x, lc.x, hh.x, 0, 0);
-                    HM_Q6K_STEP(la.x, lc.x, hh.x, 8, 1);
-                    HM_Q6K_STEP(la.x, lc.x, hh.x, 16, 2);
-                    HM_Q6K_STEP(la.x, lc.x, hh.x, 24, 3);
-                    HM_Q6K_STEP(la.y, lc.y, hh.y, 0, 4);
-                    HM_Q6K_STEP(la.y, lc.y, hh.y, 8, 5);
-                    HM_Q6K_STEP(la.y, lc.y, hh.y, 16, 6);
-                    HM_Q6K_STEP(la.y, lc.y, hh.y, 24, 7);
-                    HM_Q6K_STEP(la.z, lc.z, hh.z, 0, 8);
-                    HM_Q6K_STEP(la.z, lc.z, hh.z, 8, 9);
-                    HM_Q6K_STEP(la.z, lc.z, hh.z, 16, 10);
-                    HM_Q6K_STEP(la.z, lc.z, hh.z, 24, 11);
-                    HM_Q6K_STEP(la.w, lc.w, hh.w, 0, 12);
-                    HM_Q6K_STEP(la.w, lc.w, hh.w, 8, 13);
-                    HM_Q6K_STEP(la.w, lc.w, hh.w, 16, 14);
-                    HM_Q6K_STEP(la.w, lc.w, hh.w, 24, 15);
-                    a += d * s;
-                }
-                acc[r] += a;
+                __global const uchar *wrow = w + (ulong)row * (ulong)rb;
+                acc[r] += hm_row_q6_k_lane8(wrow, k0, tile, xs, lane);
             }
-            barrier(CLK_LOCAL_MEM_FENCE);
         }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
     for (int r = 0; r < HM_V2_RB; r++) {
-        uint row = gid * HM_V2_TEAMS + (uint)r * stride + team;
-        hm_v2_reduce(red, lane, team, y, row, N, acc[r], flags);
+        uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+        if (r0 >= N) break;
+        hm_v2_reduce(red, lane, team, y, r0 + team, N, acc[r], flags);
     }
 }
 
@@ -1307,7 +1338,9 @@ __kernel void hm_gemv_iq4_xs_v2(__global float *y, __global const float *x,
         hm_v2_load_x(xs, x, k0, tile, lid);
         barrier(CLK_LOCAL_MEM_FENCE);
         for (int r = 0; r < HM_V2_RB; r++) {
-            uint row = gid * HM_V2_TEAMS + (uint)r * stride + team;
+            uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+            if (r0 >= N) break;
+            uint row = r0 + team;
             if (row < N) {
                 __global const uchar *wr = w + (ulong)row * (ulong)(K >> 8) * 136u;
                 uint nu = tile >> 5;
@@ -1339,8 +1372,9 @@ __kernel void hm_gemv_iq4_xs_v2(__global float *y, __global const float *x,
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     for (int r = 0; r < HM_V2_RB; r++) {
-        uint row = gid * HM_V2_TEAMS + (uint)r * stride + team;
-        hm_v2_reduce(red, lane, team, y, row, N, acc[r], flags);
+        uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+        if (r0 >= N) break;
+        hm_v2_reduce(red, lane, team, y, r0 + team, N, acc[r], flags);
     }
 }
 
@@ -1386,12 +1420,7 @@ static inline float hm_row_q8_0_tile(__global const uchar *wrow, uint K, uint k0
     barrier(CLK_LOCAL_MEM_FENCE);
     float a = 0.0f;
     for (uint bt = lane; bt < nb; bt += HM_V2_TEAM) {
-        __local const uchar *p = dst + bt * 34u;
-        float d = fp16_to_f32((ushort)load_u16_l(p));
-        uchar16 q0 = vload16(0, p + 2);
-        uchar16 q1 = vload16(0, p + 18);
-        __local const float *xp = xs + (bt << 5);
-        a += d * (hm_dot_s8_16(as_uint4(q0), xp) + hm_dot_s8_16(as_uint4(q1), xp + 16));
+        a += hm_q8_block_dot(dst + bt * 34u, xs + (bt << 5));
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     return a;
@@ -1646,14 +1675,8 @@ static inline float hm_row_iq4_xs_tile_g(__global const uchar *wrow, uint K, uin
 static inline void hm_v2_reduce_ext(__local float *red, uint lane, uint team,
                                     __global float *y, uint row, uint N, float acc,
                                     uint flags, float aux) {
-    red[team * HM_V2_TEAM + lane] = acc;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (uint s = HM_V2_TEAM / 2; s > 0; s >>= 1) {
-        if (lane < s) red[team * HM_V2_TEAM + lane] += red[team * HM_V2_TEAM + lane + s];
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
+    float v = hm_warp_sum(red, lane, team, acc);
     if (lane == 0 && row < N) {
-        float v = red[team * HM_V2_TEAM];
         if (flags & 2u) v = round_bf16_f32(silu_f(v * aux));
         if (flags & 1u) v = round_bf16_f32(v);
         y[row] = v;
@@ -1720,15 +1743,14 @@ __kernel void hm_gemv_batch(__global const HmBatchDesc *descs, uint ndesc, uint 
             uint row = r0 + team;
             uint srow = (row < N) ? row : 0u;
             __global const uchar *wrow = (__global const uchar *)(d.w + (ulong)srow * (ulong)d.row_bytes);
-            if (ty == 8u || ty == 14u) {
-                // staged helpers contain workgroup barriers: every warp must enter
-                float a;
-                if (ty == 8u) a = hm_row_q8_0_tile(wrow, K, k0, tile, xs, dst, lane);
-                else a = hm_row_q6_k_tile(wrow, K, k0, tile, xs, dst, lane);
+            if (ty == 8u) {
+                // staged helper contains workgroup barriers: every warp must enter
+                float a = hm_row_q8_0_tile(wrow, K, k0, tile, xs, dst, lane);
                 if (row < N) acc[r] += a;
             } else if (row < N) {
                 float a = 0.0f;
                 if (ty == 30u) a = hm_row_bf16_tile(wrow, K, k0, tile, xs, lane);
+                else if (ty == 14u) a = hm_row_q6_k_lane8(wrow, k0, tile, xs, lane);
                 else if (ty == 12u) a = hm_row_q4_k_tile(wrow, K, k0, tile, xs, lane);
                 else if (ty == 13u) a = hm_row_q5_k_tile(wrow, K, k0, tile, xs, lane);
                 else if (ty == 23u) a = hm_row_iq4_xs_tile_g(wrow, K, k0, tile, xs, lane);
@@ -1738,8 +1760,9 @@ __kernel void hm_gemv_batch(__global const HmBatchDesc *descs, uint ndesc, uint 
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     for (int r = 0; r < HM_V2_RB; r++) {
-        uint row = gid * HM_V2_TEAMS + (uint)r * stride + team;
-        hm_v2_reduce_ext(red, lane, team, ybase, row, N, acc[r], flags, aux);
+        uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+        if (r0 >= N) break;
+        hm_v2_reduce_ext(red, lane, team, ybase, r0 + team, N, acc[r], flags, aux);
     }
 }
 
@@ -1919,41 +1942,111 @@ __kernel void hm_moe_act_all(__global float *acts, __global const float *gu,
 
 // Hyper-connection read with the previous block's write fused in: optionally
 // applies r[c,d] = bf16(r + block_out[d] * 2*sigmoid(inject[c]/hc)) first,
-// then the per-stream RMSNorm -> xn (f32) / xq (bf16).
+// then the per-stream RMSNorm -> xn (f32) / xq (bf16). One workgroup per
+// stream, vectorised float4 and 256 threads per workgroup.
 __kernel void hm_gr_norm_w(__global float *xn, __global float *xq, __global float *r,
                            __global const float *gamma, __global const float *block_out,
                            __global const float *inject, uint n, uint hc, float eps, uint do_write) {
     uint c = get_group_id(0);
     if (c >= hc) return;
     uint lid = get_local_id(0);
-    __local double lb[HM_WG];
+    uint wg = get_local_size(0);
+    __local double lb[256];
     __global float *row = r + (ulong)c * n;
     __global const float *g = gamma + (ulong)c * n;
-    if (do_write) {
-        float w = 2.0f * sigmoid_f(inject[c] / (float)hc);
-        for (uint d = lid; d < n; d += HM_WG)
-            row[d] = round_bf16_f32(row[d] + block_out[d] * w);
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
+    float w = do_write ? 2.0f * sigmoid_f(inject[c] / (float)hc) : 0.0f;
+    uint n4 = n >> 2;
     double ss = 0.0;
-    for (uint d = lid; d < n; d += HM_WG) {
-        double v = (double)row[d];
-        ss += v * v;
+    for (uint i = lid; i < n4; i += wg) {
+        float4 v = *(__global const float4 *)(row + (i << 2));
+        if (do_write) {
+            float4 bo = *(__global const float4 *)(block_out + (i << 2));
+            v.x = round_bf16_f32(v.x + bo.x * w);
+            v.y = round_bf16_f32(v.y + bo.y * w);
+            v.z = round_bf16_f32(v.z + bo.z * w);
+            v.w = round_bf16_f32(v.w + bo.w * w);
+            *(__global float4 *)(row + (i << 2)) = v;
+        }
+        ss += (double)v.x * (double)v.x + (double)v.y * (double)v.y
+            + (double)v.z * (double)v.z + (double)v.w * (double)v.w;
     }
     lb[lid] = ss;
     barrier(CLK_LOCAL_MEM_FENCE);
-    for (uint s = HM_WG / 2; s > 0; s >>= 1) {
+    for (uint s = wg / 2; s > 0; s >>= 1) {
         if (lid < s) lb[lid] += lb[lid + s];
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     float inv = (float)(1.0 / sqrt(lb[0] / (double)n + (double)eps));
     __global float *xnc = xn + (ulong)c * n;
     __global float *xqc = xq + (ulong)c * n;
-    for (uint d = lid; d < n; d += HM_WG) {
-        float v = row[d] * inv * g[d];
-        xnc[d] = v;
-        xqc[d] = round_bf16_f32(v);
+    for (uint i = lid; i < n4; i += wg) {
+        float4 v = *(__global const float4 *)(row + (i << 2));
+        float4 gg = *(__global const float4 *)(g + (i << 2));
+        float4 o;
+        o.x = v.x * inv * gg.x;
+        o.y = v.y * inv * gg.y;
+        o.z = v.z * inv * gg.z;
+        o.w = v.w * inv * gg.w;
+        *(__global float4 *)(xnc + (i << 2)) = o;
+        o.x = round_bf16_f32(o.x);
+        o.y = round_bf16_f32(o.y);
+        o.z = round_bf16_f32(o.z);
+        o.w = round_bf16_f32(o.w);
+        *(__global float4 *)(xqc + (i << 2)) = o;
     }
+}
+
+// Fused hyper-connection up-projection + mix: gate[c, d] = up(lo)[c*n + d]
+// and mixed[d] = bf16(mean_c xn[c, d] * sigmoid(gate[c, d])). One workgroup
+// covers 8 consecutive d values for all hc streams (8 warps x hc rows, one
+// warp per row, all 32 lanes active). Supports Q6_K (ty=14) and Q8_0 (ty=8),
+// both with K = lr = 256.
+static inline float hm_row_q6_k_lane8_k256(__global const uchar *wrow, __local const float *xs, uint lane) {
+    return hm_row_q6_k_lane8(wrow, 0u, 256u, xs, lane);
+}
+
+// Q8_0 K=256 row: lane owns 8 consecutive elements inside one 32-element block.
+// The int8 payload starts at a 2-byte aligned offset inside the 34-byte block,
+// so the 8 bytes are loaded individually (no vector loads).
+static inline float hm_row_q8_0_k256_lane8(__global const uchar *wrow, __local const float *xs, uint lane) {
+    uint blk = lane >> 2;
+    uint sub = (lane & 3u) << 3;
+    __global const uchar *p = wrow + blk * 34u;
+    float d = fp16_to_f32((ushort)load_u16(p));
+    __global const char *q = (__global const char *)(p + 2u + sub);
+    __local const float *xp = xs + (blk << 5) + sub;
+    float s = 0.0f;
+    for (int i = 0; i < 8; i++) s += (float)q[i] * xp[i];
+    return d * s;
+}
+
+__kernel void hm_gr_up_mix(__global float *mixed, __global const float *lo,
+                           __global const uchar *w_up, __global const float *xn,
+                           uint n, uint lr, uint hc, uint ty, uint row_bytes) {
+    uint gid = get_group_id(0);
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint d0 = gid * HM_V2_TEAMS;
+    if (d0 >= n) return;
+    uint d = d0 + team;
+    __local float xs[256];
+    __local float red[HM_V2_WG];
+    if (lid < lr) xs[lid] = lo[lid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float m = 0.0f;
+    for (uint c = 0; c < hc; c++) {
+        uint row = c * n + d;
+        float acc = 0.0f;
+        if (d < n) {
+            __global const uchar *wr = w_up + (ulong)row * (ulong)row_bytes;
+            if (ty == 14u) acc = hm_row_q6_k_lane8_k256(wr, xs, lane);
+            else acc = hm_row_q8_0_k256_lane8(wr, xs, lane);
+        }
+        float gate = hm_warp_sum(red, lane, team, acc);
+        if (lane == 0 && d < n) m += xn[(ulong)c * n + d] * sigmoid_f(gate);
+    }
+    if (lane == 0 && d < n) mixed[d] = round_bf16_f32(m / (float)hc);
 }
 
 // GDN depthwise causal conv + SiLU + state slide (grid 0..wg(conv_c)-1) and
@@ -2170,10 +2263,9 @@ __kernel void hm_qsa_norm_rope_m(
     }
 }
 
-// GDN delta-rule step v3: 256-thread workgroup per v-head (128 columns x 2
-// i-halves), q/k L2 normalisation inline. Splits the state update across 4x
-// more threads than hm_gdn_step (s_dim == 128).
-__kernel void hm_gdn_step3(__global float *y, __global float *state,
+// GDN delta-rule step v3 (generic s_dim): 256-thread workgroup per v-head
+// (128 columns x 2 i-halves), q/k L2 normalisation inline.
+__kernel void hm_gdn_step3_gen(__global float *y, __global float *state,
                            __global const float *h,
                            __global const float *dec, __global const float *beta,
                            __global const float *z, __global const float *ssm_norm,
@@ -2249,6 +2341,91 @@ __kernel void hm_gdn_step3(__global float *y, __global float *state,
     }
     float inv = (float)(1.0 / sqrt(red[0] / (double)s_dim + (double)eps));
     if (h2 == 0 && j < s_dim) {
+        float zz = sigmoid_f(z[(ulong)head * s_dim + j]);
+        y[(ulong)head * s_dim + j] = round_bf16_f32(oj * inv * ssm_norm[j] * zz);
+    }
+}
+
+// GDN delta-rule step v4 (s_dim == 128): 512-thread workgroup per v-head
+// (128 columns x 4 i-quarters of 32 rows). Each thread loads its 32 state
+// values once into registers, computes both partial dot products and writes
+// the updated state back once (half the state memory traffic of v3).
+__kernel void hm_gdn_step3(__global float *y, __global float *state,
+                           __global const float *h,
+                           __global const float *dec, __global const float *beta,
+                           __global const float *z, __global const float *ssm_norm,
+                           float eps, uint s_dim, uint hk, uint hv, float q_scale) {
+    uint head = get_group_id(0);
+    if (head >= hv) return;
+    uint lid = get_local_id(0);
+    uint j = lid & 127u;
+    uint q = lid >> 7;
+    uint kh = head % hk;
+    uint qk_dim = hk * s_dim;
+    __local float qn[128];
+    __local float kn[128];
+    __local float part[512];
+    __local double red[128];
+    __local double redk[128];
+    if (lid < 128u) {
+        double vq = (double)h[(ulong)kh * s_dim + lid];
+        double vk = (double)h[(ulong)qk_dim + (ulong)kh * s_dim + lid];
+        red[lid] = vq * vq;
+        redk[lid] = vk * vk;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = 64; s > 0; s >>= 1) {
+        if (lid < s) {
+            red[lid] += red[lid + s];
+            redk[lid] += redk[lid + s];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float invq = (float)(1.0 / sqrt(red[0] + (double)eps));
+    float invk = (float)(1.0 / sqrt(redk[0] + (double)eps));
+    if (lid < 128u) {
+        qn[lid] = h[(ulong)kh * s_dim + lid] * invq * q_scale;
+        kn[lid] = h[(ulong)qk_dim + (ulong)kh * s_dim + lid] * invk;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    __global float *col = state + (ulong)head * 128u * 128u;
+    __global const float *vr = h + 2u * (ulong)qk_dim + (ulong)head * 128u;
+    float dec_h = dec[head];
+    float beta_h = beta[head];
+    uint i0 = q * 32u;
+    float sv[32];
+    float sk = 0.0f;
+    #pragma unroll
+    for (int ii = 0; ii < 32; ii++) {
+        uint i = i0 + (uint)ii;
+        float v = col[(ulong)i * 128u + j] * dec_h;
+        sv[ii] = v;
+        sk += v * kn[i];
+    }
+    part[lid] = sk;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float skj = (part[j] + part[128u + j]) + (part[256u + j] + part[384u + j]);
+    float d = (vr[j] - skj) * beta_h;
+    float o = 0.0f;
+    #pragma unroll
+    for (int ii = 0; ii < 32; ii++) {
+        uint i = i0 + (uint)ii;
+        float nv = sv[ii] + kn[i] * d;
+        col[(ulong)i * 128u + j] = nv;
+        o += nv * qn[i];
+    }
+    part[lid] = o;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float oj = (part[j] + part[128u + j]) + (part[256u + j] + part[384u + j]);
+    if (q == 0) red[lid] = (double)oj * (double)oj;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = 64; s > 0; s >>= 1) {
+        if (lid < s) red[lid] += red[lid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = (float)(1.0 / sqrt(red[0] / (double)s_dim + (double)eps));
+    if (q == 0) {
         float zz = sigmoid_f(z[(ulong)head * s_dim + j]);
         y[(ulong)head * s_dim + j] = round_bf16_f32(oj * inv * ssm_norm[j] * zz);
     }

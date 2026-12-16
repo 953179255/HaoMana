@@ -71,9 +71,11 @@ pub const KERNEL_NAMES: &[&str] = &[
     "hm_moe_act_all",
     "hm_moe_combine_v2",
     "hm_gr_norm_w",
+    "hm_gr_up_mix",
     "hm_gdn_conv_gate",
     "hm_gdn_step2",
     "hm_gdn_step3",
+    "hm_gdn_step3_gen",
     "hm_qsa_norm_rope_m",
 ];
 
@@ -230,7 +232,6 @@ mod imp {
     type FnKernelCreate = unsafe extern "system" fn(*mut c_void, *const ZeKernelDesc, *mut *mut c_void) -> ZeResult;
     type FnKernelSetGroupSize = unsafe extern "system" fn(*mut c_void, u32, u32, u32) -> ZeResult;
     type FnKernelSetArg = unsafe extern "system" fn(*mut c_void, u32, usize, *const c_void) -> ZeResult;
-
     #[link(name = "kernel32")]
     extern "system" {
         fn LoadLibraryA(name: *const u8) -> *mut c_void;

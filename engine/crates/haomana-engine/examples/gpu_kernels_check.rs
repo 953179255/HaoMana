@@ -126,6 +126,15 @@ fn main() {
             }
             let rel = (err_sq / ref_sq.max(1e-30)).sqrt();
             let ok = rel < 1e-5 && max_abs < 1e-2;
+            if !ok {
+                let mut shown = 0;
+                for i in 0..n {
+                    if (gpu[i] - cpu[i]).abs() > 1e-3 && shown < 12 {
+                        println!("[check]   row {i}: gpu={} cpu={}", gpu[i], cpu[i]);
+                        shown += 1;
+                    }
+                }
+            }
             all_ok &= ok;
             println!(
                 "[check] {:22} {:24} n={:5} k={:4} max_abs={:.3e} rel_l2={:.3e} -> {}",
