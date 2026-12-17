@@ -2756,17 +2756,18 @@ __kernel void hm_moe_combine_uses_mt(__global float *y, __global const float *do
                                      __global const float *weights, __global const float *ggate,
                                      __global const float *partial_cpu,
                                      __global const uint *meta, uint n, uint topk_cfg,
-                                     uint stride) {
+                                     uint stride, uint wstride) {
     uint tok = get_group_id(1);
     uint j = get_group_id(0) * 256u + get_local_id(0);
     if (j >= n) return;
     ulong base = (ulong)tok * (ulong)stride;
+    ulong wbase = (ulong)tok * (ulong)wstride;
     uint m = meta[tok];
     uint h = m & 0xffu;
     uint use_cpu = (m >> 8) & 1u;
     float v = downs[base + (ulong)topk_cfg * n + j] * ggate[base];
     for (uint i = 0; i < h; i++) {
-        v += weights[base + i] * downs[base + (ulong)i * n + j];
+        v += weights[wbase + i] * downs[base + (ulong)i * n + j];
     }
     if (use_cpu) v += partial_cpu[base + j];
     y[base + j] = round_bf16_f32(v);
@@ -3018,6 +3019,47 @@ __kernel void hm_gdn_conv_gate(__global float *h, __global const float *qkv,
             float g = ssm_a[i] * softplus_f(alpha[i] + dt[i]);
             dec[i] = exp(g);
             beta[i] = sigmoid_f(beta_raw[i]);
+        }
+    }
+}
+
+// Multi-token GDN conv + gate: one launch loops over all M tokens in order
+// inside each work-group, advancing the per-channel conv state and the
+// per-head decay/beta outputs; identical arithmetic to hm_gdn_conv_gate.
+__kernel void hm_gdn_conv_gate_mt(__global float *h, __global const float *qkv,
+                                  __global float *conv_state, __global const float *conv_w,
+                                  uint conv_c, uint dc,
+                                  __global float *dec, __global float *beta,
+                                  __global const float *alpha, __global const float *beta_raw,
+                                  __global const float *ssm_a, __global const float *dt, uint hv,
+                                  uint M, uint stride) {
+    uint gid = get_group_id(0);
+    uint lid = get_local_id(0);
+    uint ncg = (conv_c + HM_WG - 1) / HM_WG;
+    if (gid < ncg) {
+        uint c = gid * HM_WG + lid;
+        if (c >= conv_c) return;
+        for (uint tok = 0; tok < M; tok++) {
+            __global const float *qkvt = qkv + (ulong)tok * stride;
+            float acc = 0.0f;
+            for (uint i = 0; i + 1 < dc; i++)
+                acc += conv_state[(ulong)i * conv_c + c] * conv_w[(ulong)c * dc + i];
+            acc += qkvt[c] * conv_w[(ulong)c * dc + (dc - 1)];
+            for (uint i = 0; i + 2 < dc; i++)
+                conv_state[(ulong)i * conv_c + c] = conv_state[(ulong)(i + 1) * conv_c + c];
+            conv_state[(ulong)(dc - 2) * conv_c + c] = qkvt[c];
+            h[(ulong)tok * stride + c] = silu_f(acc);
+        }
+    } else {
+        uint i = lid;
+        if (i < hv) {
+            for (uint tok = 0; tok < M; tok++) {
+                __global const float *at = alpha + (ulong)tok * stride;
+                __global const float *brt = beta_raw + (ulong)tok * stride;
+                float g = ssm_a[i] * softplus_f(at[i] + dt[i]);
+                dec[(ulong)tok * stride + i] = exp(g);
+                beta[(ulong)tok * stride + i] = sigmoid_f(brt[i]);
+            }
         }
     }
 }
@@ -3369,6 +3411,97 @@ __kernel void hm_gdn_step3(__global float *y, __global float *state,
     if (q == 0) {
         float zz = sigmoid_f(z[(ulong)head * s_dim + j]);
         y[(ulong)head * s_dim + j] = round_bf16_f32(oj * inv * ssm_norm[j] * zz);
+    }
+}
+
+// Multi-token GDN delta-rule step (s_dim=128 fast path): each head work-group
+// loops over the chunk tokens in order, advancing its own recurrent state.
+__kernel void hm_gdn_step3_mt(__global float *y, __global float *state,
+                              __global const float *h,
+                              __global const float *dec, __global const float *beta,
+                              __global const float *z, __global const float *ssm_norm,
+                              float eps, uint s_dim, uint hk, uint hv, float q_scale,
+                              uint M, uint stride) {
+    uint head = get_group_id(0);
+    if (head >= hv) return;
+    uint lid = get_local_id(0);
+    uint j = lid & 127u;
+    uint q = lid >> 7;
+    uint kh = head % hk;
+    uint qk_dim = hk * s_dim;
+    __local float qn[128];
+    __local float kn[128];
+    __local float part[512];
+    __local double red[128];
+    __local double redk[128];
+    __global float *col = state + (ulong)head * 128u * 128u;
+    for (uint tok = 0; tok < M; tok++) {
+        __global const float *ht = h + (ulong)tok * stride;
+        __global const float *dect = dec + (ulong)tok * stride;
+        __global const float *betat = beta + (ulong)tok * stride;
+        __global const float *zt = z + (ulong)tok * stride;
+        __global float *yt = y + (ulong)tok * stride;
+        if (lid < 128u) {
+            double vq = (double)ht[(ulong)kh * s_dim + lid];
+            double vk = (double)ht[(ulong)qk_dim + (ulong)kh * s_dim + lid];
+            red[lid] = vq * vq;
+            redk[lid] = vk * vk;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = 64; s > 0; s >>= 1) {
+            if (lid < s) {
+                red[lid] += red[lid + s];
+                redk[lid] += redk[lid + s];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float invq = (float)(1.0 / sqrt(red[0] + (double)eps));
+        float invk = (float)(1.0 / sqrt(redk[0] + (double)eps));
+        if (lid < 128u) {
+            qn[lid] = ht[(ulong)kh * s_dim + lid] * invq * q_scale;
+            kn[lid] = ht[(ulong)qk_dim + (ulong)kh * s_dim + lid] * invk;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        __global const float *vr = ht + 2u * (ulong)qk_dim + (ulong)head * 128u;
+        float dec_h = dect[head];
+        float beta_h = betat[head];
+        uint i0 = q * 32u;
+        float sv[32];
+        float sk = 0.0f;
+        #pragma unroll
+        for (int ii = 0; ii < 32; ii++) {
+            uint i = i0 + (uint)ii;
+            float v = col[(ulong)i * 128u + j] * dec_h;
+            sv[ii] = v;
+            sk += v * kn[i];
+        }
+        part[lid] = sk;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float skj = (part[j] + part[128u + j]) + (part[256u + j] + part[384u + j]);
+        float d = (vr[j] - skj) * beta_h;
+        float o = 0.0f;
+        #pragma unroll
+        for (int ii = 0; ii < 32; ii++) {
+            uint i = i0 + (uint)ii;
+            float nv = sv[ii] + kn[i] * d;
+            col[(ulong)i * 128u + j] = nv;
+            o += nv * qn[i];
+        }
+        part[lid] = o;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float oj = (part[j] + part[128u + j]) + (part[256u + j] + part[384u + j]);
+        if (q == 0) red[lid] = (double)oj * (double)oj;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = 64; s > 0; s >>= 1) {
+            if (lid < s) red[lid] += red[lid + s];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float inv = (float)(1.0 / sqrt(red[0] / (double)s_dim + (double)eps));
+        if (q == 0) {
+            float zz = sigmoid_f(zt[(ulong)head * s_dim + j]);
+            yt[(ulong)head * s_dim + j] = round_bf16_f32(oj * inv * ssm_norm[j] * zz);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
 
@@ -3742,6 +3875,41 @@ __kernel void hm_gr_up_mix_mt(__global float *mixed, __global const float *lo,
             mixed[(ulong)m * y_stride + d] = round_bf16_f32(mac[m] / (float)hc);
         }
     }
+}
+
+// Apply the hyper-connection up projection for a prefill chunk: gate_raw holds
+// W_up * lo with hc * n rows per token ([c * n + d]).
+__kernel void hm_gr_up_apply_mt(__global float *mixed, __global const float *gate_raw,
+                                __global const float *xn, uint n, uint hc, uint M,
+                                uint x_stride, uint y_stride) {
+    uint tok = get_group_id(1);
+    if (tok >= M) return;
+    uint d = get_group_id(0) * get_local_size(0) + get_local_id(0);
+    if (d >= n) return;
+    __global const float *g = gate_raw + (ulong)tok * x_stride;
+    __global const float *x = xn + (ulong)tok * x_stride;
+    float m = 0.0f;
+    for (uint c = 0; c < hc; c++) {
+        uint i = c * n + d;
+        m += x[i] * sigmoid_f(g[i]);
+    }
+    mixed[(ulong)tok * y_stride + d] = round_bf16_f32(m / (float)hc);
+}
+
+// Reduce the split-K partial slices produced by xmx_split_q8 (+ flags).
+__kernel void hm_splitk_reduce(__global float *y, __global const float *partial,
+                               uint M, uint N, uint splits, uint y_stride,
+                               uint flags, float aux) {
+    uint r = get_group_id(1);
+    if (r >= M) return;
+    uint c = get_group_id(0) * get_local_size(0) + get_local_id(0);
+    if (c >= N) return;
+    float s = 0.0f;
+    for (uint k = 0; k < splits; k++)
+        s += partial[((ulong)k * M + r) * N + c];
+    if (flags & 2u) s = silu_f(s * aux);
+    if (flags & 3u) s = round_bf16_f32(s);
+    y[(ulong)r * y_stride + c] = s;
 }
 
 // ---------------------------------------------------------------- Q6_K mt

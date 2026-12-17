@@ -927,3 +927,21 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
 - **KV 量化评估（P2-3）**：`HAOMANA_KV_QUANT=1|2` 预填充 5.86 vs 5.94 s、解码持平；前 18 token 与 f32 一致、第 19 个分歧（舍入级漂移），int8 与 k8v4 输出相同；维持默认 f32。
 - **验收**：`gpu_kernels_check`/`mt_check`/`qsa_attn_check`/`batch_check`/`gpu_batch_check` 全 PASS；`cargo test -p haomana-engine --lib` 3/3；MTP `--mtp` 16 token 正常；服务 `smoke_api`（warm TTFT 297–298 ms）/ `test_crash_recovery` / `test_session --rounds 20` 全 PASS。
 - **仍未实施**：P0-1 MoE SLM 协作反量化 DPAS grouped GEMM；P0-2 大 chunk（待 SLM MoE 后再评估）；P0-4 QSA 解码长上下文 split-K；P1-1 整 token L0 命令单（解码每层 ~16 个 barrier×3 µs ≈ 1.9 ms/token，去 barrier 有风险）；P1-2 解码 GEMV 带宽重写（实测 dense ~175 GB/s、MoE ~110 GB/s、up-mix ~50 GB/s、head XMX 318 GB/s）；P1-3 verify 窗口；P2-2 小算子融合。
+
+## 第四轮：SLM 瓦片 XMX 稠密/分组 MoE + 热专家预载（2026-12-18 上午）
+
+- **预填充（530t 重复文本，贪心 8，`HAOMANA_VRAM_BUDGET_MB=6500`，`HAOMANA_XMX_SLM=1`）**：2.94–2.96 s（6 ms/tok ≈180 tok/s；本轮开始时 3.35 s，P0–P2 交接时默认 6.52 s），贪心 token 与基线逐一致；短提示 `Explain briefly why the sky is blue.`（9 tok）预填充 0.49→0.38 s；解码 27–30 ms/tok 保持不变。
+- **SLM 瓦片 XMX 内核（`kernels/src/xmx_gemm.cpp`，opt-in `HAOMANA_XMX_SLM=1`）**：
+  - 稠密 `xmx_tile_q5k` / `xmx_tile_q8` / `xmx_tile32_q8` / `xmx_tile_q6k`：BM=64（Q8 小 N 用 BM=32）×BN=256×BK=32，32 线程 WG 协作把 A 与 VNNI B 直接由原始 GGUF 反量化进 SLM 双缓冲，`grf_size<256>`；`slm_gemm_check` 三格式 vs CPU 参考 rel_l2 ≤6.9e-7。
+  - split-K `xmx_split_q8` + `hm_splitk_reduce`（N=256、K%512==0 的 hc_down，splits=16）；`split_check` rel_l2 5.3e-7。
+  - MoE `xmx_moe_gu`（IQ4_XS）/ `xmx_moe_down`（Q4_K）：expert-major 分组 16 token/job，BN=512，BM=16，K 步 32；64-token chunk 下 gu 68–73 ms / down 30 ms（原标量 grouped 110/50 ms）。
+  - 实测 chunk 64 分项（ms）：gr1+ple 21.5、att 52、gr2 7.4、pre 9.8、sync 8.6、routeh 7.5、gu 73、down 31；温 chunk 约 220 ms。
+- **多 token GDN**：`hm_gdn_conv_gate_mt` / `hm_gdn_step3_mt`（m≥2 且 ssm_state=128 且无 MTP），recur 21→11 ms/chunk，输出逐 token 一致。
+- **主机侧**：MoE 路由按 token rayon 并行（routeh 25→7.5 ms/chunk）；路由权重改一次紧凑 H2D 拷贝；PLE 去每 token `sync_inner`（持久化 pinned 槽）。`HAOMANA_PREFILL_BATCH` 运行时可调 chunk（1..1024，默认 64）。
+- **热专家缓存预载（默认开，`HAOMANA_PRELOAD_HOT=0` 关闭）**：load 时 warmup 之后按 `data/hot_experts_40x256.bin` 顺序把每层配额槽填满（2816 槽中 2080 个分区槽，约 0.5 s / 3.3 GiB H2D；预载专家频次初始 0，用得少会被 LFU 替换）。注意必须在 warmup 之后预载并重置缓存簿记：warmup 的 streaming 路径会与预载槽并发（预载在 warmup 前会导致 `stage admitted expert` TDR 0x70000003）。
+- **负结果（已回退，勿重复）**：
+  - MoE 内核 SLM 双缓冲（67.6 KiB SLM）：gu 73→97 ms、down 31→48 ms（占用率下降/无收益）。
+  - MoE 去 SLM 纯寄存器直喂 DPAS（权重寄存器转置 + 激活 L1 广播、无 barrier）：能编译（slm_size=0、grf 128）但真实 prefill TDR 0x70000003。
+  - verify 窗口（m=2）启用 SLM MoE：verify 层耗时略降但端到端 MTP 仍 34 ms/tok（瓶颈是每层 CPU miss 与路由同步），已恢复 `m>=32` 门控。
+  - 上轮遗留：`HAOMANA_CPU_EXPERT=0` + 大 chunk 曾在 `slot_addr` 越界 panic（`resolve_experts_stream` 时钟淘汰未限制在 `cache_pool_end` 内），本轮未修，仍建议保持 CPU miss 路径。
+- **验收**：lib 单测 3/3 PASS；`gpu_kernels_check`、`mt_check`、`qsa_attn_check`、`batch_check`、`gpu_batch_check`、`slm_gemm_check`、`split_check` 全 PASS；530t 贪心输出与基线一致。新增示例 `slm_gemm_check.rs`、`split_check.rs`。

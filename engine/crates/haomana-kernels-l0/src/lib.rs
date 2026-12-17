@@ -81,6 +81,10 @@ pub const KERNEL_NAMES: &[&str] = &[
     "hm_gr_norm_w",
     "hm_gr_norm_w_mt",
     "hm_gr_up_mix",
+    "hm_gr_up_apply_mt",
+    "hm_splitk_reduce",
+    "hm_gdn_conv_gate_mt",
+    "hm_gdn_step3_mt",
     "hm_gdn_conv_gate",
     "hm_gdn_step2",
     "hm_gdn_step3",
@@ -131,6 +135,13 @@ mod imp {
         ("_ZTSN5hmxmx12HmGemmQ8Xmx4E", "xmx_q8_m32"),
         ("_ZTSN5hmxmx12HmGemmQ5KXmxE", "xmx_q5k"),
         ("_ZTSN5hmxmx13HmGemmQ5KXmx4E", "xmx_q5k_m32"),
+        ("_ZTSN5hmxmx12HmTileQ5KXmxE", "xmx_tile_q5k"),
+        ("_ZTSN5hmxmx11HmTileQ8XmxE", "xmx_tile_q8"),
+        ("_ZTSN5hmxmx12HmTileQ6KXmxE", "xmx_tile_q6k"),
+        ("_ZTSN5hmxmx13HmMoeGuIq4XmxE", "xmx_moe_gu"),
+        ("_ZTSN5hmxmx15HmMoeDownQ4KXmxE", "xmx_moe_down"),
+        ("_ZTSN5hmxmx12HmSplitQ8XmxE", "xmx_split_q8"),
+        ("_ZTSN5hmxmx13HmTile32Q8XmxE", "xmx_tile32_q8"),
     ];
 
     pub type ZeResult = u32;
