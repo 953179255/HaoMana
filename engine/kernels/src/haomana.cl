@@ -882,6 +882,238 @@ static inline void hm_v2_reduce(__local float *red, uint lane, uint team,
     }
 }
 
+// ------------------------------------------------ QSA attention (block parallel)
+// 256-thread workgroup per query head. Phase 1 gives one warp per key cell and
+// coalesces the head-dimension dot over lanes (the old 64-thread kernel looped
+// d serially inside each thread with uncoalesced key rows); phases 2-3 do the
+// softmax reduction over all 256 threads; phase 4 computes the weighted V sum
+// with all 256 threads covering d contiguously (coalesced V rows).
+#define HM_QSA_ATTN_WG 256
+
+__kernel void hm_qsa_attn_v2(__global float *attn, __global float *logits_buf,
+                             __global const float *qn, __global const float *q_full,
+                             __global const float *k_cache, __global const float *v_cache,
+                             __global const uint *ids, uint use_ids,
+                             uint n_kv, uint n_sel, uint nkv, uint hd, uint group,
+                             uint lstride, float scale) {
+    uint h = get_group_id(0);
+    uint tid = get_local_id(0);
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint nwarps = get_local_size(0) >> 5;
+    uint kv = h / group;
+    __global const float *qh = qn + (ulong)h * (ulong)hd;
+    ulong ctx_stride = (ulong)nkv * (ulong)hd;
+    __global const float *kbase = k_cache + (ulong)kv * (ulong)hd;
+    __global const float *vbase = v_cache + (ulong)kv * (ulong)hd;
+    __global float *lg = logits_buf + (ulong)h * (ulong)lstride;
+    __local float lb[HM_QSA_ATTN_WG];
+
+    // Phase 1: score every selected key; one warp per key, coalesced over d.
+    uint niter = (n_sel + nwarps - 1u) / nwarps;
+    for (uint it = 0; it < niter; it++) {
+        uint t = it * nwarps + warp;
+        float acc = 0.0f;
+        if (t < n_sel) {
+            uint id = use_ids ? ids[t] : t;
+            __global const float *kr = kbase + (ulong)id * ctx_stride;
+            if ((hd & 127u) == 0u) {
+                for (uint d0 = lane << 2; d0 < hd; d0 += 128u) {
+                    float4 qv = *(__global const float4 *)(qh + d0);
+                    float4 kvv = *(__global const float4 *)(kr + d0);
+                    acc += qv.x * kvv.x + qv.y * kvv.y + qv.z * kvv.z + qv.w * kvv.w;
+                }
+            } else {
+                for (uint d = lane; d < hd; d += 32u) acc += qh[d] * kr[d];
+            }
+        }
+        // hm_warp_sum contains workgroup barriers: every warp enters every iter.
+        float s = hm_warp_sum(lb, lane, warp, acc);
+        if (lane == 0u && t < n_sel) lg[t] = s * scale;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+
+    // Phase 2: max over logits.
+    float mx = -3.402823466e+38f;
+    for (uint t = tid; t < n_sel; t += HM_QSA_ATTN_WG) mx = max(mx, lg[t]);
+    lb[tid] = mx;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+        if (tid < s) lb[tid] = max(lb[tid], lb[tid + s]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float mxv = lb[0];
+
+    // Phase 3: exp + sum.
+    float part = 0.0f;
+    for (uint t = tid; t < n_sel; t += HM_QSA_ATTN_WG) {
+        float e = exp(lg[t] - mxv);
+        lg[t] = e;
+        part += e;
+    }
+    lb[tid] = part;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+        if (tid < s) lb[tid] += lb[tid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = 1.0f / lb[0];
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+
+    // Phase 4: gated weighted sum of V rows (d contiguous across threads).
+    __global float *out = attn + (ulong)h * (ulong)hd;
+    __global const float *gate = q_full + (ulong)h * 2u * (ulong)hd + hd;
+    for (uint d = tid; d < hd; d += HM_QSA_ATTN_WG) {
+        float acc = 0.0f;
+        for (uint t = 0; t < n_sel; t++) {
+            uint id = use_ids ? ids[t] : t;
+            __global const float *vr = vbase + (ulong)id * ctx_stride;
+            acc += (lg[t] * inv) * vr[d];
+        }
+        out[d] = round_bf16_f32(acc * sigmoid_f(gate[d]));
+    }
+}
+
+// Batched all-cells QSA attention for prefill chunks: one 256-thread workgroup
+// per (head, token) with grid = [nh, m]. Online block softmax over 256-key
+// blocks keeps the score buffer in local memory (no per-token global logits
+// buffer), so all tokens of the chunk run in parallel and the per-token
+// launches disappear.
+__kernel void hm_qsa_attn_v2_mt(__global float *attn, __global const float *qn,
+                                __global const float *q_full,
+                                __global const float *k_cache, __global const float *v_cache,
+                                uint pos0, uint nkv, uint hd, uint group,
+                                float scale, uint stride) {
+    uint h = get_group_id(0);
+    uint b = get_group_id(1);
+    uint tid = get_local_id(0);
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint nwarps = get_local_size(0) >> 5;
+    uint n_kv = pos0 + b + 1u;
+    uint kv = h / group;
+    __global const float *qn_b = qn + (ulong)b * (ulong)stride;
+    __global const float *qfull_b = q_full + (ulong)b * (ulong)stride;
+    __global float *attn_b = attn + (ulong)b * (ulong)stride;
+    __global const float *qh = qn_b + (ulong)h * (ulong)hd;
+    ulong ctx_stride = (ulong)nkv * (ulong)hd;
+    __global const float *kbase = k_cache + (ulong)kv * (ulong)hd;
+    __global const float *vbase = v_cache + (ulong)kv * (ulong)hd;
+    __local float sc[256];
+    __local float red[HM_QSA_ATTN_WG];
+    // Per-warp f32 V accumulators for the vectorised path (8 warps x 256 dims).
+    __local float ovred[(HM_QSA_ATTN_WG / 32) * 256];
+    // Fast path (hd = 128/256): q is loaded once into registers instead of once
+    // per key, V rows are streamed as float4 with one accumulator set per warp
+    // over a key slice (old path: 256-key serial FMA chain per dim). The warp
+    // partials are combined through local memory once after all key blocks.
+    int fast = ((hd & 127u) == 0u) && (hd <= 256u);
+    float4 qv0 = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 qv1 = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+    if (fast) {
+        qv0 = *(__global const float4 *)(qh + (lane << 2));
+        if (hd > 128u) qv1 = *(__global const float4 *)(qh + (lane << 2) + 128u);
+    }
+    float m_run = -3.402823466e+38f;
+    float l_run = 0.0f;
+    float o_run = 0.0f;
+    float4 va0 = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 va1 = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint base = 0; base < n_kv; base += 256u) {
+        uint nb = min(256u, n_kv - base);
+        uint niter = (nb + nwarps - 1u) / nwarps;
+        for (uint it = 0; it < niter; it++) {
+            uint t = it * nwarps + warp;
+            float a = 0.0f;
+            if (t < nb) {
+                __global const float *kr = kbase + (ulong)(base + t) * ctx_stride;
+                if (fast) {
+                    float4 kvv = *(__global const float4 *)(kr + (lane << 2));
+                    a += qv0.x * kvv.x + qv0.y * kvv.y + qv0.z * kvv.z + qv0.w * kvv.w;
+                    if (hd > 128u) {
+                        kvv = *(__global const float4 *)(kr + (lane << 2) + 128u);
+                        a += qv1.x * kvv.x + qv1.y * kvv.y + qv1.z * kvv.z + qv1.w * kvv.w;
+                    }
+                } else if ((hd & 127u) == 0u) {
+                    for (uint d0 = lane << 2; d0 < hd; d0 += 128u) {
+                        float4 qv = *(__global const float4 *)(qh + d0);
+                        float4 kvv = *(__global const float4 *)(kr + d0);
+                        a += qv.x * kvv.x + qv.y * kvv.y + qv.z * kvv.z + qv.w * kvv.w;
+                    }
+                } else {
+                    for (uint d = lane; d < hd; d += 32u) a += qh[d] * kr[d];
+                }
+            }
+            float s = hm_warp_sum(red, lane, warp, a);
+            if (lane == 0u && t < nb) sc[t] = s * scale;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float vmax = -3.402823466e+38f;
+        for (uint t = tid; t < nb; t += HM_QSA_ATTN_WG) vmax = max(vmax, sc[t]);
+        red[tid] = vmax;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+            if (tid < s) red[tid] = max(red[tid], red[tid + s]);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float nm = max(m_run, red[0]);
+        float rescale = (m_run > -1e30f) ? exp(m_run - nm) : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float psum = 0.0f;
+        for (uint t = tid; t < nb; t += HM_QSA_ATTN_WG) {
+            float e = exp(sc[t] - nm);
+            sc[t] = e;
+            psum += e;
+        }
+        red[tid] = psum;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+            if (tid < s) red[tid] += red[tid + s];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        l_run = l_run * rescale + red[0];
+        m_run = nm;
+        if (fast) {
+            va0.x *= rescale; va0.y *= rescale; va0.z *= rescale; va0.w *= rescale;
+            va1.x *= rescale; va1.y *= rescale; va1.z *= rescale; va1.w *= rescale;
+            for (uint t = warp; t < nb; t += nwarps) {
+                float w = sc[t];
+                __global const float *vr = vbase + (ulong)(base + t) * ctx_stride;
+                float4 v0 = *(__global const float4 *)(vr + (lane << 2));
+                va0.x += w * v0.x; va0.y += w * v0.y; va0.z += w * v0.z; va0.w += w * v0.w;
+                if (hd > 128u) {
+                    float4 v1 = *(__global const float4 *)(vr + (lane << 2) + 128u);
+                    va1.x += w * v1.x; va1.y += w * v1.y; va1.z += w * v1.z; va1.w += w * v1.w;
+                }
+            }
+        } else {
+            o_run *= rescale;
+            if (tid < hd) {
+                for (uint t = 0; t < nb; t++) {
+                    __global const float *vr = vbase + (ulong)(base + t) * ctx_stride;
+                    o_run += sc[t] * vr[tid];
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (fast) {
+        uint d0 = lane << 2;
+        *(__local float4 *)(ovred + warp * 256u + d0) = va0;
+        if (hd > 128u) *(__local float4 *)(ovred + warp * 256u + d0 + 128u) = va1;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        __global const float *gate = qfull_b + (ulong)h * 2u * (ulong)hd + hd;
+        for (uint d = tid; d < hd; d += HM_QSA_ATTN_WG) {
+            float acc = 0.0f;
+            for (uint w = 0; w < nwarps; w++) acc += ovred[w * 256u + d];
+            attn_b[(ulong)h * (ulong)hd + d] = round_bf16_f32((acc / l_run) * sigmoid_f(gate[d]));
+        }
+    } else if (tid < hd) {
+        __global const float *gate = qfull_b + (ulong)h * 2u * (ulong)hd + hd;
+        attn_b[(ulong)h * (ulong)hd + tid] = round_bf16_f32((o_run / l_run) * sigmoid_f(gate[tid]));
+    }
+}
+
 static inline void hm_v2_load_x(__local float *xs, __global const float *x, uint k0, uint tile, uint lid) {
     uint n4 = tile >> 2;
     for (uint i = lid; i < n4; i += HM_V2_WG) {
@@ -1282,6 +1514,154 @@ static inline float hm_row_q6_k_lane8(__global const uchar *wrow, uint k0, uint 
         a += d * sc * s;
     }
     return a;
+}
+
+/// Multi-token Q6_K lane-8 row dot: decodes the weight block once and dots it
+/// with up to 4 activation rows (`xs` stride `xs_stride`), writing `out[m]`.
+/// Per-token arithmetic order is identical to calling hm_row_q6_k_lane8 per m.
+static inline void hm_row_q6_k_lane8_m(__global const uchar *wrow, uint k0, uint tile,
+                                       __local const float *xs, uint xs_stride,
+                                       uint lane, uint M, float *out) {
+    uint nb = tile >> 8;
+    __global const uchar *src = wrow + (ulong)(k0 >> 8) * 210u;
+    uint hf = lane >> 4;
+    uint l16 = lane & 15u;
+    uint quad = l16 >> 2;
+    uint o8 = l16 & 3u;
+    uint ql_off = 64u * hf + 32u * (quad & 1u) + 8u * o8;
+    uint qh_off = 128u + 32u * hf + 8u * o8;
+    uint qsh = 2u * quad;
+    uint nib = 4u * (quad >> 1);
+    uint sc_off = 8u * hf + (l16 >> 1);
+    uint xbase = (hf << 7) + (l16 << 3);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint bt = 0; bt < nb; bt++) {
+        __global const uchar *blk = src + (ulong)bt * 210u;
+        float d = fp16_to_f32((ushort)load_u16(blk + 208u));
+        float sc = (float)(int)(signed char)blk[192u + sc_off];
+        ulong ql64 = hm_load_u64_g(blk + ql_off);
+        ulong qh64 = hm_load_u64_g(blk + qh_off);
+        float qv[8];
+        for (uint j = 0; j < 8u; j++) {
+            uint qlv = (uint)(ql64 >> (8u * j + nib)) & 15u;
+            uint qhv = (uint)(qh64 >> (8u * j + qsh)) & 3u;
+            qv[j] = (float)((int)(qlv | (qhv << 4)) - 32);
+        }
+        __local const float *xb = xs + (bt << 8) + xbase;
+        float s = 0.0f;
+        for (uint j = 0; j < 8u; j++) s += qv[j] * xb[j];
+        a0 += d * sc * s;
+        if (M > 1u) {
+            xb += xs_stride;
+            float s1 = 0.0f;
+            for (uint j = 0; j < 8u; j++) s1 += qv[j] * xb[j];
+            a1 += d * sc * s1;
+        }
+        if (M > 2u) {
+            xb += xs_stride;
+            float s2 = 0.0f;
+            for (uint j = 0; j < 8u; j++) s2 += qv[j] * xb[j];
+            a2 += d * sc * s2;
+        }
+        if (M > 3u) {
+            xb += xs_stride;
+            float s3 = 0.0f;
+            for (uint j = 0; j < 8u; j++) s3 += qv[j] * xb[j];
+            a3 += d * sc * s3;
+        }
+    }
+    out[0] = a0;
+    if (M > 1u) out[1] = a1;
+    if (M > 2u) out[2] = a2;
+    if (M > 3u) out[3] = a3;
+}
+
+// Two-row Q6_K lane-8 row dots reading the activation rows directly from
+// global memory (x is tiny and stays hot in L1/L2 across all work-groups, so
+// no local activation tile/barrier is needed and occupancy stays high). Each
+// loaded x slice is reused by both weight rows, halving activation load
+// traffic. Per-row/per-token arithmetic order matches hm_row_q6_k_lane8_m.
+static inline void hm_row2_q6_k_gx_add(__global const uchar *wA, __global const uchar *wB,
+                                       uint validA, uint validB,
+                                       uint k0, uint tile,
+                                       __global const float *x, uint x_stride,
+                                       uint lane, uint M, float *tA, float *tB) {
+    uint nb = tile >> 8;
+    __global const uchar *srcA = wA + (ulong)(k0 >> 8) * 210u;
+    __global const uchar *srcB = wB + (ulong)(k0 >> 8) * 210u;
+    uint hf = lane >> 4;
+    uint l16 = lane & 15u;
+    uint quad = l16 >> 2;
+    uint o8 = l16 & 3u;
+    uint ql_off = 64u * hf + 32u * (quad & 1u) + 8u * o8;
+    uint qh_off = 128u + 32u * hf + 8u * o8;
+    uint qsh = 2u * quad;
+    uint nib = 4u * (quad >> 1);
+    uint sc_off = 8u * hf + (l16 >> 1);
+    uint xbase = (hf << 7) + (l16 << 3);
+    for (uint bt = 0; bt < nb; bt++) {
+        __global const uchar *bA = srcA + (ulong)bt * 210u;
+        __global const uchar *bB = srcB + (ulong)bt * 210u;
+        float dA = 0.0f, scA = 0.0f, dB = 0.0f, scB = 0.0f;
+        float qvA[8];
+        float qvB[8];
+        if (validA) {
+            dA = fp16_to_f32((ushort)load_u16(bA + 208u));
+            scA = (float)(int)(signed char)bA[192u + sc_off];
+            ulong ql = hm_load_u64_g(bA + ql_off);
+            ulong qh = hm_load_u64_g(bA + qh_off);
+            for (uint j = 0; j < 8u; j++) {
+                uint qlv = (uint)(ql >> (8u * j + nib)) & 15u;
+                uint qhv = (uint)(qh >> (8u * j + qsh)) & 3u;
+                qvA[j] = (float)((int)(qlv | (qhv << 4)) - 32);
+            }
+        } else {
+            for (uint j = 0; j < 8u; j++) qvA[j] = 0.0f;
+        }
+        if (validB) {
+            dB = fp16_to_f32((ushort)load_u16(bB + 208u));
+            scB = (float)(int)(signed char)bB[192u + sc_off];
+            ulong ql = hm_load_u64_g(bB + ql_off);
+            ulong qh = hm_load_u64_g(bB + qh_off);
+            for (uint j = 0; j < 8u; j++) {
+                uint qlv = (uint)(ql >> (8u * j + nib)) & 15u;
+                uint qhv = (uint)(qh >> (8u * j + qsh)) & 3u;
+                qvB[j] = (float)((int)(qlv | (qhv << 4)) - 32);
+            }
+        } else {
+            for (uint j = 0; j < 8u; j++) qvB[j] = 0.0f;
+        }
+        uint xoff = k0 + (bt << 8) + xbase;
+        for (int m = 0; m < (int)M; m++) {
+            __global const float *xb = x + (ulong)m * x_stride + xoff;
+            float x0 = xb[0], x1 = xb[1], x2 = xb[2], x3 = xb[3];
+            float x4 = xb[4], x5 = xb[5], x6 = xb[6], x7 = xb[7];
+            if (validA) {
+                float s = 0.0f;
+                s += qvA[0] * x0;
+                s += qvA[1] * x1;
+                s += qvA[2] * x2;
+                s += qvA[3] * x3;
+                s += qvA[4] * x4;
+                s += qvA[5] * x5;
+                s += qvA[6] * x6;
+                s += qvA[7] * x7;
+                tA[m] += dA * scA * s;
+            }
+            if (validB) {
+                float s = 0.0f;
+                s += qvB[0] * x0;
+                s += qvB[1] * x1;
+                s += qvB[2] * x2;
+                s += qvB[3] * x3;
+                s += qvB[4] * x4;
+                s += qvB[5] * x5;
+                s += qvB[6] * x6;
+                s += qvB[7] * x7;
+                tB[m] += dB * scB * s;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Q6_K v2
@@ -1908,6 +2288,488 @@ __kernel void hm_moe_down_routed_v2(__global float *y, __global const float *x,
     }
 }
 
+// Expert-major grouped gate/up GEMV: one grid.y slice per expert use
+// (use = one token selecting one expert). Each use has its own VRAM expert base
+// and its own token input pointer, so a whole prefill batch is launched once
+// instead of once per token. y layout: [use][2*ff] (gate then up).
+__kernel void hm_moe_gu_uses_v2(__global float *y,
+                                __global const ulong *x_ptrs,
+                                __global const ulong *bases,
+                                uint k, uint ff, uint up_off, uint row_bytes) {
+    uint uid = get_group_id(1);
+    uint gid = get_group_id(0);
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint total = 2u * ff;
+    uint stride = get_num_groups(0) * HM_V2_TEAMS;
+    __local float xs[HM_V2_TILE];
+    __local float red[HM_V2_WG];
+    __local float kv[16];
+    __local uchar lw[HM_V2_TEAMS * HM_V2_STAGE];
+    __local uchar *dst = lw + team * HM_V2_STAGE;
+    if (lid < 16u) kv[lid] = hm_kv4f[lid];
+    __global const float *x = (__global const float *)x_ptrs[uid];
+    ulong base = bases[uid];
+    float acc[HM_V2_RB];
+    for (int r = 0; r < HM_V2_RB; r++) acc[r] = 0.0f;
+    for (uint k0 = 0; k0 < k; k0 += HM_V2_TILE) {
+        uint tile = min((uint)HM_V2_TILE, k - k0);
+        hm_v2_load_x(xs, x, k0, tile, lid);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int r = 0; r < HM_V2_RB; r++) {
+            uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+            if (r0 >= total) continue;
+            uint grow = r0 + team;
+            uint srow = (grow < total) ? grow : 0u;
+            uint m = srow / ff;
+            uint rr = srow - m * ff;
+            ulong wbase = (m == 0u) ? (base + (ulong)rr * (ulong)row_bytes)
+                                    : (base + (ulong)up_off + (ulong)rr * (ulong)row_bytes);
+            // staged helper has workgroup barriers: every warp must enter
+            float a = hm_row_iq4_xs_tile_staged((__global const uchar *)wbase, k, k0, tile, xs, kv, dst, lane);
+            if (grow < total) acc[r] += a;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    __global float *yu = y + (ulong)uid * (ulong)total;
+    for (int r = 0; r < HM_V2_RB; r++) {
+        uint grow = gid * HM_V2_TEAMS + (uint)r * stride + team;
+        hm_v2_reduce_ext(red, lane, team, yu, grow, total, acc[r], 0u, 0.0f);
+    }
+}
+
+// Expert-major grouped down (Q4_K) GEMV: grid.y slice per expert use, x_ptrs
+// points at that use's [ff] activation vector, y layout [use][n].
+__kernel void hm_moe_down_uses_v2(__global float *y,
+                                  __global const ulong *x_ptrs,
+                                  __global const ulong *bases,
+                                  uint down_off, uint ff, uint n, uint row_bytes_down) {
+    uint uid = get_group_id(1);
+    uint gid = get_group_id(0);
+    uint base_row = gid * 32u;
+    if (base_row >= n) return;
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint sub = lane >> 3;
+    uint sl = lane & 7;
+    uint row = base_row + team * 4u + sub;
+    __global const float *xe = (__global const float *)x_ptrs[uid];
+    __global const uchar *wrow = (__global const uchar *)(bases[uid] + (ulong)down_off
+                                                          + (ulong)row * (ulong)row_bytes_down);
+    __local float xs[HM_V2_TILE];
+    __local float red[HM_V2_WG];
+    float acc = 0.0f;
+    for (uint k0 = 0; k0 < ff; k0 += HM_V2_TILE) {
+        uint tile = min((uint)HM_V2_TILE, ff - k0);
+        hm_v2_load_x(xs, xe, k0, tile, lid);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint nu = tile >> 6;
+        uint u0 = k0 >> 6;
+        for (uint ut = sl; ut < nu; ut += 8) {
+            uint u = u0 + ut;
+            uint g = u & 3u;
+            __global const uchar *blk = wrow + (ulong)(u >> 2) * 144u;
+            float d = fp16_to_f32((ushort)load_u16(blk));
+            float dmin = fp16_to_f32((ushort)load_u16(blk + 2));
+            __global const uchar *sc = blk + 4;
+            uint sv0, mv0, sv1, mv1;
+            hm_q4k_sm(2u * g, sc, &sv0, &mv0);
+            hm_q4k_sm(2u * g + 1u, sc, &sv1, &mv1);
+            float dl0 = d * (float)sv0, ml0 = dmin * (float)mv0;
+            float dl1 = d * (float)sv1, ml1 = dmin * (float)mv1;
+            __global const uint4 *qp = (__global const uint4 *)(blk + 16u + 32u * g);
+            uint4 qa = qp[0];
+            uint4 qb = qp[1];
+            __local const float *xb = xs + (ut << 6);
+            float s = 0.0f;
+            s += hm_q4k_lo4(qa.x, xb + 0, dl0, ml0) + hm_q4k_lo4(qa.y, xb + 4, dl0, ml0)
+               + hm_q4k_lo4(qa.z, xb + 8, dl0, ml0) + hm_q4k_lo4(qa.w, xb + 12, dl0, ml0);
+            s += hm_q4k_hi4(qa.x, xb + 32, dl1, ml1) + hm_q4k_hi4(qa.y, xb + 36, dl1, ml1)
+               + hm_q4k_hi4(qa.z, xb + 40, dl1, ml1) + hm_q4k_hi4(qa.w, xb + 44, dl1, ml1);
+            s += hm_q4k_lo4(qb.x, xb + 16, dl0, ml0) + hm_q4k_lo4(qb.y, xb + 20, dl0, ml0)
+               + hm_q4k_lo4(qb.z, xb + 24, dl0, ml0) + hm_q4k_lo4(qb.w, xb + 28, dl0, ml0);
+            s += hm_q4k_hi4(qb.x, xb + 48, dl1, ml1) + hm_q4k_hi4(qb.y, xb + 52, dl1, ml1)
+               + hm_q4k_hi4(qb.z, xb + 56, dl1, ml1) + hm_q4k_hi4(qb.w, xb + 60, dl1, ml1);
+            acc += s;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    red[lid] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s2 = 4; s2 > 0; s2 >>= 1) {
+        if (sl < s2) red[lid] += red[lid + s2];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (sl == 0 && row < n) y[(ulong)uid * (ulong)n + row] = red[lid];
+}
+
+// Batched prefill MoE (v3): per-use output pointers let every token keep its
+// existing packed [gate(topk_cfg) | up(topk_cfg) | shared gate/up] gu layout
+// while one grid.y launch covers all token/hit uses.
+__kernel void hm_moe_gu_uses_v3(__global const ulong *y_gate_ptrs,
+                                __global const ulong *y_up_ptrs,
+                                __global const ulong *x_ptrs,
+                                __global const ulong *bases,
+                                uint k, uint ff, uint up_off, uint row_bytes) {
+    uint uid = get_group_id(1);
+    uint gid = get_group_id(0);
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint total = 2u * ff;
+    uint stride = get_num_groups(0) * HM_V2_TEAMS;
+    __local float xs[HM_V2_TILE];
+    __local float red[HM_V2_WG];
+    __local float kv[16];
+    __local uchar lw[HM_V2_TEAMS * HM_V2_STAGE];
+    __local uchar *dst = lw + team * HM_V2_STAGE;
+    if (lid < 16u) kv[lid] = hm_kv4f[lid];
+    __global const float *x = (__global const float *)x_ptrs[uid];
+    ulong base = bases[uid];
+    __global float *yg = (__global float *)y_gate_ptrs[uid];
+    __global float *yu = (__global float *)y_up_ptrs[uid];
+    float acc[HM_V2_RB];
+    for (int r = 0; r < HM_V2_RB; r++) acc[r] = 0.0f;
+    for (uint k0 = 0; k0 < k; k0 += HM_V2_TILE) {
+        uint tile = min((uint)HM_V2_TILE, k - k0);
+        hm_v2_load_x(xs, x, k0, tile, lid);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int r = 0; r < HM_V2_RB; r++) {
+            uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+            if (r0 >= total) continue;
+            uint grow = r0 + team;
+            uint srow = (grow < total) ? grow : 0u;
+            uint is_up = (srow >= ff) ? 1u : 0u;
+            uint rr = is_up ? (srow - ff) : srow;
+            ulong wbase = base + (is_up ? (ulong)up_off : 0ul) + (ulong)rr * (ulong)row_bytes;
+            float a = hm_row_iq4_xs_tile_staged((__global const uchar *)wbase, k, k0, tile, xs, kv, dst, lane);
+            if (grow < total) acc[r] += a;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    for (int r = 0; r < HM_V2_RB; r++) {
+        uint grow = gid * HM_V2_TEAMS + (uint)r * stride + team;
+        float v = hm_warp_sum(red, lane, team, acc[r]);
+        if (lane == 0 && grow < total) {
+            if (grow < ff) yg[grow] = v;
+            else yu[grow - ff] = v;
+        }
+    }
+}
+
+__kernel void hm_moe_down_uses_v3(__global const ulong *y_ptrs,
+                                  __global const ulong *x_ptrs,
+                                  __global const ulong *bases,
+                                  uint down_off, uint ff, uint n, uint row_bytes_down) {
+    uint uid = get_group_id(1);
+    uint gid = get_group_id(0);
+    uint base_row = gid * 32u;
+    if (base_row >= n) return;
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint sub = lane >> 3;
+    uint sl = lane & 7;
+    uint row = base_row + team * 4u + sub;
+    __global const float *xe = (__global const float *)x_ptrs[uid];
+    __global const uchar *wrow = (__global const uchar *)(bases[uid] + (ulong)down_off
+                                                          + (ulong)row * (ulong)row_bytes_down);
+    __local float xs[HM_V2_TILE];
+    __local float red[HM_V2_WG];
+    float acc = 0.0f;
+    for (uint k0 = 0; k0 < ff; k0 += HM_V2_TILE) {
+        uint tile = min((uint)HM_V2_TILE, ff - k0);
+        hm_v2_load_x(xs, xe, k0, tile, lid);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint nu = tile >> 6;
+        uint u0 = k0 >> 6;
+        for (uint ut = sl; ut < nu; ut += 8) {
+            uint u = u0 + ut;
+            uint g = u & 3u;
+            __global const uchar *blk = wrow + (ulong)(u >> 2) * 144u;
+            float d = fp16_to_f32((ushort)load_u16(blk));
+            float dmin = fp16_to_f32((ushort)load_u16(blk + 2));
+            __global const uchar *sc = blk + 4;
+            uint sv0, mv0, sv1, mv1;
+            hm_q4k_sm(2u * g, sc, &sv0, &mv0);
+            hm_q4k_sm(2u * g + 1u, sc, &sv1, &mv1);
+            float dl0 = d * (float)sv0, ml0 = dmin * (float)mv0;
+            float dl1 = d * (float)sv1, ml1 = dmin * (float)mv1;
+            __global const uint4 *qp = (__global const uint4 *)(blk + 16u + 32u * g);
+            uint4 qa = qp[0];
+            uint4 qb = qp[1];
+            __local const float *xb = xs + (ut << 6);
+            float s = 0.0f;
+            s += hm_q4k_lo4(qa.x, xb + 0, dl0, ml0) + hm_q4k_lo4(qa.y, xb + 4, dl0, ml0)
+               + hm_q4k_lo4(qa.z, xb + 8, dl0, ml0) + hm_q4k_lo4(qa.w, xb + 12, dl0, ml0);
+            s += hm_q4k_hi4(qa.x, xb + 32, dl1, ml1) + hm_q4k_hi4(qa.y, xb + 36, dl1, ml1)
+               + hm_q4k_hi4(qa.z, xb + 40, dl1, ml1) + hm_q4k_hi4(qa.w, xb + 44, dl1, ml1);
+            s += hm_q4k_lo4(qb.x, xb + 16, dl0, ml0) + hm_q4k_lo4(qb.y, xb + 20, dl0, ml0)
+               + hm_q4k_lo4(qb.z, xb + 24, dl0, ml0) + hm_q4k_lo4(qb.w, xb + 28, dl0, ml0);
+            s += hm_q4k_hi4(qb.x, xb + 48, dl1, ml1) + hm_q4k_hi4(qb.y, xb + 52, dl1, ml1)
+               + hm_q4k_hi4(qb.z, xb + 56, dl1, ml1) + hm_q4k_hi4(qb.w, xb + 60, dl1, ml1);
+            acc += s;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    red[lid] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s2 = 4; s2 > 0; s2 >>= 1) {
+        if (sl < s2) red[lid] += red[lid + s2];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (sl == 0 && row < n) {
+        __global float *yd = (__global float *)y_ptrs[uid];
+        yd[row] = red[lid];
+    }
+}
+
+// Expert-major grouped MoE: one grid.y slice per unique-expert job, each job
+// serves up to 4 tokens that selected the same expert, reading/dequantising the
+// expert weights once for all M tokens.
+static inline void hm_iq4_row_staged_m(__global const uchar *wrow, uint k0, uint tile,
+                                       __local const float *xs, uint xs_stride, uint M,
+                                       __local const float *kv, __local uchar *dst,
+                                       uint lane, float out[4]) {
+    uint nb = tile >> 8;
+    uint seg = nb * 136u;
+    uint n16 = seg >> 4;
+    __global const uchar *src = wrow + (ulong)(k0 >> 8) * 136u;
+    for (uint c = lane; c < n16; c += HM_V2_TEAM) {
+        uint4 v = *(__global const uint4 *)(src + (c << 4));
+        *(__local uint4 *)(dst + (c << 4)) = v;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint nu = tile >> 5;
+    for (uint ut = lane; ut < nu; ut += HM_V2_TEAM) {
+        uint g = ut & 7u;
+        uint bt = ut >> 3;
+        __local const uchar *blk = dst + bt * 136u;
+        uint2 hdr = *(__local const uint2 *)blk;
+        uint d16 = hdr.x & 0xffffu;
+        uint sh = hdr.x >> 16;
+        uint sl = hdr.y;
+        float d = fp16_to_f32((ushort)d16);
+        uint slb = (sl >> (8u * (g >> 1))) & 0xffu;
+        uint ls = ((slb >> (4u * (g & 1u))) & 15u) | (((sh >> (2u * g)) & 3u) << 4);
+        float dl = d * (float)((int)ls - 32);
+        __local const uint2 *qp = (__local const uint2 *)(blk + 8u + 16u * g);
+        uint2 qa = qp[0];
+        uint2 qb = qp[1];
+        for (uint m = 0; m < M; m++) {
+            __local const float *xb = xs + m * xs_stride + (ut << 5);
+            float s = hm_iq4_word(qa.x, kv, xb + 0, xb + 16) + hm_iq4_word(qa.y, kv, xb + 4, xb + 20)
+                    + hm_iq4_word(qb.x, kv, xb + 8, xb + 24) + hm_iq4_word(qb.y, kv, xb + 12, xb + 28);
+            a[m] += dl * s;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    out[0] = a[0];
+    out[1] = a[1];
+    out[2] = a[2];
+    out[3] = a[3];
+}
+
+__kernel void hm_moe_gu_grouped_iq4(__global const ulong *x_ptrs,
+                                    __global const ulong *base_arr,
+                                    __global const ulong *yg_ptrs,
+                                    __global const ulong *yu_ptrs,
+                                    __global const uint *job_m,
+                                    uint k, uint ff, uint up_off, uint row_bytes) {
+    uint jid = get_group_id(1);
+    uint gid = get_group_id(0);
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint M = job_m[jid];
+    if (M > 4u) M = 4u;
+    ulong base = base_arr[jid];
+    uint total = 2u * ff;
+    uint stride = get_num_groups(0) * HM_V2_TEAMS;
+    __local float xs[4 * HM_V2_TILE];
+    __local float red[HM_V2_WG];
+    __local float kv[16];
+    __local uchar lw[HM_V2_TEAMS * HM_V2_STAGE];
+    __local uchar *dst = lw + team * HM_V2_STAGE;
+    if (lid < 16u) kv[lid] = hm_kv4f[lid];
+    float acc[HM_V2_RB][4];
+    for (int r = 0; r < HM_V2_RB; r++)
+        for (int m = 0; m < 4; m++) acc[r][m] = 0.0f;
+    for (uint k0 = 0; k0 < k; k0 += HM_V2_TILE) {
+        uint tile = min((uint)HM_V2_TILE, k - k0);
+        for (uint m = 0; m < M; m++) {
+            __global const float *xp = (__global const float *)x_ptrs[jid * 4u + m];
+            hm_v2_load_x(xs + m * HM_V2_TILE, xp, k0, tile, lid);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int r = 0; r < HM_V2_RB; r++) {
+            uint r0 = gid * HM_V2_TEAMS + (uint)r * stride;
+            if (r0 >= total) continue;
+            uint grow = r0 + team;
+            uint srow = (grow < total) ? grow : 0u;
+            uint is_up = (srow >= ff) ? 1u : 0u;
+            uint rr = is_up ? (srow - ff) : srow;
+            ulong wbase = base + (is_up ? (ulong)up_off : 0ul) + (ulong)rr * (ulong)row_bytes;
+            float o[4];
+            hm_iq4_row_staged_m((__global const uchar *)wbase, k0, tile, xs, HM_V2_TILE, M, kv, dst, lane, o);
+            if (grow < total) {
+                for (uint m = 0; m < M; m++) acc[r][m] += o[m];
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    for (int r = 0; r < HM_V2_RB; r++) {
+        uint grow = gid * HM_V2_TEAMS + (uint)r * stride + team;
+        for (uint m = 0; m < M; m++) {
+            float v = hm_warp_sum(red, lane, team, acc[r][m]);
+            if (lane == 0 && grow < total) {
+                if (grow < ff) ((__global float *)yg_ptrs[jid * 4u + m])[grow] = v;
+                else ((__global float *)yu_ptrs[jid * 4u + m])[grow - ff] = v;
+            }
+        }
+    }
+}
+
+__kernel void hm_moe_down_grouped_q4k(__global const ulong *x_ptrs,
+                                      __global const ulong *y_ptrs,
+                                      __global const ulong *base_arr,
+                                      __global const uint *job_m,
+                                      uint down_off, uint ff, uint n, uint row_bytes_down) {
+    uint jid = get_group_id(1);
+    uint gid = get_group_id(0);
+    uint base_row = gid * 32u;
+    if (base_row >= n) return;
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint sub = lane >> 3;
+    uint sl = lane & 7;
+    uint M = job_m[jid];
+    if (M > 4u) M = 4u;
+    ulong base = base_arr[jid];
+    uint row = base_row + team * 4u + sub;
+    __global const uchar *wrow = (__global const uchar *)(base + (ulong)down_off
+                                                          + (ulong)row * (ulong)row_bytes_down);
+    __local float xs[4 * HM_V2_TILE];
+    __local float red[HM_V2_WG];
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint k0 = 0; k0 < ff; k0 += HM_V2_TILE) {
+        uint tile = min((uint)HM_V2_TILE, ff - k0);
+        for (uint m = 0; m < M; m++) {
+            __global const float *xe = (__global const float *)x_ptrs[jid * 4u + m];
+            hm_v2_load_x(xs + m * HM_V2_TILE, xe, k0, tile, lid);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint nu = tile >> 6;
+        uint u0 = k0 >> 6;
+        for (uint ut = sl; ut < nu; ut += 8) {
+            uint u = u0 + ut;
+            uint g = u & 3u;
+            __global const uchar *blk = wrow + (ulong)(u >> 2) * 144u;
+            float d = fp16_to_f32((ushort)load_u16(blk));
+            float dmin = fp16_to_f32((ushort)load_u16(blk + 2));
+            __global const uchar *sc = blk + 4;
+            uint sv0, mv0, sv1, mv1;
+            hm_q4k_sm(2u * g, sc, &sv0, &mv0);
+            hm_q4k_sm(2u * g + 1u, sc, &sv1, &mv1);
+            float dl0 = d * (float)sv0, ml0 = dmin * (float)mv0;
+            float dl1 = d * (float)sv1, ml1 = dmin * (float)mv1;
+            __global const uint4 *qp = (__global const uint4 *)(blk + 16u + 32u * g);
+            uint4 qa = qp[0];
+            uint4 qb = qp[1];
+            for (uint m = 0; m < M; m++) {
+                __local const float *xb = xs + m * HM_V2_TILE + (ut << 6);
+                float s = 0.0f;
+                s += hm_q4k_lo4(qa.x, xb + 0, dl0, ml0) + hm_q4k_lo4(qa.y, xb + 4, dl0, ml0)
+                   + hm_q4k_lo4(qa.z, xb + 8, dl0, ml0) + hm_q4k_lo4(qa.w, xb + 12, dl0, ml0);
+                s += hm_q4k_hi4(qa.x, xb + 32, dl1, ml1) + hm_q4k_hi4(qa.y, xb + 36, dl1, ml1)
+                   + hm_q4k_hi4(qa.z, xb + 40, dl1, ml1) + hm_q4k_hi4(qa.w, xb + 44, dl1, ml1);
+                s += hm_q4k_lo4(qb.x, xb + 16, dl0, ml0) + hm_q4k_lo4(qb.y, xb + 20, dl0, ml0)
+                   + hm_q4k_lo4(qb.z, xb + 24, dl0, ml0) + hm_q4k_lo4(qb.w, xb + 28, dl0, ml0);
+                s += hm_q4k_hi4(qb.x, xb + 48, dl1, ml1) + hm_q4k_hi4(qb.y, xb + 52, dl1, ml1)
+                   + hm_q4k_hi4(qb.z, xb + 56, dl1, ml1) + hm_q4k_hi4(qb.w, xb + 60, dl1, ml1);
+                acc[m] += s;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    for (uint m = 0; m < M; m++) {
+        red[lid] = acc[m];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s2 = 4; s2 > 0; s2 >>= 1) {
+            if (sl < s2) red[lid] += red[lid + s2];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (sl == 0 && row < n) {
+            __global float *yd = (__global float *)y_ptrs[jid * 4u + m];
+            yd[row] = red[lid];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+// Batched act + shared gate for all tokens: grid = [topk_cfg+2, m, 1].
+// gu layout per token: gate(h) at 0, up(h) at topk_cfg*ff, shared gate at
+// sg_off=2*topk_cfg*ff; acts shared at shared_act_off=topk_cfg*ff.
+__kernel void hm_moe_act_uses_mt(__global float *acts, __global const float *gu,
+                                 __global const float *mixed, __global const float *gil,
+                                 __global float *g_gate, __global const uint *meta,
+                                 uint n, uint ff, uint topk_cfg, uint stride,
+                                 uint sg_off, uint shared_act_off) {
+    uint g = get_group_id(0);
+    uint tok = get_group_id(1);
+    uint lid = get_local_id(0);
+    __local float buf[HM_WG];
+    ulong base = (ulong)tok * (ulong)stride;
+    uint h = meta[tok] & 0xffu;
+    if (g < topk_cfg) {
+        if (g < h) {
+            for (uint j = lid; j < ff; j += HM_WG) {
+                float gg = gu[base + (ulong)g * ff + j];
+                float uu = gu[base + (ulong)(topk_cfg + g) * ff + j];
+                acts[base + (ulong)g * ff + j] = round_bf16_f32(silu_f(gg) * uu);
+            }
+        }
+    } else if (g == topk_cfg) {
+        for (uint j = lid; j < ff; j += HM_WG) {
+            float gg = gu[base + (ulong)sg_off + j];
+            float uu = gu[base + (ulong)sg_off + ff + j];
+            acts[base + (ulong)shared_act_off + j] = round_bf16_f32(silu_f(gg) * uu);
+        }
+    } else {
+        float acc = 0.0f;
+        for (uint i = lid; i < n; i += HM_WG) {
+            acc += mixed[base + i] * gil[i];
+        }
+        float total = wg_reduce(buf, lid, acc);
+        if (lid == 0) g_gate[base] = sigmoid_f(total);
+    }
+}
+
+// Batched combine for all tokens: grid = [ceil(n/256), m, 1].
+__kernel void hm_moe_combine_uses_mt(__global float *y, __global const float *downs,
+                                     __global const float *weights, __global const float *ggate,
+                                     __global const float *partial_cpu,
+                                     __global const uint *meta, uint n, uint topk_cfg,
+                                     uint stride) {
+    uint tok = get_group_id(1);
+    uint j = get_group_id(0) * 256u + get_local_id(0);
+    if (j >= n) return;
+    ulong base = (ulong)tok * (ulong)stride;
+    uint m = meta[tok];
+    uint h = m & 0xffu;
+    uint use_cpu = (m >> 8) & 1u;
+    float v = downs[base + (ulong)topk_cfg * n + j] * ggate[base];
+    for (uint i = 0; i < h; i++) {
+        v += weights[base + i] * downs[base + (ulong)i * n + j];
+    }
+    if (use_cpu) v += partial_cpu[base + j];
+    y[base + j] = round_bf16_f32(v);
+}
+
 // MoE elementwise ops in one launch (grid = topk + 2 workgroups of 64):
 //   gid < topk : routed act   acts[g] = bf16(silu(gu[g]) * gu[topk+g])
 //   gid == topk: shared act   acts[topk] = bf16(silu(gu[2topk]) * gu[2topk+1])
@@ -1996,6 +2858,66 @@ __kernel void hm_gr_norm_w(__global float *xn, __global float *xq, __global floa
     }
 }
 
+// Multi-token variant of hm_gr_norm_w: grid = [hc, m, 1]; `stride` is the
+// per-token float stride of the workspace arena, so one launch covers the whole
+// prefill/verify batch instead of one launch per token.
+__kernel void hm_gr_norm_w_mt(__global float *xn, __global float *xq, __global float *r,
+                              __global const float *gamma, __global const float *block_out,
+                              __global const float *inject, uint n, uint hc, float eps,
+                              uint do_write, uint stride) {
+    uint c = get_group_id(0);
+    uint tok = get_group_id(1);
+    if (c >= hc) return;
+    ulong base = (ulong)tok * (ulong)stride;
+    uint lid = get_local_id(0);
+    uint wg = get_local_size(0);
+    __local double lb[256];
+    __global float *row = r + base + (ulong)c * n;
+    __global const float *g = gamma + (ulong)c * n;
+    __global const float *bo_row = block_out + base;
+    __global const float *inj = inject + base;
+    float w = do_write ? 2.0f * sigmoid_f(inj[c] / (float)hc) : 0.0f;
+    uint n4 = n >> 2;
+    double ss = 0.0;
+    for (uint i = lid; i < n4; i += wg) {
+        float4 v = *(__global const float4 *)(row + (i << 2));
+        if (do_write) {
+            float4 bo = *(__global const float4 *)(bo_row + (i << 2));
+            v.x = round_bf16_f32(v.x + bo.x * w);
+            v.y = round_bf16_f32(v.y + bo.y * w);
+            v.z = round_bf16_f32(v.z + bo.z * w);
+            v.w = round_bf16_f32(v.w + bo.w * w);
+            *(__global float4 *)(row + (i << 2)) = v;
+        }
+        ss += (double)v.x * (double)v.x + (double)v.y * (double)v.y
+            + (double)v.z * (double)v.z + (double)v.w * (double)v.w;
+    }
+    lb[lid] = ss;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = wg / 2; s > 0; s >>= 1) {
+        if (lid < s) lb[lid] += lb[lid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = (float)(1.0 / sqrt(lb[0] / (double)n + (double)eps));
+    __global float *xnc = xn + base + (ulong)c * n;
+    __global float *xqc = xq + base + (ulong)c * n;
+    for (uint i = lid; i < n4; i += wg) {
+        float4 v = *(__global const float4 *)(row + (i << 2));
+        float4 gg = *(__global const float4 *)(g + (i << 2));
+        float4 o;
+        o.x = v.x * inv * gg.x;
+        o.y = v.y * inv * gg.y;
+        o.z = v.z * inv * gg.z;
+        o.w = v.w * inv * gg.w;
+        *(__global float4 *)(xnc + (i << 2)) = o;
+        o.x = round_bf16_f32(o.x);
+        o.y = round_bf16_f32(o.y);
+        o.z = round_bf16_f32(o.z);
+        o.w = round_bf16_f32(o.w);
+        *(__global float4 *)(xqc + (i << 2)) = o;
+    }
+}
+
 // Fused hyper-connection up-projection + mix: gate[c, d] = up(lo)[c*n + d]
 // and mixed[d] = bf16(mean_c xn[c, d] * sigmoid(gate[c, d])). One workgroup
 // covers 8 consecutive d values for all hc streams (8 warps x hc rows, one
@@ -2020,6 +2942,22 @@ static inline float hm_row_q8_0_k256_lane8(__global const uchar *wrow, __local c
     return d * s;
 }
 
+// BF16 K=256 row: lane owns 8 consecutive elements (16 bytes).
+static inline float hm_row_bf16_k256_lane8(__global const uchar *wrow, __local const float *xs, uint lane) {
+    uint4 v = *(__global const uint4 *)(wrow + (ulong)lane * 16u);
+    __local const float *xp = xs + (lane << 3);
+    float s = 0.0f;
+    s += bf16_to_f32((ushort)(v.x & 0xffffu)) * xp[0];
+    s += bf16_to_f32((ushort)(v.x >> 16)) * xp[1];
+    s += bf16_to_f32((ushort)(v.y & 0xffffu)) * xp[2];
+    s += bf16_to_f32((ushort)(v.y >> 16)) * xp[3];
+    s += bf16_to_f32((ushort)(v.z & 0xffffu)) * xp[4];
+    s += bf16_to_f32((ushort)(v.z >> 16)) * xp[5];
+    s += bf16_to_f32((ushort)(v.w & 0xffffu)) * xp[6];
+    s += bf16_to_f32((ushort)(v.w >> 16)) * xp[7];
+    return s;
+}
+
 __kernel void hm_gr_up_mix(__global float *mixed, __global const float *lo,
                            __global const uchar *w_up, __global const float *xn,
                            uint n, uint lr, uint hc, uint ty, uint row_bytes) {
@@ -2041,6 +2979,7 @@ __kernel void hm_gr_up_mix(__global float *mixed, __global const float *lo,
         if (d < n) {
             __global const uchar *wr = w_up + (ulong)row * (ulong)row_bytes;
             if (ty == 14u) acc = hm_row_q6_k_lane8_k256(wr, xs, lane);
+            else if (ty == 30u) acc = hm_row_bf16_k256_lane8(wr, xs, lane);
             else acc = hm_row_q8_0_k256_lane8(wr, xs, lane);
         }
         float gate = hm_warp_sum(red, lane, team, acc);
@@ -2443,4 +3382,1280 @@ __kernel void hm_moe_combine_v2(__global float *y, __global const float *downs,
         v += weights[i] * downs[(ulong)i * n + j];
     if (use_cpu) v += partial_cpu[j];
     y[j] = round_bf16_f32(v);
+}
+
+// ================================================================ Prefill multi-token GEMV
+// Process up to HM_MT_MAXM token activations in one launch so each weight row
+// is read from memory once and dotted against all tokens (GEMM M<=4).
+// x layout: x[m] at x + m*x_stride (floats); y layout: y[m] at y + m*y_stride.
+// Same flags as v2: bit0 = round output to bf16, bit1 = bf16(silu(v*aux)).
+// Grid: ceil(N / (HM_MT_TEAMS * HM_MT_RB)) workgroups, 256 threads each.
+#define HM_MT_MAXM 8
+#define HM_MT_TILE 1024
+#define HM_MT_RB 2
+#define HM_MT_WG 256
+#define HM_MT_TEAMS 8
+#define HM_MT_STAGE 1152
+
+static inline void hm_mt_load_x(__local float *xs, __global const float *x, uint x_stride,
+                                uint M, uint k0, uint tile, uint lid) {
+    uint n4 = tile >> 2;
+    for (int m = 0; m < HM_MT_MAXM; m++) {
+        if ((uint)m >= M) break;
+        __global const float *xm = x + (ulong)m * x_stride;
+        __local float *xsm = xs + m * HM_MT_TILE;
+        for (uint i = lid; i < n4; i += HM_MT_WG) {
+            float4 v = *(__global const float4 *)(xm + k0 + (i << 2));
+            xsm[(i << 2) + 0] = v.x;
+            xsm[(i << 2) + 1] = v.y;
+            xsm[(i << 2) + 2] = v.z;
+            xsm[(i << 2) + 3] = v.w;
+        }
+    }
+}
+
+static inline void hm_mt_store(__local float *red, uint lane, uint team,
+                               __global float *y, uint m, uint row, uint N,
+                               uint y_stride, float acc, uint flags, float aux) {
+    float v = hm_warp_sum(red, lane, team, acc);
+    if (lane == 0 && row < N) {
+        if (flags & 2u) v = round_bf16_f32(silu_f(v * aux));
+        if (flags & 1u) v = round_bf16_f32(v);
+        y[(ulong)m * y_stride + row] = v;
+    }
+}
+
+// ---------------------------------------------------------------- BF16 mt
+__kernel void hm_gemv_bf16_mt(__global float *y, __global const float *x,
+                              __global const uchar *w, uint N, uint K,
+                              uint flags, float aux, uint M, uint x_stride, uint y_stride) {
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint gid = get_group_id(0);
+    __local float xs[HM_MT_MAXM * HM_MT_TILE];
+    __local float red[HM_MT_WG];
+    float acc[HM_MT_RB][HM_MT_MAXM];
+    for (int r = 0; r < HM_MT_RB; r++)
+        for (int m = 0; m < HM_MT_MAXM; m++) acc[r][m] = 0.0f;
+    for (uint k0 = 0; k0 < K; k0 += HM_MT_TILE) {
+        uint tile = min((uint)HM_MT_TILE, K - k0);
+        hm_mt_load_x(xs, x, x_stride, M, k0, tile, lid);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int r = 0; r < HM_MT_RB; r++) {
+            uint r0 = gid * (HM_MT_TEAMS * HM_MT_RB) + (uint)r * HM_MT_TEAMS;
+            if (r0 >= N) continue;
+            uint row = r0 + team;
+            if (row < N) {
+                __global const uint4 *wr = (__global const uint4 *)(w + (ulong)row * (ulong)K * 2u);
+                uint u_per_tile = tile >> 3;
+                uint u0 = k0 >> 3;
+                float a[HM_MT_MAXM];
+                for (int m = 0; m < HM_MT_MAXM; m++) a[m] = 0.0f;
+                for (uint ut = lane; ut < u_per_tile; ut += 32u) {
+                    uint4 v = wr[u0 + ut];
+                    float wv0 = bf16_to_f32((ushort)(v.x & 0xffffu));
+                    float wv1 = bf16_to_f32((ushort)(v.x >> 16));
+                    float wv2 = bf16_to_f32((ushort)(v.y & 0xffffu));
+                    float wv3 = bf16_to_f32((ushort)(v.y >> 16));
+                    float wv4 = bf16_to_f32((ushort)(v.z & 0xffffu));
+                    float wv5 = bf16_to_f32((ushort)(v.z >> 16));
+                    float wv6 = bf16_to_f32((ushort)(v.w & 0xffffu));
+                    float wv7 = bf16_to_f32((ushort)(v.w >> 16));
+                    for (int m = 0; m < HM_MT_MAXM; m++) {
+                        if ((uint)m >= M) break;
+                        __local const float *xp = xs + m * HM_MT_TILE + (ut << 3);
+                        a[m] += wv0 * xp[0];
+                        a[m] += wv1 * xp[1];
+                        a[m] += wv2 * xp[2];
+                        a[m] += wv3 * xp[3];
+                        a[m] += wv4 * xp[4];
+                        a[m] += wv5 * xp[5];
+                        a[m] += wv6 * xp[6];
+                        a[m] += wv7 * xp[7];
+                    }
+                }
+                for (int m = 0; m < HM_MT_MAXM; m++) {
+                    if ((uint)m >= M) break;
+                    acc[r][m] += a[m];
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    for (int r = 0; r < HM_MT_RB; r++) {
+        uint r0 = gid * (HM_MT_TEAMS * HM_MT_RB) + (uint)r * HM_MT_TEAMS;
+        if (r0 >= N) break;
+        uint row = r0 + team;
+        for (int m = 0; m < HM_MT_MAXM; m++) {
+            if ((uint)m >= M) break;
+            hm_mt_store(red, lane, team, y, (uint)m, row, N, y_stride, acc[r][m], flags, aux);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Q8_0 mt
+__kernel void hm_gemv_q8_0_mt(__global float *y, __global const float *x,
+                              __global const uchar *w, uint N, uint K,
+                              uint flags, float aux, uint M, uint x_stride, uint y_stride) {
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint gid = get_group_id(0);
+    __local float xs[HM_MT_MAXM * HM_MT_TILE];
+    __local float red[HM_MT_WG];
+    __local uchar lw[HM_MT_TEAMS * HM_MT_STAGE];
+    __local uchar *dst = lw + team * HM_MT_STAGE;
+    float acc[HM_MT_RB][HM_MT_MAXM];
+    for (int r = 0; r < HM_MT_RB; r++)
+        for (int m = 0; m < HM_MT_MAXM; m++) acc[r][m] = 0.0f;
+    uint rb = (K >> 5) * 34u;
+    for (uint k0 = 0; k0 < K; k0 += HM_MT_TILE) {
+        uint tile = min((uint)HM_MT_TILE, K - k0);
+        hm_mt_load_x(xs, x, x_stride, M, k0, tile, lid);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint nb = tile >> 5;
+        uint seg = nb * 34u;
+        uint n16 = seg >> 4;
+        uint rem = seg & 15u;
+        for (int r = 0; r < HM_MT_RB; r++) {
+            uint r0 = gid * (HM_MT_TEAMS * HM_MT_RB) + (uint)r * HM_MT_TEAMS;
+            if (r0 >= N) break;
+            uint row = r0 + team;
+            uint srow = (row < N) ? row : 0u;
+            __global const uchar *src = w + (ulong)srow * (ulong)rb + (ulong)(k0 >> 5) * 34u;
+            for (uint c = lane; c < n16; c += 32u) {
+                uint4 v = *(__global const uint4 *)(src + (c << 4));
+                *(__local uint4 *)(dst + (c << 4)) = v;
+            }
+            if (lane < rem) dst[(n16 << 4) + lane] = src[(n16 << 4) + lane];
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (row < N) {
+                for (int m = 0; m < HM_MT_MAXM; m++) {
+                    if ((uint)m >= M) break;
+                    __local const float *xsm = xs + m * HM_MT_TILE;
+                    float a = 0.0f;
+                    for (uint bt = lane; bt < nb; bt += 32u)
+                        a += hm_q8_block_dot(dst + bt * 34u, xsm + (bt << 5));
+                    acc[r][m] += a;
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+    for (int r = 0; r < HM_MT_RB; r++) {
+        uint r0 = gid * (HM_MT_TEAMS * HM_MT_RB) + (uint)r * HM_MT_TEAMS;
+        if (r0 >= N) break;
+        uint row = r0 + team;
+        for (int m = 0; m < HM_MT_MAXM; m++) {
+            if ((uint)m >= M) break;
+            hm_mt_store(red, lane, team, y, (uint)m, row, N, y_stride, acc[r][m], flags, aux);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Q5_K mt
+__kernel void hm_gemv_q5_k_mt(__global float *y, __global const float *x,
+                              __global const uchar *w, uint N, uint K,
+                              uint flags, float aux, uint M, uint x_stride, uint y_stride) {
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint gid = get_group_id(0);
+    __local float xs[HM_MT_MAXM * HM_MT_TILE];
+    __local float red[HM_MT_WG];
+    float acc[HM_MT_RB][HM_MT_MAXM];
+    for (int r = 0; r < HM_MT_RB; r++)
+        for (int m = 0; m < HM_MT_MAXM; m++) acc[r][m] = 0.0f;
+    // Two lanes share one 64-element Q5_K sub-unit: lane&1 selects the low
+    // (elements 0..31) or high (32..63) hpart, so all 32 lanes stay busy at
+    // HM_MT_TILE=1024 (16 units) while HM_MT_MAXM=8 keeps local memory at the
+    // same 32 KiB as the old 4-token / 2048-element tile.
+    uint hpart = lane & 1u;
+    uint ulane = lane >> 1;
+    for (uint k0 = 0; k0 < K; k0 += HM_MT_TILE) {
+        uint tile = min((uint)HM_MT_TILE, K - k0);
+        hm_mt_load_x(xs, x, x_stride, M, k0, tile, lid);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int r = 0; r < HM_MT_RB; r++) {
+            uint r0 = gid * (HM_MT_TEAMS * HM_MT_RB) + (uint)r * HM_MT_TEAMS;
+            if (r0 >= N) continue;
+            uint row = r0 + team;
+            if (row < N) {
+                __global const uchar *wr = w + (ulong)row * (ulong)(K >> 8) * 176u;
+                uint nu = tile >> 6;
+                uint u0 = k0 >> 6;
+                float a[HM_MT_MAXM];
+                for (int m = 0; m < HM_MT_MAXM; m++) a[m] = 0.0f;
+                for (uint ut = ulane; ut < nu; ut += 16u) {
+                    uint u = u0 + ut;
+                    uint g = u & 3u;
+                    __global const uchar *blk = wr + (ulong)(u >> 2) * 176u;
+                    float d = fp16_to_f32((ushort)load_u16(blk));
+                    float dmin = fp16_to_f32((ushort)load_u16(blk + 2));
+                    __global const uchar *sc = blk + 4;
+                    uint sv0, mv0, sv1, mv1;
+                    hm_q4k_sm(2u * g, sc, &sv0, &mv0);
+                    hm_q4k_sm(2u * g + 1u, sc, &sv1, &mv1);
+                    float dl = d * (float)(hpart ? sv1 : sv0);
+                    float ml = dmin * (float)(hpart ? mv1 : mv0);
+                    __global const uint4 *qhp = (__global const uint4 *)(blk + 16u);
+                    __global const uint4 *qp = (__global const uint4 *)(blk + 48u + 32u * g);
+                    uint bit = 2u * g + hpart;
+                    uint4 qa = qp[0];
+                    uint4 qb = qp[1];
+                    uint4 ha = qhp[0];
+                    uint4 hb = qhp[1];
+                    uint xb0 = (ut << 6) + (hpart << 5);
+                    for (int m = 0; m < HM_MT_MAXM; m++) {
+                        if ((uint)m >= M) break;
+                        __local const float *xb = xs + m * HM_MT_TILE + xb0;
+                        float s;
+                        if (hpart == 0u) {
+                            s = hm_q5k_lo4(qa.x, ha.x, bit, xb + 0, dl, ml)
+                              + hm_q5k_lo4(qa.y, ha.y, bit, xb + 4, dl, ml)
+                              + hm_q5k_lo4(qa.z, ha.z, bit, xb + 8, dl, ml)
+                              + hm_q5k_lo4(qa.w, ha.w, bit, xb + 12, dl, ml)
+                              + hm_q5k_lo4(qb.x, hb.x, bit, xb + 16, dl, ml)
+                              + hm_q5k_lo4(qb.y, hb.y, bit, xb + 20, dl, ml)
+                              + hm_q5k_lo4(qb.z, hb.z, bit, xb + 24, dl, ml)
+                              + hm_q5k_lo4(qb.w, hb.w, bit, xb + 28, dl, ml);
+                        } else {
+                            s = hm_q5k_hi4(qa.x, ha.x, bit, xb + 0, dl, ml)
+                              + hm_q5k_hi4(qa.y, ha.y, bit, xb + 4, dl, ml)
+                              + hm_q5k_hi4(qa.z, ha.z, bit, xb + 8, dl, ml)
+                              + hm_q5k_hi4(qa.w, ha.w, bit, xb + 12, dl, ml)
+                              + hm_q5k_hi4(qb.x, hb.x, bit, xb + 16, dl, ml)
+                              + hm_q5k_hi4(qb.y, hb.y, bit, xb + 20, dl, ml)
+                              + hm_q5k_hi4(qb.z, hb.z, bit, xb + 24, dl, ml)
+                              + hm_q5k_hi4(qb.w, hb.w, bit, xb + 28, dl, ml);
+                        }
+                        a[m] += s;
+                    }
+                }
+                for (int m = 0; m < HM_MT_MAXM; m++) {
+                    if ((uint)m >= M) break;
+                    acc[r][m] += a[m];
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    for (int r = 0; r < HM_MT_RB; r++) {
+        uint r0 = gid * (HM_MT_TEAMS * HM_MT_RB) + (uint)r * HM_MT_TEAMS;
+        if (r0 >= N) break;
+        uint row = r0 + team;
+        for (int m = 0; m < HM_MT_MAXM; m++) {
+            if ((uint)m >= M) break;
+            hm_mt_store(red, lane, team, y, (uint)m, row, N, y_stride, acc[r][m], flags, aux);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- GR up+mix mt
+// Multi-token variant of hm_gr_up_mix (Q6_K / Q8_0, K=256): x = lo per
+// token (stride x_stride), xn per token (stride x_stride), y = mixed per
+// token (stride y_stride).
+__kernel void hm_gr_up_mix_mt(__global float *mixed, __global const float *lo,
+                              __global const uchar *w_up, __global const float *xn,
+                              uint n, uint lr, uint hc, uint ty, uint row_bytes,
+                              uint M, uint x_stride, uint y_stride) {
+    uint gid = get_group_id(0);
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint d0 = gid * 8u;
+    if (d0 >= n) return;
+    uint d = d0 + team;
+    __local float xs[HM_MT_MAXM * 256];
+    __local float red[HM_MT_WG];
+    for (int m = 0; m < HM_MT_MAXM; m++) {
+        if ((uint)m >= M) break;
+        __global const float *lom = lo + (ulong)m * x_stride;
+        __local float *xsm = xs + m * 256;
+        if (lid < lr) xsm[lid] = lom[lid];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float mac[HM_MT_MAXM];
+    for (int m = 0; m < HM_MT_MAXM; m++) mac[m] = 0.0f;
+    for (uint c = 0; c < hc; c++) {
+        __global const uchar *wr = w_up + (ulong)(c * n + d) * (ulong)row_bytes;
+        if (ty == 14u) {
+            // Q6_K: decode each weight block once for all M tokens.
+            float am[HM_MT_MAXM];
+            hm_row_q6_k_lane8_m(wr, 0u, 256u, xs, 256u, lane, M, am);
+            for (int m = 0; m < HM_MT_MAXM; m++) {
+                if ((uint)m >= M) break;
+                float gate = hm_warp_sum(red, lane, team, am[m]);
+                if (lane == 0 && d < n) {
+                    __global const float *xnm = xn + (ulong)m * x_stride;
+                    mac[m] += xnm[(ulong)c * n + d] * sigmoid_f(gate);
+                }
+            }
+        } else {
+            for (int m = 0; m < HM_MT_MAXM; m++) {
+                if ((uint)m >= M) break;
+                float a = 0.0f;
+                if (d < n) {
+                    __local const float *xsm = xs + m * 256;
+                    if (ty == 30u) a = hm_row_bf16_k256_lane8(wr, xsm, lane);
+                    else a = hm_row_q8_0_k256_lane8(wr, xsm, lane);
+                }
+                float gate = hm_warp_sum(red, lane, team, a);
+                if (lane == 0 && d < n) {
+                    __global const float *xnm = xn + (ulong)m * x_stride;
+                    mac[m] += xnm[(ulong)c * n + d] * sigmoid_f(gate);
+                }
+            }
+        }
+    }
+    if (lane == 0 && d < n) {
+        for (int m = 0; m < HM_MT_MAXM; m++) {
+            if ((uint)m >= M) break;
+            mixed[(ulong)m * y_stride + d] = round_bf16_f32(mac[m] / (float)hc);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Q6_K mt
+// Reads x directly from global (cached; no 32 KiB local x tile) and pairs the
+// two weight rows of each team so both share one x load.
+__kernel void hm_gemv_q6_k_mt(__global float *y, __global const float *x,
+                              __global const uchar *w, uint N, uint K,
+                              uint flags, float aux, uint M, uint x_stride, uint y_stride) {
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint gid = get_group_id(0);
+    __local float red[HM_MT_WG];
+    float acc[HM_MT_RB][HM_MT_MAXM];
+    for (int r = 0; r < HM_MT_RB; r++)
+        for (int m = 0; m < HM_MT_MAXM; m++) acc[r][m] = 0.0f;
+    uint rb = (K >> 8) * 210u;
+    for (uint k0 = 0; k0 < K; k0 += HM_MT_TILE) {
+        uint tile = min((uint)HM_MT_TILE, K - k0);
+        for (int r = 0; r < HM_MT_RB; r += 2) {
+            uint r0a = gid * (HM_MT_TEAMS * HM_MT_RB) + (uint)r * HM_MT_TEAMS;
+            uint r0b = r0a + HM_MT_TEAMS;
+            uint rowA = r0a + team;
+            uint rowB = r0b + team;
+            uint vA = rowA < N;
+            uint vB = rowB < N;
+            if (!vA && !vB) continue;
+            __global const uchar *wA = w + (ulong)(vA ? rowA : 0u) * (ulong)rb;
+            __global const uchar *wB = w + (ulong)(vB ? rowB : 0u) * (ulong)rb;
+            float tA[HM_MT_MAXM];
+            float tB[HM_MT_MAXM];
+            for (int m = 0; m < (int)M; m++) {
+                tA[m] = 0.0f;
+                tB[m] = 0.0f;
+            }
+            hm_row2_q6_k_gx_add(wA, wB, vA, vB, k0, tile, x, x_stride, lane, M, tA, tB);
+            for (int m = 0; m < (int)M; m++) {
+                if (vA) acc[r][m] += tA[m];
+                if (vB) acc[r + 1][m] += tB[m];
+            }
+        }
+    }
+    for (int r = 0; r < HM_MT_RB; r++) {
+        uint r0 = gid * (HM_MT_TEAMS * HM_MT_RB) + (uint)r * HM_MT_TEAMS;
+        if (r0 >= N) break;
+        uint row = r0 + team;
+        for (int m = 0; m < HM_MT_MAXM; m++) {
+            if ((uint)m >= M) break;
+            hm_mt_store(red, lane, team, y, (uint)m, row, N, y_stride, acc[r][m], flags, aux);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- MTP MoE Q8_0
+// Routed gate/up for Q8_0 expert blobs: y layout [gate(topk*ff) | up(topk*ff)],
+// bases = topk device pointers to expert blob starts (layout gate|up|down).
+__kernel void hm_mtp_moe_q8_gu(__global float *y, __global const float *x,
+                               __global const ulong *bases,
+                               uint k, uint ff, uint topk, uint up_off, uint row_bytes) {
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint gid = get_group_id(0);
+    uint total = topk * 2u * ff;
+    uint row = gid * HM_V2_TEAMS + team;
+    uint srow = (row < total) ? row : 0u;
+    uint m = srow / ff;
+    uint rr = srow - m * ff;
+    ulong wbase;
+    if (m < topk) wbase = bases[m] + (ulong)rr * (ulong)row_bytes;
+    else wbase = bases[m - topk] + (ulong)up_off + (ulong)rr * (ulong)row_bytes;
+    __global const uchar *wrow = (__global const uchar *)wbase;
+    __local float xs[512];
+    __local float red[HM_V2_WG];
+    __local uchar lw[HM_V2_TEAMS * 544];
+    __local uchar *dst = lw + team * 544;
+    float acc = 0.0f;
+    for (uint k0 = 0; k0 < k; k0 += 512u) {
+        uint tile = min(512u, k - k0);
+        uint n4 = tile >> 2;
+        for (uint i = lid; i < n4; i += HM_V2_WG) {
+            float4 v = *(__global const float4 *)(x + k0 + (i << 2));
+            xs[(i << 2) + 0] = v.x;
+            xs[(i << 2) + 1] = v.y;
+            xs[(i << 2) + 2] = v.z;
+            xs[(i << 2) + 3] = v.w;
+        }
+        uint nb = tile >> 5;
+        uint seg = nb * 34u;
+        uint n16 = seg >> 4;
+        uint rem = seg & 15u;
+        __global const uchar *src = wrow + (ulong)(k0 >> 5) * 34u;
+        for (uint c = lane; c < n16; c += HM_V2_TEAM) {
+            uint4 v = *(__global const uint4 *)(src + (c << 4));
+            *(__local uint4 *)(dst + (c << 4)) = v;
+        }
+        if (lane < rem) dst[(n16 << 4) + lane] = src[(n16 << 4) + lane];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint bt = lane; bt < nb; bt += HM_V2_TEAM)
+            acc += hm_q8_block_dot(dst + bt * 34u, xs + (bt << 5));
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float v = hm_warp_sum(red, lane, team, acc);
+    if (lane == 0 && row < total) y[row] = v;
+}
+
+// Routed down (topk experts, Q8_0) + shared expert down (Q8_0) in one launch.
+// x layout: acts[topk][ff] routed then acts[topk*ff..] shared; y layout:
+// downs[(topk+1)*n] routed first then shared.
+__kernel void hm_mtp_moe_q8_down(__global float *y, __global const float *x,
+                                 __global const ulong *bases, uint down_off,
+                                 __global const uchar *shared_w, uint shared_row_bytes,
+                                 uint ff, uint n, uint topk, uint row_bytes_down) {
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint gid = get_group_id(0);
+    uint total = (topk + 1u) * n;
+    uint row = gid * HM_V2_TEAMS + team;
+    uint srow = (row < total) ? row : 0u;
+    __global const uchar *wrow;
+    __global const float *xe;
+    if (srow < topk * n) {
+        uint e = srow / n;
+        uint rr = srow - e * n;
+        wrow = (__global const uchar *)(bases[e] + (ulong)down_off + (ulong)rr * (ulong)row_bytes_down);
+        xe = x + (ulong)e * (ulong)ff;
+    } else {
+        uint rr = srow - topk * n;
+        wrow = shared_w + (ulong)rr * (ulong)shared_row_bytes;
+        xe = x + (ulong)topk * (ulong)ff;
+    }
+    __local float xs[HM_V2_TEAMS * 512];
+    __local float red[HM_V2_WG];
+    __local uchar lw[HM_V2_TEAMS * 544];
+    __local float *xsm = xs + team * 512;
+    __local uchar *dst = lw + team * 544;
+    float acc = 0.0f;
+    for (uint k0 = 0; k0 < ff; k0 += 512u) {
+        uint tile = min(512u, ff - k0);
+        uint n4 = tile >> 2;
+        for (uint i = lane; i < n4; i += HM_V2_TEAM) {
+            float4 v = *(__global const float4 *)(xe + k0 + (i << 2));
+            xsm[(i << 2) + 0] = v.x;
+            xsm[(i << 2) + 1] = v.y;
+            xsm[(i << 2) + 2] = v.z;
+            xsm[(i << 2) + 3] = v.w;
+        }
+        uint nb = tile >> 5;
+        uint seg = nb * 34u;
+        uint n16 = seg >> 4;
+        uint rem = seg & 15u;
+        __global const uchar *src = wrow + (ulong)(k0 >> 5) * 34u;
+        for (uint c = lane; c < n16; c += HM_V2_TEAM) {
+            uint4 v = *(__global const uint4 *)(src + (c << 4));
+            *(__local uint4 *)(dst + (c << 4)) = v;
+        }
+        if (lane < rem) dst[(n16 << 4) + lane] = src[(n16 << 4) + lane];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint bt = lane; bt < nb; bt += HM_V2_TEAM)
+            acc += hm_q8_block_dot(dst + bt * 34u, xsm + (bt << 5));
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float v = hm_warp_sum(red, lane, team, acc);
+    if (lane == 0 && row < total) y[row] = v;
+}
+
+// Row-wise greedy argmax (largest value, ties -> smallest index).
+__kernel void hm_argmax_rows(__global const float *logits, __global uint *out_ids,
+                             uint n, uint rows, uint stride) {
+    uint r = get_group_id(0);
+    if (r >= rows) return;
+    uint lid = get_local_id(0);
+    uint wg = get_local_size(0);
+    __local float bv[256];
+    __local uint bi[256];
+    __global const float *x = logits + (ulong)r * (ulong)stride;
+    float bval = -3.402823466e+38f;
+    uint bidx = 0u;
+    for (uint i = lid; i < n; i += wg) {
+        float v = x[i];
+        if (v > bval || (v == bval && i < bidx)) {
+            bval = v;
+            bidx = i;
+        }
+    }
+    bv[lid] = bval;
+    bi[lid] = bidx;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = wg / 2; s > 0; s >>= 1) {
+        if (lid < s) {
+            float ov = bv[lid + s];
+            uint oi = bi[lid + s];
+            if (ov > bv[lid] || (ov == bv[lid] && oi < bi[lid])) {
+                bv[lid] = ov;
+                bi[lid] = oi;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) out_ids[r] = bi[0];
+}
+
+// dst[c*n+i] = h2[c*n+i] + e2[i] (MTP input branch merge).
+__kernel void hm_add_streams(__global float *dst, __global const float *h,
+                             __global const float *e, uint n, uint hc) {
+    uint i = get_global_id(0);
+    if (i >= n) return;
+    float ev = e[i];
+    for (uint c = 0; c < hc; c++)
+        dst[(ulong)c * n + i] = round_bf16_f32(h[(ulong)c * n + i] + ev);
+}
+
+// ---------------------------------------------------------------- DFlash2 draft (device pipeline)
+// The 5-layer block-parallel draft runs end-to-end on device (see gpu/dflash.rs):
+// per-row RMSNorm, dynamic 2-tap conv, GQA attention over a 2048-slot KV ring,
+// SwiGLU, Q8_0/BF16 multi-row GEMV (M<=8) and the target Q6_K head.
+
+static inline float hm_df_block_sum(__local float *red, uint tid, uint nthreads, float v) {
+    red[tid] = v;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = nthreads >> 1; s > 0; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float out = red[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return out;
+}
+
+// grid = [m], local = 256; out[r][i] = x[r][i] * inv_rms * w[i].
+__kernel void hm_df_rmsnorm(__global float *out, __global const float *x,
+                            __global const float *w, uint n, uint m, float eps) {
+    uint r = get_group_id(0);
+    uint tid = get_local_id(0);
+    if (r >= m) return;
+    __global const float *xr = x + (ulong)r * n;
+    __global float *orow = out + (ulong)r * n;
+    __local float red[256];
+    float ss = 0.0f;
+    for (uint i = tid; i < n; i += 256u) {
+        float v = xr[i];
+        ss += v * v;
+    }
+    float tot = hm_df_block_sum(red, tid, 256u, ss);
+    float inv = 1.0f / sqrt(tot / (float)n + eps);
+    for (uint i = tid; i < n; i += 256u) orow[i] = xr[i] * inv * w[i];
+}
+
+// Dynamic 2-tap conv: out[t][d] = (add_res ? res : 0) + sum_tap
+//   hidden[t-tap][d] * (base[(side*kk+tap)*n+d] + dyn[t][side*kk*ng+tap*ng+g]).
+__kernel void hm_df_conv(__global float *out, __global const float *res,
+                         __global const float *hidden, __global const float *dyn,
+                         __global const float *base, uint n, uint m, uint group,
+                         uint kk, uint side, uint add_res) {
+    ulong idx = get_global_id(0);
+    ulong total = (ulong)m * (ulong)n;
+    if (idx >= total) return;
+    uint t = (uint)(idx / n);
+    uint d = (uint)(idx - (ulong)t * n);
+    uint ng = n / group;
+    uint g = d / group;
+    uint row_dyn = 2u * kk * ng;
+    float s = 0.0f;
+    for (uint tap = 0; tap < kk; tap++) {
+        float val = (t >= tap) ? hidden[(ulong)(t - tap) * n + d] : 0.0f;
+        float b = base[(ulong)(side * kk + tap) * n + d];
+        float c = dyn[(ulong)t * row_dyn + side * kk * ng + tap * ng + g];
+        s += val * (b + c);
+    }
+    if (add_res) s += res[idx];
+    out[idx] = s;
+}
+
+// Draft q/k weighted RMSNorm + RoPE; k heads also write the KV ring together
+// with v.  grid = [m, nh + nkv], local = hd threads.
+__kernel void hm_df_qkv_rope(__global float *q, __global const float *k_in,
+                             __global const float *v_in,
+                             __global const float *q_norm, __global const float *k_norm,
+                             __global const float *rope_inv,
+                             __global float *k_cache, __global float *v_cache,
+                             uint nh, uint nkv, uint hd, uint m, uint pos_base,
+                             uint layer, uint win, float eps) {
+    uint r = get_group_id(0);
+    uint bh = get_group_id(1);
+    uint tid = get_local_id(0);
+    if (r >= m || tid >= hd) return;
+    uint hd2 = hd >> 1;
+    __local float red[256];
+    __local float tmp[256];
+    int is_q = (bh < nh) ? 1 : 0;
+    uint h = is_q ? bh : (bh - nh);
+    __global const float *src = is_q ? (q + ((ulong)r * nh + h) * hd)
+                                     : (k_in + ((ulong)r * nkv + h) * hd);
+    float v = src[tid];
+    float tot = hm_df_block_sum(red, tid, hd, v * v);
+    float inv = 1.0f / sqrt(tot / (float)hd + eps);
+    tmp[tid] = v * inv * (is_q ? q_norm[tid] : k_norm[tid]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < hd2) {
+        uint p = pos_base + r;
+        float a = (float)p * rope_inv[tid];
+        float s = sin(a);
+        float c = cos(a);
+        float x0 = tmp[tid];
+        float x1 = tmp[tid + hd2];
+        float y0 = x0 * c - x1 * s;
+        float y1 = x0 * s + x1 * c;
+        if (is_q) {
+            __global float *dst = q + ((ulong)r * nh + h) * hd;
+            dst[tid] = y0;
+            dst[tid + hd2] = y1;
+        } else {
+            uint slot = p % win;
+            ulong kb = ((ulong)layer * win + slot) * nkv * hd + (ulong)h * hd;
+            k_cache[kb + tid] = y0;
+            k_cache[kb + tid + hd2] = y1;
+            __global const float *vs = v_in + ((ulong)r * nkv + h) * hd;
+            v_cache[kb + tid] = vs[tid];
+            v_cache[kb + tid + hd2] = vs[tid + hd2];
+        }
+    }
+}
+
+// Causal sliding-window GQA attention.  grid = [m, nh], local = 32 (one warp);
+// lane owns hd/32 dims (4 for hd=128).  Non-causal mode reads slots 0..kv_valid.
+__kernel void hm_df_attn(__global float *out, __global const float *q,
+                         __global const float *k_cache, __global const float *v_cache,
+                         uint nh, uint nkv, uint hd, uint m, uint pos_base,
+                         uint layer, uint win, uint kv_valid, uint causal) {
+    uint r = get_group_id(0);
+    uint h = get_group_id(1);
+    uint lid = get_local_id(0);
+    if (r >= m) return;
+    uint group = nh / nkv;
+    uint kh = h / group;
+    float scale = 1.0f / sqrt((float)hd);
+    uint qpos = pos_base + r;
+    uint start = 0u;
+    uint end = kv_valid;
+    if (causal) {
+        uint max_written = pos_base + m;
+        if (max_written > win) start = (qpos + 1u > win) ? (qpos + 1u - win) : 0u;
+        end = qpos + 1u;
+    }
+    uint d0 = lid * 4u;
+    ulong qb = ((ulong)r * nh + h) * hd + d0;
+    float qv[4];
+    for (uint j = 0; j < 4u; j++) qv[j] = (d0 + j < hd) ? q[qb + j] : 0.0f;
+    __local float red[32];
+    float mx = -3.0e38f;
+    float sum = 0.0f;
+    float ov[4];
+    for (uint j = 0; j < 4u; j++) ov[j] = 0.0f;
+    for (uint p = start; p < end; p++) {
+        uint slot = p % win;
+        ulong kb = ((ulong)layer * win + slot) * nkv * hd + (ulong)kh * hd + d0;
+        float part = 0.0f;
+        for (uint j = 0; j < 4u; j++) {
+            if (d0 + j < hd) part += qv[j] * k_cache[kb + j];
+        }
+        red[lid] = part;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float dot = 0.0f;
+        for (uint i = 0; i < 32u; i++) dot += red[i];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float s = dot * scale;
+        if (s > mx) {
+            float corr = exp(mx - s);
+            sum *= corr;
+            for (uint j = 0; j < 4u; j++) ov[j] *= corr;
+            mx = s;
+        }
+        float w = exp(s - mx);
+        sum += w;
+        ulong vb = ((ulong)layer * win + slot) * nkv * hd + (ulong)kh * hd + d0;
+        for (uint j = 0; j < 4u; j++) {
+            if (d0 + j < hd) ov[j] += w * v_cache[vb + j];
+        }
+    }
+    float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    ulong ob = ((ulong)r * nh + h) * hd + d0;
+    for (uint j = 0; j < 4u; j++) {
+        if (d0 + j < hd) out[ob + j] = ov[j] * inv;
+    }
+}
+
+// act[i] = silu(gate[i]) * up[i].
+__kernel void hm_df_swiglu(__global float *act, __global const float *gate,
+                           __global const float *up, ulong total) {
+    ulong i = (ulong)get_global_id(0);
+    if (i >= total) return;
+    float g = gate[i];
+    act[i] = (g / (1.0f + exp(-g))) * up[i];
+}
+
+// Target-tap KV injection: k_in/v_in [m, nkv*hd] -> KV ring at positions
+// pos0..pos0+m-1 (k gets weighted RMSNorm + RoPE, v copied verbatim).
+// grid = [m, nkv], local = hd threads.
+__kernel void hm_df_kv_inject(__global const float *k_in, __global const float *v_in,
+                              __global const float *k_norm, __global const float *rope_inv,
+                              __global float *k_cache, __global float *v_cache,
+                              uint nkv, uint hd, uint m, uint pos0, uint layer,
+                              uint win, float eps) {
+    uint r = get_group_id(0);
+    uint h = get_group_id(1);
+    uint tid = get_local_id(0);
+    if (r >= m || tid >= hd) return;
+    uint hd2 = hd >> 1;
+    __local float red[256];
+    __local float tmp[256];
+    __global const float *src = k_in + ((ulong)r * nkv + h) * hd;
+    float v = src[tid];
+    float tot = hm_df_block_sum(red, tid, hd, v * v);
+    float inv = 1.0f / sqrt(tot / (float)hd + eps);
+    tmp[tid] = v * inv * k_norm[tid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < hd2) {
+        uint pos = pos0 + r;
+        uint slot = pos % win;
+        ulong kb = ((ulong)layer * win + slot) * nkv * hd + (ulong)h * hd;
+        float a = (float)pos * rope_inv[tid];
+        float s = sin(a);
+        float c = cos(a);
+        float x0 = tmp[tid];
+        float x1 = tmp[tid + hd2];
+        k_cache[kb + tid] = x0 * c - x1 * s;
+        k_cache[kb + tid + hd2] = x0 * s + x1 * c;
+        __global const float *vs = v_in + ((ulong)r * nkv + h) * hd;
+        v_cache[kb + tid] = vs[tid];
+        v_cache[kb + tid + hd2] = vs[tid + hd2];
+    }
+}
+
+// ---------------------------------------------------------------- DFlash multi-row GEMV (M<=8)
+#define HM_DF_MAXM 8
+#define HM_DF_TILE 1024
+#define HM_DF_TILE4 (HM_DF_TILE / 4)
+#define HM_DF_STAGE 1088
+#define HM_DF_RB 2
+#define HM_DF_HEAD_RB 2
+
+// Load the M-row x tile into local as float4 (16-byte aligned by construction).
+static inline void hm_df_load_x(__local float4 *xs, __global const float *x, uint x_stride,
+                                uint M, uint k0, uint tile, uint lid) {
+    uint n4 = tile >> 2;
+    for (int m = 0; m < HM_DF_MAXM; m++) {
+        if ((uint)m >= M) break;
+        __global const float *xm = x + (ulong)m * x_stride + k0;
+        __local float4 *xsm = xs + m * HM_DF_TILE4;
+        for (uint i = lid; i < n4; i += HM_MT_WG) {
+            xsm[i] = *(__global const float4 *)(xm + (i << 2));
+        }
+    }
+}
+
+__kernel void hm_df_gemv_q8(__global float *y, __global const float *x,
+                            __global const uchar *w, uint N, uint K,
+                            uint flags, float aux, uint M, uint x_stride, uint y_stride) {
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint gid = get_group_id(0);
+    __local float4 xs[HM_DF_MAXM * HM_DF_TILE4];
+    __local float red[HM_MT_WG];
+    __local uchar lw[HM_MT_TEAMS * HM_DF_STAGE];
+    __local uchar *dst = lw + team * HM_DF_STAGE;
+    float acc[HM_DF_RB][HM_DF_MAXM];
+    for (int r = 0; r < HM_DF_RB; r++)
+        for (int m = 0; m < HM_DF_MAXM; m++) acc[r][m] = 0.0f;
+    uint rb = (K >> 5) * 34u;
+    for (uint k0 = 0; k0 < K; k0 += HM_DF_TILE) {
+        uint tile = min((uint)HM_DF_TILE, K - k0);
+        hm_df_load_x(xs, x, x_stride, M, k0, tile, lid);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint nb = tile >> 5;
+        uint seg = nb * 34u;
+        uint n16 = seg >> 4;
+        uint rem = seg & 15u;
+        for (int r = 0; r < HM_DF_RB; r++) {
+            uint r0 = gid * (HM_MT_TEAMS * HM_DF_RB) + (uint)r * HM_MT_TEAMS;
+            if (r0 >= N) break;
+            uint row = r0 + team;
+            uint srow = (row < N) ? row : 0u;
+            __global const uchar *src = w + (ulong)srow * (ulong)rb + (ulong)(k0 >> 5) * 34u;
+            for (uint c = lane; c < n16; c += 32u) {
+                uint4 v = *(__global const uint4 *)(src + (c << 4));
+                *(__local uint4 *)(dst + (c << 4)) = v;
+            }
+            if (lane < rem) dst[(n16 << 4) + lane] = src[(n16 << 4) + lane];
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (row < N) {
+                for (int m = 0; m < HM_DF_MAXM; m++) {
+                    if ((uint)m >= M) break;
+                    __local const float *xsm = (__local const float *)(xs + m * HM_DF_TILE4);
+                    float a = 0.0f;
+                    for (uint bt = lane; bt < nb; bt += 32u)
+                        a += hm_q8_block_dot(dst + bt * 34u, xsm + (bt << 5));
+                    acc[r][m] += a;
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+    for (int r = 0; r < HM_DF_RB; r++) {
+        uint r0 = gid * (HM_MT_TEAMS * HM_DF_RB) + (uint)r * HM_MT_TEAMS;
+        if (r0 >= N) break;
+        uint row = r0 + team;
+        for (int m = 0; m < HM_DF_MAXM; m++) {
+            if ((uint)m >= M) break;
+            hm_mt_store(red, lane, team, y, (uint)m, row, N, y_stride, acc[r][m], flags, aux);
+        }
+    }
+}
+
+__kernel void hm_df_gemv_bf16(__global float *y, __global const float *x,
+                              __global const uchar *w, uint N, uint K,
+                              uint flags, float aux, uint M, uint x_stride, uint y_stride) {
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint gid = get_group_id(0);
+    __local float4 xs[HM_DF_MAXM * HM_DF_TILE4];
+    __local float red[HM_MT_WG];
+    float acc[HM_DF_RB][HM_DF_MAXM];
+    for (int r = 0; r < HM_DF_RB; r++)
+        for (int m = 0; m < HM_DF_MAXM; m++) acc[r][m] = 0.0f;
+    for (uint k0 = 0; k0 < K; k0 += HM_DF_TILE) {
+        uint tile = min((uint)HM_DF_TILE, K - k0);
+        hm_df_load_x(xs, x, x_stride, M, k0, tile, lid);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int r = 0; r < HM_DF_RB; r++) {
+            uint r0 = gid * (HM_MT_TEAMS * HM_DF_RB) + (uint)r * HM_MT_TEAMS;
+            if (r0 >= N) continue;
+            uint row = r0 + team;
+            if (row < N) {
+                __global const uint4 *wr = (__global const uint4 *)(w + (ulong)row * (ulong)K * 2u);
+                uint u_per_tile = tile >> 3;
+                uint u0 = k0 >> 3;
+                float a[HM_DF_MAXM];
+                for (int m = 0; m < HM_DF_MAXM; m++) a[m] = 0.0f;
+                for (uint ut = lane; ut < u_per_tile; ut += 32u) {
+                    uint4 v = wr[u0 + ut];
+                    float wv0 = bf16_to_f32((ushort)(v.x & 0xffffu));
+                    float wv1 = bf16_to_f32((ushort)(v.x >> 16));
+                    float wv2 = bf16_to_f32((ushort)(v.y & 0xffffu));
+                    float wv3 = bf16_to_f32((ushort)(v.y >> 16));
+                    float wv4 = bf16_to_f32((ushort)(v.z & 0xffffu));
+                    float wv5 = bf16_to_f32((ushort)(v.z >> 16));
+                    float wv6 = bf16_to_f32((ushort)(v.w & 0xffffu));
+                    float wv7 = bf16_to_f32((ushort)(v.w >> 16));
+                    for (int m = 0; m < HM_DF_MAXM; m++) {
+                        if ((uint)m >= M) break;
+                        __local const float4 *xp = xs + m * HM_DF_TILE4 + (ut << 1);
+                        float4 xa = xp[0];
+                        float4 xb = xp[1];
+                        a[m] += wv0 * xa.x;
+                        a[m] += wv1 * xa.y;
+                        a[m] += wv2 * xa.z;
+                        a[m] += wv3 * xa.w;
+                        a[m] += wv4 * xb.x;
+                        a[m] += wv5 * xb.y;
+                        a[m] += wv6 * xb.z;
+                        a[m] += wv7 * xb.w;
+                    }
+                }
+                for (int m = 0; m < HM_DF_MAXM; m++) {
+                    if ((uint)m >= M) break;
+                    acc[r][m] += a[m];
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    for (int r = 0; r < HM_DF_RB; r++) {
+        uint r0 = gid * (HM_MT_TEAMS * HM_DF_RB) + (uint)r * HM_MT_TEAMS;
+        if (r0 >= N) break;
+        uint row = r0 + team;
+        for (int m = 0; m < HM_DF_MAXM; m++) {
+            if ((uint)m >= M) break;
+            hm_mt_store(red, lane, team, y, (uint)m, row, N, y_stride, acc[r][m], flags, aux);
+        }
+    }
+}
+
+// Q6_K row block dot for up to 8 token rows sharing one weight decode.
+static inline void hm_row_q6_k_lane8_m8(__global const uchar *wrow, uint k0, uint tile,
+                                        __local const float4 *xs4,
+                                        uint lane, uint M, float *out) {
+    uint nb = tile >> 8;
+    __global const uchar *src = wrow + (ulong)(k0 >> 8) * 210u;
+    uint hf = lane >> 4;
+    uint l16 = lane & 15u;
+    uint quad = l16 >> 2;
+    uint o8 = l16 & 3u;
+    uint ql_off = 64u * hf + 32u * (quad & 1u) + 8u * o8;
+    uint qh_off = 128u + 32u * hf + 8u * o8;
+    uint qsh = 2u * quad;
+    uint nib = 4u * (quad >> 1);
+    uint sc_off = 8u * hf + (l16 >> 1);
+    uint xbase = (hf << 7) + (l16 << 3);
+    float a[HM_DF_MAXM];
+    for (int m = 0; m < HM_DF_MAXM; m++) a[m] = 0.0f;
+    for (uint bt = 0; bt < nb; bt++) {
+        __global const uchar *blk = src + (ulong)bt * 210u;
+        float d = fp16_to_f32((ushort)load_u16(blk + 208u));
+        float sc = (float)(int)(signed char)blk[192u + sc_off];
+        ulong ql64 = hm_load_u64_g(blk + ql_off);
+        ulong qh64 = hm_load_u64_g(blk + qh_off);
+        float qv[8];
+        for (uint j = 0; j < 8u; j++) {
+            uint qlv = (uint)(ql64 >> (8u * j + nib)) & 15u;
+            uint qhv = (uint)(qh64 >> (8u * j + qsh)) & 3u;
+            qv[j] = (float)((int)(qlv | (qhv << 4)) - 32);
+        }
+        uint xoff4 = (bt << 6) + (xbase >> 2);
+        for (int m = 0; m < HM_DF_MAXM; m++) {
+            if ((uint)m >= M) break;
+            __local const float4 *xb4 = xs4 + (uint)m * HM_DF_TILE4 + xoff4;
+            float4 v0 = xb4[0];
+            float4 v1 = xb4[1];
+            float s = 0.0f;
+            s += qv[0] * v0.x;
+            s += qv[1] * v0.y;
+            s += qv[2] * v0.z;
+            s += qv[3] * v0.w;
+            s += qv[4] * v1.x;
+            s += qv[5] * v1.y;
+            s += qv[6] * v1.z;
+            s += qv[7] * v1.w;
+            a[m] += d * sc * s;
+        }
+    }
+    for (int m = 0; m < HM_DF_MAXM; m++) {
+        if ((uint)m < M) out[m] = a[m];
+    }
+}
+
+// DFlash draft head: 2 rows per team (16 per WG), reading x directly from
+// global (hot in L1/L2) and pairing the two rows per team so one x load feeds
+// both weight rows. This drops the 32 KiB local x tile and its barriers.
+__kernel void hm_gemv_q6_k_m8(__global float *y, __global const float *x,
+                              __global const uchar *w, uint N, uint K,
+                              uint flags, float aux, uint M, uint x_stride, uint y_stride) {
+    uint lid = get_local_id(0);
+    uint team = lid >> 5;
+    uint lane = lid & 31;
+    uint gid = get_group_id(0);
+    __local float red[HM_MT_WG];
+    float acc[HM_DF_HEAD_RB][HM_DF_MAXM];
+    for (int r = 0; r < HM_DF_HEAD_RB; r++)
+        for (int m = 0; m < HM_DF_MAXM; m++) acc[r][m] = 0.0f;
+    uint rb = (K >> 8) * 210u;
+    for (uint k0 = 0; k0 < K; k0 += HM_DF_TILE) {
+        uint tile = min((uint)HM_DF_TILE, K - k0);
+        for (int r = 0; r < HM_DF_HEAD_RB; r += 2) {
+            uint r0a = gid * (HM_MT_TEAMS * HM_DF_HEAD_RB) + (uint)r * HM_MT_TEAMS;
+            uint r0b = r0a + HM_MT_TEAMS;
+            uint rowA = r0a + team;
+            uint rowB = r0b + team;
+            uint vA = rowA < N;
+            uint vB = rowB < N;
+            if (!vA && !vB) continue;
+            __global const uchar *wA = w + (ulong)(vA ? rowA : 0u) * (ulong)rb;
+            __global const uchar *wB = w + (ulong)(vB ? rowB : 0u) * (ulong)rb;
+            float tA[HM_DF_MAXM];
+            float tB[HM_DF_MAXM];
+            for (int m = 0; m < (int)M; m++) {
+                tA[m] = 0.0f;
+                tB[m] = 0.0f;
+            }
+            hm_row2_q6_k_gx_add(wA, wB, vA, vB, k0, tile, x, x_stride, lane, M, tA, tB);
+            for (int m = 0; m < (int)M; m++) {
+                if (vA) acc[r][m] += tA[m];
+                if (vB) acc[r + 1][m] += tB[m];
+            }
+        }
+    }
+    for (int r = 0; r < HM_DF_HEAD_RB; r++) {
+        uint r0 = gid * (HM_MT_TEAMS * HM_DF_HEAD_RB) + (uint)r * HM_MT_TEAMS;
+        if (r0 >= N) break;
+        uint row = r0 + team;
+        for (int m = 0; m < HM_DF_MAXM; m++) {
+            if ((uint)m >= M) break;
+            hm_mt_store(red, lane, team, y, (uint)m, row, N, y_stride, acc[r][m], flags, aux);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- QSA quantized KV cache
+// int8 mode (mode=1): K and V stored as int8 codes with one fp16 scale per 64
+// values per cell per KV head (like STRATA's kv_q8.hpp layout).
+// K8V4 mode (mode=2): K as int8; V rotated by the orthonormal 256-point FWHT
+// and quantised into 4-bit blocks of 32 values (fp16 scale + 16 nibble bytes),
+// the attention output is rotated back with the same self-inverse transform.
+static inline ushort hm_f32_to_f16(float f) {
+    union { float f; uint u; } uu;
+    uu.f = f;
+    uint bits = uu.u;
+    uint sign = (bits >> 16) & 0x8000u;
+    int exp = (int)((bits >> 23) & 0xffu);
+    uint mant = bits & 0x007fffffu;
+    if (exp == 0xff) return (ushort)(sign | 0x7c00u | (mant ? 0x0200u : 0u));
+    int e = exp - 127 + 15;
+    if (e >= 31) return (ushort)(sign | 0x7c00u);
+    if (e <= 0) {
+        if (e < -10) return (ushort)sign;
+        uint m = mant | 0x00800000u;
+        uint shift = (uint)(14 - e);
+        uint hb2 = m >> shift;
+        uint rem = m & ((1u << shift) - 1u);
+        uint halfway = 1u << (shift - 1u);
+        if (rem > halfway || (rem == halfway && (hb2 & 1u))) hb2 += 1u;
+        return (ushort)(sign | hb2);
+    }
+    uint hb = ((uint)e << 10) | (mant >> 13);
+    uint rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hb & 1u))) hb += 1u;
+    return (ushort)(sign | hb);
+}
+
+// grid = [nkv], local = 256; hd multiple of 64 and <= 256 (mode 2 needs 256).
+__kernel void hm_qsa_kv_quant(__global const float *kf, __global const float *vf,
+                              __global char *k_q, __global ushort *k_s,
+                              __global uchar *v_q, __global ushort *v_s,
+                              uint nkv, uint hd, uint pos, uint mode) {
+    uint kv = get_group_id(0);
+    uint tid = get_local_id(0);
+    __local float sg[256];
+    __local uchar lcode[256];
+    __local float bscale[8];
+    uint ngrp = hd >> 6;
+    // ---- K: int8 codes + fp16 scale per 64 values ----
+    __global const float *kr = kf + (ulong)kv * hd;
+    ulong cell = (ulong)pos * nkv + kv;
+    __global char *krow = k_q + cell * hd;
+    __global ushort *kss = k_s + cell * ngrp;
+    sg[tid] = (tid < hd) ? fabs(kr[tid]) : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint off = 32u; off > 0u; off >>= 1) {
+        if ((tid & 63u) < off && tid < hd) sg[tid] = fmax(sg[tid], sg[tid + off]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid < hd && (tid & 63u) == 0u) {
+        float d = sg[tid] > 0.0f ? sg[tid] / 127.0f : 0.0f;
+        kss[tid >> 6] = hm_f32_to_f16(d);
+        bscale[tid >> 6] = d;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < hd) {
+        float d = bscale[tid >> 6];
+        int q = 0;
+        if (d > 0.0f) {
+            q = (int)round(kr[tid] / d);
+            q = q > 127 ? 127 : (q < -127 ? -127 : q);
+        }
+        krow[tid] = (char)q;
+    }
+    // ---- V ----
+    __global const float *vr = vf + (ulong)kv * hd;
+    if (mode == 1u) {
+        __global char *vrow = (__global char *)v_q + cell * hd;
+        __global ushort *vss = v_s + cell * ngrp;
+        sg[tid] = (tid < hd) ? fabs(vr[tid]) : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint off = 32u; off > 0u; off >>= 1) {
+            if ((tid & 63u) < off && tid < hd) sg[tid] = fmax(sg[tid], sg[tid + off]);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (tid < hd && (tid & 63u) == 0u) {
+            float d = sg[tid] > 0.0f ? sg[tid] / 127.0f : 0.0f;
+            vss[tid >> 6] = hm_f32_to_f16(d);
+            bscale[tid >> 6] = d;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (tid < hd) {
+            float d = bscale[tid >> 6];
+            int q = 0;
+            if (d > 0.0f) {
+                q = (int)round(vr[tid] / d);
+                q = q > 127 ? 127 : (q < -127 ? -127 : q);
+            }
+            vrow[tid] = (char)q;
+        }
+    } else {
+        // FWHT256 of the V row, then q4_0-style blocks of 32.
+        sg[tid] = (tid < hd) ? vr[tid] : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint len = 1u; len < 256u; len <<= 1) {
+            if (tid < 128u) {
+                uint blk = tid / len;
+                uint j = tid - blk * len;
+                uint i0 = (blk * len << 1) + j;
+                uint i1 = i0 + len;
+                float a = sg[i0];
+                float b = sg[i1];
+                sg[i0] = a + b;
+                sg[i1] = a - b;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (tid < 256u) sg[tid] *= 0.0625f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint nblk = hd >> 5;
+        if (tid < nblk) {
+            uint b0 = tid * 32u;
+            float amax = 0.0f;
+            for (uint j = 0; j < 32u; j++) amax = fmax(amax, fabs(sg[b0 + j]));
+            float d = amax / 8.0f;
+            bscale[tid] = d;
+            __global uchar *blk = v_q + (cell * nblk + tid) * 18u;
+            ushort dh = hm_f32_to_f16(d);
+            blk[0] = (uchar)(dh & 0xffu);
+            blk[1] = (uchar)(dh >> 8);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (tid < hd) {
+            float d = bscale[tid >> 5];
+            int q = 0;
+            if (d > 0.0f) {
+                q = (int)round(sg[tid] / d);
+                q = q > 7 ? 7 : (q < -8 ? -8 : q);
+            }
+            lcode[tid] = (uchar)(q + 8);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (tid < hd && (tid & 31u) < 16u) {
+            uint b = tid >> 5;
+            uint j = tid & 31u;
+            uchar lo = lcode[b * 32u + j] & 15u;
+            uchar hi = lcode[b * 32u + j + 16u] & 15u;
+            __global uchar *blk = v_q + (cell * nblk + b) * 18u;
+            blk[2u + j] = (uchar)(lo | (hi << 4));
+        }
+    }
+}
+
+// QSA attention over the quantized KV cache (see hm_qsa_kv_quant).
+__kernel void hm_qsa_attn_v2_q8(__global float *attn, __global float *logits_buf,
+                                __global const float *qn, __global const float *q_full,
+                                __global const char *k_q, __global const ushort *k_s,
+                                __global const uchar *v_q, __global const ushort *v_s,
+                                __global const uint *ids, uint use_ids,
+                                uint n_kv, uint n_sel, uint nkv, uint hd, uint group,
+                                uint lstride, float scale, uint mode) {
+    uint h = get_group_id(0);
+    uint tid = get_local_id(0);
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint nwarps = get_local_size(0) >> 5;
+    uint kv = h / group;
+    __global const float *qh = qn + (ulong)h * (ulong)hd;
+    __global float *lg = logits_buf + (ulong)h * (ulong)lstride;
+    __local float lb[HM_QSA_ATTN_WG];
+    __local float ov[256];
+    uint ngrp = hd >> 6;
+    uint nblk = hd >> 5;
+    uint niter = (n_sel + nwarps - 1u) / nwarps;
+    for (uint it = 0; it < niter; it++) {
+        uint t = it * nwarps + warp;
+        float acc = 0.0f;
+        if (t < n_sel) {
+            uint id = use_ids ? ids[t] : t;
+            ulong cell = (ulong)id * nkv + kv;
+            __global const char *kr = k_q + cell * hd;
+            __global const ushort *ksr = k_s + cell * ngrp;
+            for (uint d0 = lane << 2; d0 < hd; d0 += 128u) {
+                float sc = fp16_to_f32((ushort)ksr[d0 >> 6]);
+                float4 qv = *(__global const float4 *)(qh + d0);
+                float k0 = (float)kr[d0];
+                float k1 = (float)kr[d0 + 1u];
+                float k2 = (float)kr[d0 + 2u];
+                float k3 = (float)kr[d0 + 3u];
+                acc += (qv.x * k0 + qv.y * k1 + qv.z * k2 + qv.w * k3) * sc;
+            }
+        }
+        float s = hm_warp_sum(lb, lane, warp, acc);
+        if (lane == 0u && t < n_sel) lg[t] = s * scale;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+    float mx = -3.402823466e+38f;
+    for (uint t = tid; t < n_sel; t += HM_QSA_ATTN_WG) mx = max(mx, lg[t]);
+    lb[tid] = mx;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+        if (tid < s) lb[tid] = max(lb[tid], lb[tid + s]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float mxv = lb[0];
+    float part = 0.0f;
+    for (uint t = tid; t < n_sel; t += HM_QSA_ATTN_WG) {
+        float e = exp(lg[t] - mxv);
+        lg[t] = e;
+        part += e;
+    }
+    lb[tid] = part;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+        if (tid < s) lb[tid] += lb[tid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = 1.0f / lb[0];
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+    float acc = 0.0f;
+    if (tid < hd) {
+        for (uint t = 0; t < n_sel; t++) {
+            uint id = use_ids ? ids[t] : t;
+            ulong cell = (ulong)id * nkv + kv;
+            float w = lg[t] * inv;
+            if (mode == 1u) {
+                __global const char *vr = (__global const char *)v_q + cell * hd;
+                float sc = fp16_to_f32((ushort)v_s[cell * ngrp + (tid >> 6)]);
+                acc += w * (float)vr[tid] * sc;
+            } else {
+                __global const uchar *blk = v_q + (cell * nblk + (tid >> 5)) * 18u;
+                float d = fp16_to_f32((ushort)(blk[0] | ((ushort)blk[1] << 8)));
+                uint j = tid & 31u;
+                uchar bb = blk[2u + (j & 15u)];
+                uchar nib = (j < 16u) ? (bb & 15u) : (bb >> 4);
+                acc += w * (((float)nib - 8.0f) * d);
+            }
+        }
+    }
+    if (mode == 2u) {
+        ov[tid] = acc;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint len = 1u; len < 256u; len <<= 1) {
+            if (tid < 128u) {
+                uint blk = tid / len;
+                uint j = tid - blk * len;
+                uint i0 = (blk * len << 1) + j;
+                uint i1 = i0 + len;
+                float a = ov[i0];
+                float b = ov[i1];
+                ov[i0] = a + b;
+                ov[i1] = a - b;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        acc = ov[tid] * 0.0625f;
+    }
+    __global const float *gate = q_full + (ulong)h * 2u * (ulong)hd + hd;
+    if (tid < hd) attn[(ulong)h * (ulong)hd + tid] = round_bf16_f32(acc * sigmoid_f(gate[tid]));
 }

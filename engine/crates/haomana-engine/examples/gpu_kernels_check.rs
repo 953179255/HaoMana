@@ -48,6 +48,7 @@ fn main() {
         ("blk.0.ffn_down_exps.weight", Some((5 * 2048, 2048)), "Q4_K expert 128->2048"),
         ("blk.0.attn_qkv.weight", None, "Q5_K 2048->8192"),
         ("blk.0.hc_attn_up.weight", None, "Q6_K 256->8192"),
+        ("output.weight", Some((0, 256)), "Q6_K 2048->256"),
         ("blk.0.ffn_gate_exps.weight", Some((3 * 512, 512)), "IQ4_XS expert 2048->512"),
         ("blk.3.indexer.q_proj.weight", None, "BF16 2048->512"),
     ];

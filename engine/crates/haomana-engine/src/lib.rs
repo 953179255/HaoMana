@@ -16,6 +16,21 @@ pub mod vram;
 
 pub use cpu::{Model, Session};
 
+/// Rayon's default global pool uses all logical CPUs; on SMT machines the
+/// memory-bound CPU expert path measured faster with physical-core threads
+/// (5700X3D: 16 logical -> 8 threads, ~6% decode gain). Honour an explicit
+/// RAYON_NUM_THREADS override.
+pub fn init_default_thread_pool() {
+    if std::env::var_os("RAYON_NUM_THREADS").is_some() {
+        return;
+    }
+    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let threads = if logical >= 8 { logical / 2 } else { logical };
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .build_global();
+}
+
 use haomana_gguf::{Gguf, GgufError, MetaValue};
 
 /// Qwen4-35B-A3B geometry, taken from GGUF metadata.

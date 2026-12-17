@@ -79,6 +79,10 @@ impl Rng {
     }
 }
 
+thread_local! {
+    static SAMPLE_IDX: RefCell<Vec<usize>> = RefCell::new(Vec::new());
+}
+
 fn sample(logits: &[f32], temp: f32, rng: &mut Rng) -> u32 {
     if temp <= 0.0 {
         return logits
@@ -88,35 +92,48 @@ fn sample(logits: &[f32], temp: f32, rng: &mut Rng) -> u32 {
             .map(|(i, _)| i as u32)
             .unwrap_or(0);
     }
-    // engine defaults: top_k 20, top_p 0.95
-    let mut idx: Vec<usize> = (0..logits.len()).collect();
-    idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
-    idx.truncate(20);
-    let mx = logits[idx[0]];
-    let mut probs: Vec<f32> = idx.iter().map(|&i| ((logits[i] - mx) / temp).exp()).collect();
-    let sum: f32 = probs.iter().sum();
-    for p in probs.iter_mut() {
-        *p /= sum;
-    }
-    let mut cut = probs.len();
-    let mut cum = 0f32;
-    for (j, &p) in probs.iter().enumerate() {
-        cum += p;
-        if cum >= 0.95 {
-            cut = j + 1;
-            break;
+    // engine defaults: top_k 20, top_p 0.95. Partial selection of the top 20
+    // instead of sorting all 248320 logits (full sort cost ~28 ms/token).
+    const TOP_K: usize = 20;
+    let n = logits.len();
+    let k = TOP_K.min(n);
+    SAMPLE_IDX.with(|cell| {
+        let mut idx = cell.borrow_mut();
+        idx.clear();
+        idx.extend(0..n);
+        let cmp = |a: &usize, b: &usize| {
+            logits[*b].partial_cmp(&logits[*a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(b))
+        };
+        if k < n {
+            idx.select_nth_unstable_by(k - 1, cmp);
         }
-    }
-    probs.truncate(cut);
-    let total: f32 = probs.iter().sum();
-    let mut r = rng.f32() * total;
-    for (j, &p) in probs.iter().enumerate() {
-        r -= p;
-        if r <= 0.0 {
-            return idx[j] as u32;
+        idx[..k].sort_unstable_by(cmp);
+        let mx = logits[idx[0]];
+        let mut probs: Vec<f32> = idx[..k].iter().map(|&i| ((logits[i] - mx) / temp).exp()).collect();
+        let sum: f32 = probs.iter().sum();
+        for p in probs.iter_mut() {
+            *p /= sum;
         }
-    }
-    idx[probs.len() - 1] as u32
+        let mut cut = probs.len();
+        let mut cum = 0f32;
+        for (j, &p) in probs.iter().enumerate() {
+            cum += p;
+            if cum >= 0.95 {
+                cut = j + 1;
+                break;
+            }
+        }
+        probs.truncate(cut);
+        let total: f32 = probs.iter().sum();
+        let mut r = rng.f32() * total;
+        for (j, &p) in probs.iter().enumerate() {
+            r -= p;
+            if r <= 0.0 {
+                return idx[j] as u32;
+            }
+        }
+        idx[probs.len() - 1] as u32
+    })
 }
 
 fn content_text(v: &Value) -> String {
@@ -171,6 +188,22 @@ fn emit(v: Value) {
     let _ = out.flush();
 }
 
+fn emit_delta_bytes(backend: &Backend, produced: &[u32], emitted: &mut usize) {
+    let full = backend.decode_bytes(produced);
+    if full.len() > *emitted {
+        let tail = &full[*emitted..];
+        let valid = match std::str::from_utf8(tail) {
+            Ok(s) => s.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        if valid > 0 {
+            let delta = std::str::from_utf8(&tail[..valid]).unwrap();
+            emit(serde_json::json!({"type": "content_delta", "text": delta}));
+            *emitted += valid;
+        }
+    }
+}
+
 enum Backend {
     Cpu(Model),
     #[cfg(windows)]
@@ -185,11 +218,50 @@ impl Backend {
             Backend::Gpu(g) => g.forward_token(s, tok),
         }
     }
+    /// Forward a prompt suffix; the GPU backend processes it in batched
+    /// prefill chunks and returns the logits of the last token.
+    fn forward_many(&self, s: &mut Session, toks: &[i32]) -> Result<Vec<f32>, String> {
+        match self {
+            Backend::Cpu(m) => {
+                let mut logits = Vec::new();
+                for &t in toks {
+                    logits = m.forward_token(s, t)?;
+                }
+                Ok(logits)
+            }
+            #[cfg(windows)]
+            Backend::Gpu(g) => g.prefill_tokens(s, toks),
+        }
+    }
     fn new_session(&self) -> Session {
         match self {
             Backend::Cpu(m) => Session::new(m),
             #[cfg(windows)]
             Backend::Gpu(g) => Session::new(&g.model),
+        }
+    }
+    fn mtp_loaded(&self) -> bool {
+        match self {
+            Backend::Cpu(_) => false,
+            #[cfg(windows)]
+            Backend::Gpu(g) => g.mtp_loaded(),
+        }
+    }
+    fn spec_begin(&self, s: &Session) -> Result<(), String> {
+        match self {
+            Backend::Cpu(_) => Err("spec unavailable".into()),
+            #[cfg(windows)]
+            Backend::Gpu(g) => g.spec_begin(s),
+        }
+    }
+    fn spec_step(&self, s: &mut Session, pending: i32) -> Result<(Vec<i32>, i32), String> {
+        match self {
+            Backend::Cpu(_) => Err("spec unavailable".into()),
+            #[cfg(windows)]
+            Backend::Gpu(g) => {
+                let out = g.spec_step(s, pending)?;
+                Ok((out.emitted, out.next_token))
+            }
         }
     }
     fn tokenize(&self, text: &str) -> Vec<u32> {
@@ -271,21 +343,22 @@ impl Engine {
         }
         let sess = cached.as_mut().unwrap();
         let mut logits = Vec::new();
-        for (i, &id) in ids[reuse..].iter().enumerate() {
-            if self.abort_epoch.load(Ordering::SeqCst) != start_epoch {
-                emit(serde_json::json!({"type": "aborted"}));
-                return;
-            }
-            match self.backend.forward(sess, id) {
-                Ok(l) => logits = l,
-                Err(e) => {
-                    eprintln!("[native] prefill error: {e}");
-                    *cached = None;
-                    emit(serde_json::json!({"type": "final", "finish_reason": "error"}));
-                    return;
+        if self.abort_epoch.load(Ordering::SeqCst) != start_epoch {
+            emit(serde_json::json!({"type": "aborted"}));
+            return;
+        }
+        if reuse + 1 <= ids.len() {
+            let suffix = &ids[reuse..];
+            if !suffix.is_empty() {
+                match self.backend.forward_many(sess, suffix) {
+                    Ok(l) => logits = l,
+                    Err(e) => {
+                        eprintln!("[native] prefill error: {e}");
+                        *cached = None;
+                        emit(serde_json::json!({"type": "final", "finish_reason": "error"}));
+                        return;
+                    }
                 }
-            }
-            if reuse + i == ids.len() - 1 {
                 eprintln!(
                     "[native] prompt {} tokens (reused {reuse}, prefilled {}) {:.2}s pos={}",
                     ids.len(),
@@ -299,47 +372,77 @@ impl Engine {
         let mut produced: Vec<u32> = Vec::new();
         let mut emitted = 0usize; // bytes of the append-only decode stream already emitted
         let mut finish = "length";
-        for step in 0..max_tokens {
-            if self.abort_epoch.load(Ordering::SeqCst) != start_epoch {
-                emit(serde_json::json!({"type": "aborted"}));
-                return;
+        let mut spec_ok = temp <= 0.0 && !logits.is_empty() && self.backend.mtp_loaded();
+        if spec_ok {
+            if let Err(e) = self.backend.spec_begin(sess) {
+                eprintln!("[native] spec_begin unavailable: {e}");
+                spec_ok = false;
             }
-            let id = sample(&logits, temp, &mut rng);
-            if self.backend.is_eos(id) {
-                finish = "stop";
-                break;
-            }
-            produced.push(id);
-            let full = self.backend.decode_bytes(&produced);
-            if full.len() > emitted {
-                let tail = &full[emitted..];
-                // Emit only complete UTF-8; a multi-byte character split over
-                // tokens stays buffered until its bytes are complete.
-                let valid = match std::str::from_utf8(tail) {
-                    Ok(s) => s.len(),
-                    Err(e) => e.valid_up_to(),
-                };
-                if valid > 0 {
-                    let delta = std::str::from_utf8(&tail[..valid]).unwrap();
-                    emit(serde_json::json!({"type": "content_delta", "text": delta}));
-                    emitted += valid;
+        }
+        if spec_ok {
+            let mut pending = sample(&logits, temp, &mut rng);
+            'spec: while produced.len() < max_tokens {
+                if self.abort_epoch.load(Ordering::SeqCst) != start_epoch {
+                    emit(serde_json::json!({"type": "aborted"}));
+                    return;
                 }
+                let out = match self.backend.spec_step(sess, pending as i32) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        eprintln!("[native] spec decode error: {e}");
+                        *cached = None;
+                        finish = "error";
+                        break;
+                    }
+                };
+                for &tok in out.0.iter() {
+                    let id = tok as u32;
+                    if self.backend.is_eos(id) {
+                        finish = "stop";
+                        break 'spec;
+                    }
+                    produced.push(id);
+                    emit_delta_bytes(&self.backend, &produced, &mut emitted);
+                    if produced.len() >= max_tokens {
+                        finish = "length";
+                        break 'spec;
+                    }
+                    if self.abort_epoch.load(Ordering::SeqCst) != start_epoch {
+                        emit(serde_json::json!({"type": "aborted"}));
+                        return;
+                    }
+                }
+                pending = out.1 as u32;
             }
-            if step + 1 == max_tokens {
-                finish = "length";
-                break;
-            }
-            if self.abort_epoch.load(Ordering::SeqCst) != start_epoch {
-                emit(serde_json::json!({"type": "aborted"}));
-                return;
-            }
-            match self.backend.forward(sess, id as i32) {
-                Ok(l) => logits = l,
-                Err(e) => {
-                    eprintln!("[native] decode error: {e}");
-                    *cached = None;
-                    finish = "error";
+        } else {
+            for step in 0..max_tokens {
+                if self.abort_epoch.load(Ordering::SeqCst) != start_epoch {
+                    emit(serde_json::json!({"type": "aborted"}));
+                    return;
+                }
+                let id = sample(&logits, temp, &mut rng);
+                if self.backend.is_eos(id) {
+                    finish = "stop";
                     break;
+                }
+                produced.push(id);
+                emit_delta_bytes(&self.backend, &produced, &mut emitted);
+                if step + 1 == max_tokens {
+                    finish = "length";
+                    break;
+                }
+                if self.abort_epoch.load(Ordering::SeqCst) != start_epoch {
+                    emit(serde_json::json!({"type": "aborted"}));
+                    return;
+                }
+                match self.backend.forward(sess, id as i32) {
+                    Ok(l) => logits = l,
+                    Err(e) => {
+                        eprintln!("[native] decode error: {e}");
+                        *cached = None;
+                        finish = "error";
+                        break;
+                    }
                 }
             }
         }
@@ -367,6 +470,8 @@ fn main() {
     let mut loop_mode = false;
     let mut jsonl = false;
     let mut gpu_flag = false;
+    let mut mtp_flag = false;
+    let mut mtp_dir_arg: Option<String> = None;
     let mut max_seq: Option<usize> = None;
     let mut i = 0;
     while i < argv.len() {
@@ -391,7 +496,14 @@ fn main() {
             "--chat-stream-jsonl-loop" => loop_mode = true,
             "--chat-stream-jsonl" => jsonl = true,
             "--gpu" => gpu_flag = true,
-            "--mtp" | "--stream" | "--no-stream" => {}
+            "--mtp" => mtp_flag = true,
+            "--mtp-dir" => {
+                let v = next_val(&mut i);
+                if !v.is_empty() {
+                    mtp_dir_arg = Some(v);
+                }
+            }
+            "--stream" | "--no-stream" => {}
             "-s" | "--max-seq" => {
                 if let Ok(v) = next_val(&mut i).trim().parse::<usize>() {
                     max_seq = Some(v);
@@ -424,12 +536,32 @@ fn main() {
         if want_gpu { "gpu" } else { "cpu" }
     );
     let t0 = Instant::now();
+    // The server always passes the legacy `--mtp` flag, so in the native worker
+    // MTP stays opt-in through HAOMANA_MTP=1 / HAOMANA_MTP_DIR (or --mtp-dir)
+    // until speculative decode is enabled by default.
+    let _ = mtp_flag;
+    let mtp_dir = if let Some(d) = mtp_dir_arg {
+        Some(PathBuf::from(d))
+    } else {
+        haomana_engine::gpu::resolve_mtp_dir(&trunk, false)
+    };
     let backend = if want_gpu {
         #[cfg(windows)]
         {
             let ctx = max_seq.unwrap_or(8192);
             eprintln!("[native] gpu ctx={ctx}");
-            match haomana_engine::gpu::GpuModel::load_with_ctx(&trunk, ple.as_deref(), ctx) {
+            let loaded = if let Some(dir) = mtp_dir.as_ref() {
+                match haomana_engine::gpu::GpuModel::load_with_mtp(&trunk, ple.as_deref(), ctx, Some(dir), None) {
+                    Ok(g) => Ok(g),
+                    Err(e) => {
+                        eprintln!("[native] mtp load failed ({e}); falling back to plain decode");
+                        haomana_engine::gpu::GpuModel::load_with_ctx(&trunk, ple.as_deref(), ctx)
+                    }
+                }
+            } else {
+                haomana_engine::gpu::GpuModel::load_with_ctx(&trunk, ple.as_deref(), ctx)
+            };
+            match loaded {
                 Ok(g) => Backend::Gpu(g),
                 Err(e) => {
                     eprintln!("[native] gpu load failed: {e}");

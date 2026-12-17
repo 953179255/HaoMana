@@ -67,16 +67,50 @@ pub const KERNEL_NAMES: &[&str] = &[
     // P1.2 batch / fused kernels
     "hm_gemv_batch",
     "hm_moe_gu_routed_v2",
+    "hm_moe_gu_uses_v2",
+    "hm_moe_down_uses_v2",
+    "hm_moe_gu_uses_v3",
+    "hm_moe_down_uses_v3",
+    "hm_moe_act_uses_mt",
+    "hm_moe_combine_uses_mt",
+    "hm_moe_gu_grouped_iq4",
+    "hm_moe_down_grouped_q4k",
     "hm_moe_down_routed_v2",
     "hm_moe_act_all",
     "hm_moe_combine_v2",
     "hm_gr_norm_w",
+    "hm_gr_norm_w_mt",
     "hm_gr_up_mix",
     "hm_gdn_conv_gate",
     "hm_gdn_step2",
     "hm_gdn_step3",
     "hm_gdn_step3_gen",
     "hm_qsa_norm_rope_m",
+    "hm_qsa_attn_v2",
+    "hm_qsa_attn_v2_mt",
+    // prefill multi-token GEMV / GR up-mix
+    "hm_gemv_bf16_mt",
+    "hm_gemv_q8_0_mt",
+    "hm_gemv_q5_k_mt",
+    "hm_gr_up_mix_mt",
+    // MTP draft layer + greedy argmax
+    "hm_gemv_q6_k_mt",
+    "hm_mtp_moe_q8_gu",
+    "hm_mtp_moe_q8_down",
+    "hm_argmax_rows",
+    "hm_add_streams",
+    // DFlash2 draft device pipeline + multi-row GEMV (M<=8)
+    "hm_qsa_kv_quant",
+    "hm_qsa_attn_v2_q8",
+    "hm_df_rmsnorm",
+    "hm_df_conv",
+    "hm_df_qkv_rope",
+    "hm_df_attn",
+    "hm_df_swiglu",
+    "hm_df_kv_inject",
+    "hm_df_gemv_q8",
+    "hm_df_gemv_bf16",
+    "hm_gemv_q6_k_m8",
 ];
 
 #[cfg(windows)]
@@ -89,6 +123,17 @@ mod imp {
 
     /// Offline-compiled native binary (Xe2 / bmg_g21), see kernels/build_kernels.bat.
     const KERNELS_BIN: &[u8] = include_bytes!("../../../kernels/prebuilt/haomana_bmg.bin");
+    /// SYCL/ESIMD XMX (DPAS) GEMM module, see kernels/build_xmx.bat.
+    const XMX_BIN: &[u8] = include_bytes!("../../../kernels/prebuilt/haomana_xmx_bmg.bin");
+    /// Kernel names inside XMX_BIN (SYCL AOT mangled typeinfo names).
+    const XMX_KERNEL_NAMES: &[(&str, &str)] = &[
+        ("_ZTSN5hmxmx11HmGemmQ8XmxE", "xmx_q8"),
+        ("_ZTSN5hmxmx12HmGemmQ8Xmx4E", "xmx_q8_m32"),
+        ("_ZTSN5hmxmx12HmGemmQ5KXmxE", "xmx_q5k"),
+        ("_ZTSN5hmxmx13HmGemmQ5KXmx4E", "xmx_q5k_m32"),
+        ("_ZTSN5hmxmx13HmMoeGuIq4XmxE", "xmx_moe_gu"),
+        ("_ZTSN5hmxmx15HmMoeDownQ4KXmxE", "xmx_moe_down"),
+    ];
 
     pub type ZeResult = u32;
     const ZE_SUCCESS: ZeResult = 0;
@@ -119,6 +164,15 @@ mod imp {
         pub flags: u32,
         pub mode: u32,
         pub priority: u32,
+    }
+    /// `ze_command_queue_group_properties_t` (Level Zero 1.x ABI).
+    #[repr(C)]
+    pub struct ZeCommandQueueGroupProperties {
+        pub stype: u32,
+        pub p_next: *mut c_void,
+        pub flags: u32,
+        pub max_memory_fill_pattern_size: usize,
+        pub num_queues: u32,
     }
     #[repr(C)]
     pub struct ZeDeviceMemAllocDesc {
@@ -193,6 +247,8 @@ mod imp {
     type FnDeviceGetProps = unsafe extern "system" fn(*mut c_void, *mut ZeDeviceProperties) -> ZeResult;
     type FnDeviceGetMemProps =
         unsafe extern "system" fn(*mut c_void, *mut u32, *mut ZeDeviceMemoryProperties) -> ZeResult;
+    type FnDeviceGetQueueGroups =
+        unsafe extern "system" fn(*mut c_void, *mut u32, *mut ZeCommandQueueGroupProperties) -> ZeResult;
     #[repr(C)]
     pub struct ZeDeviceMemoryProperties {
         pub stype: u32,
@@ -245,6 +301,7 @@ mod imp {
         device_get: FnDeviceGet,
         device_get_props: FnDeviceGetProps,
         device_get_mem_props: FnDeviceGetMemProps,
+        device_get_queue_groups: FnDeviceGetQueueGroups,
         context_create: FnContextCreate,
         cmdlist_create_immediate: FnCmdListCreateImmediate,
         append_mem_copy: FnAppendMemCopy,
@@ -298,8 +355,12 @@ mod imp {
         device: *mut c_void,
         ctx: *mut c_void,
         cmd: *mut c_void,
+        /// Immediate command list on the copy-only queue group (falls back to `cmd`).
+        copy_cmd: *mut c_void,
         module: *mut c_void,
         kernels: HashMap<&'static str, *mut c_void>,
+        _xmx_modules: Vec<*mut c_void>,
+        xmx_kernels: HashMap<&'static str, *mut c_void>,
         ts_slot: Mutex<u64>,
         info: DeviceInfo,
         props: ZeDeviceProperties,
@@ -323,6 +384,7 @@ mod imp {
                     device_get: sym(lib, b"zeDeviceGet\0")?,
                     device_get_props: sym(lib, b"zeDeviceGetProperties\0")?,
                     device_get_mem_props: sym(lib, b"zeDeviceGetMemoryProperties\0")?,
+                    device_get_queue_groups: sym(lib, b"zeDeviceGetCommandQueueGroupProperties\0")?,
                     context_create: sym(lib, b"zeContextCreate\0")?,
                     cmdlist_create_immediate: sym(lib, b"zeCommandListCreateImmediate\0")?,
                     append_mem_copy: sym(lib, b"zeCommandListAppendMemoryCopy\0")?,
@@ -399,6 +461,47 @@ mod imp {
                     "zeCommandListCreateImmediate",
                 )?;
 
+                // Dedicated copy-engine queue (queue group with COPY but not
+                // COMPUTE): staging H2D copies on the compute queue block the
+                // kernels behind them and close the L0 batch. Best effort: on
+                // devices without a copy-only group this stays the compute list.
+                let mut copy_cmd: *mut c_void = cmd;
+                {
+                    let mut nqg = 0u32;
+                    if (f.device_get_queue_groups)(device, &mut nqg, std::ptr::null_mut()) == ZE_SUCCESS && nqg > 0 {
+                        let mut qgs: Vec<ZeCommandQueueGroupProperties> = (0..nqg)
+                            .map(|_| unsafe { std::mem::zeroed() })
+                            .collect();
+                        for q in qgs.iter_mut() {
+                            q.stype = 0x6; // ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES
+                        }
+                        if (f.device_get_queue_groups)(device, &mut nqg, qgs.as_mut_ptr()) == ZE_SUCCESS {
+                            for (i, q) in qgs.iter().enumerate() {
+                                let is_copy = (q.flags & 2) != 0; // COPY
+                                let is_compute = (q.flags & 1) != 0; // COMPUTE
+                                if is_copy && !is_compute && q.num_queues > 0 {
+                                    let cq = ZeCommandQueueDesc {
+                                        stype: STYPE_COMMAND_QUEUE_DESC,
+                                        p_next: std::ptr::null(),
+                                        ordinal: i as u32,
+                                        index: 0,
+                                        flags: 0,
+                                        mode: 1, // ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS
+                                        priority: 0,
+                                    };
+                                    let mut ccmd: *mut c_void = std::ptr::null_mut();
+                                    if (f.cmdlist_create_immediate)(ctx, device, &cq, &mut ccmd) == ZE_SUCCESS
+                                        && !ccmd.is_null()
+                                    {
+                                        copy_cmd = ccmd;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Load the AOT native module (ocloc output) with all kernels.
                 let mdesc = ZeModuleDesc {
                     stype: STYPE_MODULE_DESC,
@@ -450,6 +553,65 @@ mod imp {
                     kernels.insert(name, kernel);
                 }
 
+                // Second module: SYCL/ESIMD XMX GEMM kernels (loaded best-effort;
+                // an unsupported driver just leaves the XMX path unavailable).
+                let mut xmx_kernels: HashMap<&'static str, *mut c_void> = HashMap::new();
+                let mut xmx_modules: Vec<*mut c_void> = Vec::new();
+                {
+                    // Container format: u32 count, then per ELF: u64 length + bytes.
+                    let mut p = 0usize;
+                    let count = if XMX_BIN.len() >= 4 {
+                        u32::from_le_bytes(XMX_BIN[0..4].try_into().unwrap()) as usize
+                    } else {
+                        0
+                    };
+                    p += 4;
+                    for _ in 0..count {
+                        if p + 8 > XMX_BIN.len() {
+                            break;
+                        }
+                        let len = u64::from_le_bytes(XMX_BIN[p..p + 8].try_into().unwrap()) as usize;
+                        p += 8;
+                        if p + len > XMX_BIN.len() {
+                            break;
+                        }
+                        let blob = &XMX_BIN[p..p + len];
+                        p += len;
+                        let xmdesc = ZeModuleDesc {
+                            stype: STYPE_MODULE_DESC,
+                            p_next: std::ptr::null(),
+                            format: MODULE_FORMAT_NATIVE,
+                            input_size: blob.len(),
+                            input_module: blob.as_ptr(),
+                            build_flags: b"\0".as_ptr(),
+                            constants: std::ptr::null(),
+                        };
+                        let mut xlog: *mut c_void = std::ptr::null_mut();
+                        let mut xmx_module: *mut c_void = std::ptr::null_mut();
+                        let xr = (f.module_create)(ctx, device, &xmdesc, &mut xmx_module, &mut xlog);
+                        if xr == ZE_SUCCESS {
+                            xmx_modules.push(xmx_module);
+                            for &(rawname, alias) in XMX_KERNEL_NAMES {
+                                let mut cname = rawname.as_bytes().to_vec();
+                                cname.push(0);
+                                let kdesc = ZeKernelDesc {
+                                    stype: STYPE_KERNEL_DESC,
+                                    p_next: std::ptr::null(),
+                                    flags: 0,
+                                    kernel_name: cname.as_ptr(),
+                                };
+                                let mut kernel: *mut c_void = std::ptr::null_mut();
+                                if (f.kernel_create)(xmx_module, &kdesc, &mut kernel) == ZE_SUCCESS {
+                                    let _ = (f.kernel_set_group_size)(kernel, 1, 1, 1);
+                                    xmx_kernels.insert(alias, kernel);
+                                }
+                            }
+                        } else if !xlog.is_null() {
+                            (f.log_destroy)(xlog);
+                        }
+                    }
+                }
+
                 let mut ts_ptr: *mut c_void = std::ptr::null_mut();
                 let hdesc = ZeHostMemAllocDesc {
                     stype: STYPE_HOST_MEM_ALLOC_DESC,
@@ -475,8 +637,11 @@ mod imp {
                     device,
                     ctx,
                     cmd,
+                    copy_cmd,
                     module,
                     kernels,
+                    _xmx_modules: xmx_modules,
+                    xmx_kernels,
                     ts_slot: Mutex::new(ts_ptr as u64),
                     info,
                     props,
@@ -585,6 +750,7 @@ mod imp {
                 let kernel = *self
                     .kernels
                     .get(name)
+                    .or_else(|| self.xmx_kernels.get(name))
                     .ok_or_else(|| KernelError::Backend(format!("unknown kernel {name}")))?;
                 check(
                     unsafe { (self.f.kernel_set_group_size)(kernel, local_x, 1, 1) },
@@ -600,6 +766,7 @@ mod imp {
             let kernel = *self
                 .kernels
                 .get(name)
+                .or_else(|| self.xmx_kernels.get(name))
                 .ok_or_else(|| KernelError::Backend(format!("unknown kernel {name}")))?;
             for (i, &arg) in args.iter().enumerate() {
                 let r = unsafe {
@@ -675,6 +842,73 @@ mod imp {
             )
         }
 
+        /// Device-to-device copy on the immediate command list (state snapshots).
+        pub fn copy_d2d_async(&self, dst_device: u64, src_device: u64, bytes: usize) -> Result<()> {
+            check(
+                unsafe {
+                    (self.f.append_mem_copy)(
+                        self.cmd,
+                        dst_device as *mut c_void,
+                        src_device as *const c_void,
+                        bytes,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                },
+                "zeCommandListAppendMemoryCopy(d2d)",
+            )
+        }
+
+        /// H2D copy on the dedicated copy-engine queue (falls back to the
+        /// compute queue when the device has no copy-only queue group). The
+        /// caller must `copyq_sync()` before the destination is consumed.
+        pub fn copy_h2d_async_copyq(&self, dst_device: u64, src_host: *const u8, bytes: usize) -> Result<()> {
+            check(
+                unsafe {
+                    (self.f.append_mem_copy)(
+                        self.copy_cmd,
+                        dst_device as *mut c_void,
+                        src_host as *const c_void,
+                        bytes,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                },
+                "zeCommandListAppendMemoryCopy(h2d copyq)",
+            )
+        }
+
+        pub fn copy_d2h_async_copyq(&self, dst_host: *mut u8, src_device: u64, bytes: usize) -> Result<()> {
+            check(
+                unsafe {
+                    (self.f.append_mem_copy)(
+                        self.copy_cmd,
+                        dst_host as *mut c_void,
+                        src_device as *const c_void,
+                        bytes,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                },
+                "zeCommandListAppendMemoryCopy(d2h copyq)",
+            )
+        }
+
+        /// Wait for all copies appended to the copy-engine queue.
+        pub fn copyq_sync(&self) -> Result<()> {
+            if self.copy_cmd == self.cmd {
+                return Ok(());
+            }
+            check(unsafe { (self.f.host_sync)(self.copy_cmd, u64::MAX) }, "zeCommandListHostSynchronize(copyq)")
+        }
+
+        pub fn has_copy_queue(&self) -> bool {
+            self.copy_cmd != self.cmd
+        }
+
         pub fn launch_gemv_async(&self, y: u64, x: u64, w: u64, n: u32, k: u32) -> Result<()> {
             self.launch(
                 "haomana_gemv_bf16",
@@ -703,6 +937,9 @@ mod imp {
                 }
                 if !self.module.is_null() {
                     (self.f.module_destroy)(self.module);
+                }
+                if !self.copy_cmd.is_null() && self.copy_cmd != self.cmd {
+                    (self.f.cmdlist_destroy)(self.copy_cmd);
                 }
                 if !self.cmd.is_null() {
                     (self.f.cmdlist_destroy)(self.cmd);
@@ -808,6 +1045,21 @@ impl L0Backend {
     }
     pub fn copy_d2h_async(&self, _dst: *mut u8, _src: u64, _bytes: usize) -> Result<()> {
         Err(KernelError::Unsupported("Level Zero"))
+    }
+    pub fn copy_d2d_async(&self, _dst: u64, _src: u64, _bytes: usize) -> Result<()> {
+        Err(KernelError::Unsupported("Level Zero"))
+    }
+    pub fn copy_h2d_async_copyq(&self, _dst: u64, _src: *const u8, _bytes: usize) -> Result<()> {
+        Err(KernelError::Unsupported("Level Zero"))
+    }
+    pub fn copy_d2h_async_copyq(&self, _dst: *mut u8, _src: u64, _bytes: usize) -> Result<()> {
+        Err(KernelError::Unsupported("Level Zero"))
+    }
+    pub fn copyq_sync(&self) -> Result<()> {
+        Ok(())
+    }
+    pub fn has_copy_queue(&self) -> bool {
+        false
     }
     pub fn sync_inner(&self) -> Result<()> {
         Err(KernelError::Unsupported("Level Zero"))
