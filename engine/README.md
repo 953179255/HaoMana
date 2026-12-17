@@ -834,38 +834,60 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
   - 剖析（16t cold，带 prof 开销）：`verify-prof` total 66.4 ms（prelude 1.1 / layers 61.8 / tail sync 3.3）；`moe-prof` sync≈20–29 ms、host route+resolve+upload+launch+combine≈5.7 ms、CPU miss（`cpu-prof-mt`：gu 21.7+acts 1.56+dn 10.2+sum 0.82≈34.3 ms/轮，热缓存约 20–30 ms）；`dflash-prof` 7.9 ms（head≈3 + layers 4.9 + sel 0.8）。新瓶颈：verify GPU dense+router 等待（~20–29 ms）、CPU miss（gu/dn 为主）、以及 draft/verify 每轮固定同步。
 - **正确性/验证**：lib 3/3 PASS；`gpu_kernels_check` PASS；`mt_check` Q6_K mt-vs-v2 `max_abs=0`、argmax/gr_up_mix PASS；DFlash 多次运行同配置一致（40 token 两次均 17/34、72.0% 命中）。注意：head XMX 重编码（Q6_K→int8 Q8 packed）与缓存/批处理变化在近并列 token 上可能改变贪心文本（`HAOMANA_XMX_HEAD=0` 可关闭 head 打包），属既有数值漂移同类；未 commit/push。
 
-## P0–P2 第一轮（2026-12-17 第十二轮，离线实现 + 离线编译，GPU 待验证）
+## P0–P2 第一轮（2026-12-17/18 第十二轮：离线实现 → GPU 复验）
 
 - 交接文档：`docs/交接-P0-P2实施记录-2026-12-17.md`；差距诊断：`docs/诊断-与Aila-Strata差距分析-2026-12-17.md`。
-- 上一轮（同日晚些时候、用户游戏占用 GPU，未加载模型）已落地的改动见交接文档 §1：
+- 上一轮（同日晚些时候、用户游戏占用 GPU，未加载模型）落地的改动见交接文档 §1：
   `hm_qsa_attn_v2_mt`（预填充批量注意力）、多 token 内核 `HM_MT_MAXM=8`（Q8_0/BF16/Q5_K mt 与 router）、
   XMX 多行瓦片稠密 `xmx_q8_m32`/`xmx_q5k_m32`、L0 独立拷贝队列（`copyq_sync`/`has_copy_queue`）、
-  主机 pinned 专家池后台预载（`HAOMANA_HOST_POOL_MB` 默认 4096）。开关：`HAOMANA_QSA_ATTN_MT=0`、
+  主机 pinned 专家池后台预载（`HAOMANA_HOST_POOL_MB`）。开关：`HAOMANA_QSA_ATTN_MT=0`、
   `HAOMANA_QSA_ATTN_OLD=1`、`HAOMANA_HOST_POOL_MB=0`、`HAOMANA_XMX=0`（默认）。
-- 本轮（仍无 GPU 可用，只做代码、离线编译与 CPU 数值模拟）新增：
-  - **QSA 预填充注意力 V 累加并行化（`hm_qsa_attn_v2_mt`，`haomana.cl`）**：原实现由每个线程负责 1 个
-    head dim、串行循环 256 个 key 累加 `o_run`（单条 FMA 依赖链）；现改为每个 warp 维护一组
-    float4 累加器（hd=128/256 快速路径，每 lane 2 个 float4 = 8 维），8 个 warp 按 key 分片并行读
-    V（float4 合并访存），块级 `rescale` 同样乘到各 warp 部分和，全部块结束后经 `__local` 归约
-    合并；同时 score 阶段的 q 在每个 work-item 开头只读一次进寄存器（原实现每个 key 重读一遍 q）。
-    通用 hd（非 128 倍数或 >256）保持原路径。`qsa_attn_check` 的 mt 用例改为 m=5、pos0=300
-    （覆盖两个 256-key 在线 softmax 块与 rescale 路径）。
-  - **MoE 路由专家 XMX DPAS grouped GEMM（`xmx_gemm.cpp` + `gpu.rs`）**：新增
-    `HmMoeGuIq4Xmx`（`xmx_moe_gu`，gate/up IQ4_XS）与 `HmMoeDownQ4KXmx`（`xmx_moe_down`，down Q4_K）。
-    每个 work-item（local size 1）算 8 个 token × 16 个输出行，K 按 16 步进：IQ4_XS 用寄存器内
-    16 项 KVALUES 表 `iselect` 查表反量化成 bf16，Q4_K 用 `dl*nibble-ml` 线性公式，权重反量化后
-    由 DPAS 在 8 行 token 间共享；job 表扩展到 8 token/槽（`moe_use` 缓冲按 `max_uses*8` 分配）。
-    仅当 `m>4 && HAOMANA_XMX_MOE=1` 且专家类型为 IQ4_XS/Q4_K、n/ff 均为 256 倍数时启用
-    （verify 与默认路径不变）；**默认关闭、opt-in**，不占额外显存（直接读原始量化权重）。
-    CPU 模拟（Python 复现 kernel 的 16-k 取块与 bf16 DPAS 累加）：反量化与 `dequant.rs` 参考仅差
-    bf16 舍入，kernel 累加 vs bf16-x/bf16-w 参考 diff=0，vs f32 参考 rel_l2 IQ4_XS 1.25e-3 /
-    Q4_K 1.85e-3（与稠密 XMX 同量级）。
-  - `haomana-kernels-l0` 的 `XMX_KERNEL_NAMES` 增加两个新内核名；`build.bat` release 全量构建
-    与 `cargo test -p haomana-engine --lib` 3/3 PASS；`build_kernels.bat`、`build_xmx.bat` 成功
-    （`xmx_ze_info.yaml` 含 `HmMoeGuIq4Xmx` 9 参数 / `HmMoeDownQ4KXmx` 8 参数，均 `has_dpas: true`）。
-- **仍待 GPU 验证**（交接文档 §3 全部 + 本轮）：内核级 `gpu_kernels_check`/`mt_check`/
-  `qsa_attn_check`/`batch_check`；端到端对拍与 prefill 基准（`HAOMANA_XMX_MOE=1` A/B）；
-  copy 队列/主机池日志与收益；服务三套验收。未 commit/push。
+- 离线新增并已上 GPU 验证：
+  - **QSA 预填充注意力 V 累加并行化（`hm_qsa_attn_v2_mt`，`haomana.cl`）**：原实现每线程负责 1 个
+    head dim、串行循环 256 个 key 累加 `o_run`；现改为每 warp 一组 float4 累加器（hd=128/256 快路径，
+    每 lane 2×float4），8 个 warp 按 key 分片并行读 V，块级 `rescale` 同样乘到各 warp 部分和，全部块
+    结束后经 `__local` 8×256 归约；score 阶段 q 在每个 work-item 开头只读一次进寄存器。通用 hd 保持
+    原路径。`qsa_attn_check` mt 用例改 m=5、pos0=300（两个 256-key 在线 softmax 块 + rescale）：
+    GPU 实测 vs CPU `max_abs=9.537e-7, max_rel=9.537e-4`（bf16 舍入级）；`qsa_attn_check` 其余用例
+    PASS。
+- **GPU 复验结果（2026-12-18 00:xx，B570，budget 6500）**：
+  - 内核级：`gpu_kernels_check` 全 PASS（6 格式 v1/v2，max_abs ≤1.4e-6）；`mt_check` 全通过
+    （Q5_K mt vs v2 max_abs=4.77e-7，其余 0~6e-7，Q6_K head 1.79e-7，argmax/GR up-mix 一致）；
+    `qsa_attn_check` PASS；`batch_check` PASS；`gpu_batch_check` single max_diff=1.43e-6。
+  - 设备/拷贝队列：B570 确认拿到独立 COPY-only 队列（新增启动日志
+    `[gpu] copy queue: dedicated COPY-only queue`）。
+  - 端到端普通贪心 30 token（`--tokens 9419 --max-new 30 --greedy`）：默认（主机池默认已改回 0）与
+    `HAOMANA_HOST_POOL_MB=4096` 输出逐 token 一致；`HAOMANA_QSA_ATTN_MT=0` 在 530-token prompt
+    上生成 8 token 与默认一致；`HAOMANA_XMX=1` 输出也一致（预填充 5.88s vs 6.52s，快约 10%，
+    但专家槽 2816→1824、命中 85.8%→79.4%）。
+  - 预填充 530-token 重复文本（66×"Explain briefly why the sky is blue."，`--max-new 8 --greedy`，
+    默认）：**6.52s / 12 ms/tok ≈81.3 tok/s**（`HAOMANA_QSA_ATTN_MT=0`：6.91s，即批量注意力本轮约
+    -5.6%；与之前 594t 7.33s/81.1 tok/s 同水平；本 prompt 更短且无池预载干扰）。
+  - 解码：冷启动 30 token 平均 42–46 ms/tok（hit 75.9%）；160 token 热态解码 **24.9–29.3 ms/tok**
+    （命中 87.2%）；`HAOMANA_CPU_EXPERT=0` 30 token 37.7 ms/tok。
+  - MTP vs 普通贪心（30 token，`CPU_EXPERT=0`、无主机池）：前 16 token 完全一致，第 17 个 token
+    plain→3037 ("button") vs MTP→2100 ("target")。导出分歧位置 logits：3037=17.15132 vs
+    2100=17.13186，**间隔仅 0.0195**（占 top1 约 0.1%），属交接文档预期的近并列漂移（mt 多 token
+    核 vs v2 单 token 核的 bf16/f32 舍入差），不是 token 逻辑错误。MTP 实测 51 ms/tok（20 轮/30 token，
+    AL≈1.5，冷缓存），当前仍慢于普通解码。
+  - 服务三套验收（`smoke_api` / `test_crash_recovery` / `test_session --rounds 20`，`HAOMANA_SERVER_BIN`
+    → `haomana-server.exe`，`HAOMANA_GPU=1`，无主机池）：**全部 PASS**。smoke warm TTFT 326–332 ms
+    （旧记录 612 ms）、流式 gap 中位 22–24 ms；crash：杀引擎后 2071 ms 结束流并报错，下一请求
+    4043 ms 内自动重启引擎答"收到"；session 20 轮（40 条历史）不崩，TTFT 354–389 ms，取消 608 ms
+    停止，取消后仍常驻。
+- **负结果（已回退/关闭默认，保留开关供实验）**：
+  - **主机 pinned 专家池默认 4096 MiB（后台预载）**：短/中会话净负。同配置 160 token：
+    默认池 vs `HAOMANA_HOST_POOL_MB=0`：解码 39.8 vs 29.3 ms/tok（tok 1–10：100.9 vs 51.9 ms；
+    tok 131–160 稳态 25.8 vs 24.9 ms），命中率/未命中完全一致（87.19%），加载 4.12 vs 2.95s，
+    4 GiB pinned 拷贝期间 staging 抢内存带宽（stage_ms 9.26 vs 2.04），30 token 时预载仅完成
+    1526/2520 就因退出停止。**已把 `HAOMANA_HOST_POOL_MB` 默认改回 0**（opt-in 仍可用）。
+  - **MoE 路由专家 XMX DPAS grouped GEMM（自研 per-column dequant 版）**：独立 GPU 校验通过
+    （`xmx_moe_check` 临时示例 gu/down rel_l2≈2e-3，与 bf16 舍入一致），但吞吐完全不达标：
+    K=256/ff=256 单 job gu 0.280 ms/down 0.094 ms → 外推到真实 2048 维度每 job 约 18 ms，
+    真实 prefill 启用即触发 TDR/device lost（`stage admitted expert ... 0x70000003`，约 2s 超时）。
+    已移除该实验内核与 `HAOMANA_XMX_MOE` 开关，不改默认路径。结论：MoE DPAS 必须做 SLM 协作
+    反量化瓦片（参考 Aila `GroupedGemmBf16Xe2SlmKernel`）而不是每 work-item 串行解包，需另立专项。
+- 已 commit（本地，未 push）。
 
 ## 已知限制 / 下一步
 
@@ -887,8 +909,7 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
 - 环境变量：`HAOMANA_GPU=1` 启用 GPU 后端；`HAOMANA_MTP=1`（或 `HAOMANA_MTP_DIR=<dir>`）启用 MTP 投机解码（`gpu_gen --mtp` 亦可；`HAOMANA_MTP_DRAFTS=1..3` 默认 1；`HAOMANA_MTP=0` 关闭）；`HAOMANA_CACHE_ADMIT`（默认 1，旧 heat 准入阈值）、`HAOMANA_CACHE_ADMIT_MAX`（默认 128，每 token 准入预算）；`HAOMANA_CACHE_LFU`（默认 1，按层 LFU 缓存）、`HAOMANA_CACHE_MARGIN`（默认 1）、`HAOMANA_CACHE_DECAY_EVERY`（默认 64）、`HAOMANA_CACHE_LRU=1` 全局 LRU（默认关闭，旧策略）；`HAOMANA_PREFAULT_EXPERTS`（默认 1，加载时预触专家 mmap 页）、`HAOMANA_HOST_POOL_ALL`（默认 0，加载全量匿名专家镜像，需大内存）、`HAOMANA_HOST_POOL_RESERVE_MB`（默认 4096）；`HAOMANA_STAGE_PUMP=1` 暂存泵（默认关闭）；`HAOMANA_PREFILL_BATCH=N`（1..64，默认 64）预填充批大小，`=1` 回退逐 token；`HAOMANA_VERIFY_PROF=1` verify 分段计时（`HAOMANA_SEG_LAYERS=1` 逐层 seg 诊断）；`HAOMANA_STAGE_DIRECT=1` 专家暂存回退直接 mmap→VRAM（默认走 pinned 缓冲，`HAOMANA_STAGE_PINNED` 旧开关不再生效）；`HAOMANA_MOE_LEGACY=1` 合并 MoE 回退逐 token；`HAOMANA_MOE_PROF=1` / `HAOMANA_MOE_GPU_PROF=1` 合并 MoE 分段诊断；`RAYON_NUM_THREADS` 覆盖默认物理核线程池（本机默认 8）；`HAOMANA_TRACE=1` 逐层打印 hidden 校验；
   `HAOMANA_PROFILE=1` 分阶段计时（会插入同步）；`HAOMANA_SEG=1` 设备时间戳分段统计；
   `HAOMANA_QSA_ATTN_OLD=1` 回到旧 64 线程 QSA attention 内核（默认用 256 线程块并行 `hm_qsa_attn_v2`）；
-  `HAOMANA_HOST_POOL_MB` 主机 pinned 专家热池大小（MiB，默认 4096 后台线程预载；`=0` 关闭，回退预触页 mmap）；
-  `HAOMANA_XMX_MOE=1` 预填充 chunk（m>4）的 MoE 路由专家走 XMX DPAS grouped GEMM（默认关闭，opt-in）；
+  `HAOMANA_HOST_POOL_MB` 主机 pinned 专家热池大小（MiB，**默认 0**——2026-12-18 实测默认 4096 会因后台预载抢带宽拖慢早期解码，已改回 opt-in；设为 4096/8192 可启用后台预载）；
   `HAOMANA_QSA_ATTN_MT=0` 关闭预填充批量注意力（回退逐 token）；`HAOMANA_QSA_ATTN_OLD=1` 同前；
   `HAOMANA_DFLASH_DIR` / `HAOMANA_DFLASH=1` 启用 DFlash2 块并行草稿（`gpu_gen --dflash <dir>` 亦可），`HAOMANA_DFLASH_BLOCK`（2..8，默认 3）、`HAOMANA_DFLASH_QUANT=bf16`（默认 q8_0）、`HAOMANA_DFLASH_NONCAUSAL=1`、`HAOMANA_DFLASH_DEBUG=1`、`HAOMANA_DFLASH_PROF=1`；`HAOMANA_VERIFY_ADMIT_ALL=1` 恢复 verify 全行专家准入（默认仅 anchor 行准入）；`HAOMANA_XMX=1` 启用 Q8/Q5_K/Q6_K(head) 稠密 DPAS（opt-in，dense 显存相应增加）；`HAOMANA_KV_QUANT=int8|k8v4` 启用 QSA KV 量化（默认 f32）；`HAOMANA_GPU_MISS_SLOTS=N`（默认 0）实验性把 miss 专家卸载到 GPU 临时槽；`HAOMANA_XMX_HEAD=0` 关闭 Q6_K head 的 XMX 打包（默认开启，仅打包 output.weight 并释放原始副本）；`HAOMANA_DFLASH_ADAPTIVE=0` 关闭自适应 verify 窗口（默认开启），`HAOMANA_DFLASH_CONF_GAP`（默认 1.0）设定保留后续草稿所需的目标 head top1-top2 logit 间隔；`HAOMANA_CACHE_POOL`（默认 25，0 关闭）LFU 共享溢出池百分比；`HAOMANA_QKV_CTX`（默认 min(max_ctx,2048)）QSA KV/raw 初始容量，超出时惰性增长并释放缓存池尾块；
   `HAOMANA_NO_WARMUP=1` 跳过启动预热前向；`HAOMANA_IDX_TOPK=N` 覆盖 indexer `top_k`

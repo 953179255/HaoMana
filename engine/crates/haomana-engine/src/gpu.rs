@@ -1084,6 +1084,10 @@ impl GpuModel {
             t0.elapsed().as_secs_f32(),
             be.memory_properties().iter().map(|(n, b)| format!("{n}={:.2}GiB", *b as f64 / 1073741824.0)).collect::<Vec<_>>()
         );
+        eprintln!(
+            "[gpu] copy queue: {}",
+            if be.has_copy_queue() { "dedicated COPY-only queue" } else { "none (fallback to compute queue)" }
+        );
 
         let mut dense_bytes = 0usize;
         let mut layers = Vec::with_capacity(cfg.n_layer);
@@ -1455,11 +1459,15 @@ impl GpuModel {
         // faster than a dedicated pinned pool (36 ms vs 37-50 ms/token); pinned
         // remains available via HAOMANA_HOST_POOL_MB=8192.
         // Background preload: the pinned hot pool is filled by a worker thread
-        // after load, so startup is not blocked (default 4 GiB; set 0 to disable).
+        // after load, so startup is not blocked (set 0 to disable).
+        // 2026-12-17 GPU recheck: default 4096 slowed early decode (first 10
+        // tokens 100.9 vs 51.9 ms, steady ~25.8 vs 24.9 ms at 160 tokens) with
+        // identical hit rate because the 4 GiB copy competed with staging;
+        // keep opt-in only.
         let host_pool_mb = std::env::var("HAOMANA_HOST_POOL_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(4096);
+            .unwrap_or(0);
         let mut host_pool: u64 = 0;
         let mut host_pool_pinned_slots = 0usize;
         let mut host_pool_anon: u64 = 0;
@@ -1810,9 +1818,7 @@ impl GpuModel {
             .alloc_host_pinned(PREFILL_MAX_BATCH * n * 4)
             .map_err(|e| format!("alloc pinned_partial_mt: {e}"))?;
         let max_uses = PREFILL_MAX_BATCH * topk;
-        // 8 token slots per job: the scalar grouped kernels use the first 4
-        // slots, the XMX MoE kernels (HAOMANA_XMX_MOE=1) pack up to 8.
-        let ptr_entries = max_uses * 8;
+        let ptr_entries = max_uses * 4;
         let ptr_bytes = ptr_entries * 8;
         let base_bytes = max_uses * 8;
         let job_meta_bytes = max_uses * 4;
@@ -5334,21 +5340,10 @@ impl GpuModel {
         }
 
         // 4b. Expert-major job tables: group hit uses by expert base and pack
-        // up to 4 tokens per job (scalar grouped kernels) or 8 tokens per job
-        // (XMX DPAS grouped kernels, HAOMANA_XMX_MOE=1 prefill chunks) so one
-        // weight decode serves all of them.
+        // up to 4 tokens per job so one weight decode serves all of them.
         let topk_cfg = topk;
         let max_uses = PREFILL_MAX_BATCH * topk_cfg;
-        let xmx_moe = m > 4
-            && std::env::var_os("HAOMANA_XMX_MOE").map_or(false, |v| v != "0")
-            && info.gate_ty == 23
-            && info.up_ty == 23
-            && info.down_ty == 12
-            && info.gate_rb == info.up_rb
-            && n % 256 == 0
-            && ff % 256 == 0;
-        let job_slots = if xmx_moe { 8usize } else { 4usize };
-        let ptr_entries = max_uses * 8;
+        let ptr_entries = max_uses * 4;
         let ptr_bytes = ptr_entries * 8;
         let mut meta_host: Vec<u32> = vec![0; m];
         let mut by_base: std::collections::HashMap<u64, Vec<(usize, usize)>> =
@@ -5368,10 +5363,10 @@ impl GpuModel {
         let mut job_xa: Vec<u64> = Vec::new();
         let mut job_yd: Vec<u64> = Vec::new();
         for (base, entries) in by_base.into_iter() {
-            for chunk in entries.chunks(job_slots) {
+            for chunk in entries.chunks(4) {
                 job_base.push(base);
                 job_m.push(chunk.len() as u32);
-                for mslot in 0..job_slots {
+                for mslot in 0..4usize {
                     let (b, i) = if mslot < chunk.len() { chunk[mslot] } else { chunk[0] };
                     job_x.push(wsbs[b].mixed);
                     job_yg.push(wsbs[b].gu + (i * ff) as u64 * 4);
@@ -5382,8 +5377,8 @@ impl GpuModel {
             }
         }
         let n_jobs = job_base.len();
-        if n_jobs * job_slots > max_uses * 8 {
-            return Err(format!("moe jobs {n_jobs} x {job_slots} > {}", max_uses * 8));
+        if n_jobs > max_uses {
+            return Err(format!("moe jobs {n_jobs} > {max_uses}"));
         }
         {
             let arrs: [&Vec<u64>; 5] = [&job_x, &job_yg, &job_yu, &job_xa, &job_yd];
@@ -5396,11 +5391,7 @@ impl GpuModel {
                 }
                 if n_jobs > 0 {
                     self.be
-                        .copy_h2d_async(
-                            self.moe_use_dev[a],
-                            dst as *const u8,
-                            n_jobs * job_slots * 8,
-                        )
+                        .copy_h2d_async(self.moe_use_dev[a], dst as *const u8, n_jobs * 4 * 8)
                         .map_err(|e| format!("mt copy job ptrs {a}: {e}"))?;
                 }
             }
@@ -5435,45 +5426,24 @@ impl GpuModel {
 
         // 5. routed gate/up: one job launch per unique-expert token group
         if n_jobs > 0 {
-            if xmx_moe {
-                self.be
-                    .launch_wg(
-                        "xmx_moe_gu",
-                        &[
-                            KernelArg::Ptr(self.moe_use_dev[0]),
-                            KernelArg::Ptr(self.moe_use_dev[1]),
-                            KernelArg::Ptr(self.moe_use_dev[2]),
-                            KernelArg::Ptr(self.moe_use_dev[5]),
-                            KernelArg::Ptr(self.moe_use_dev[6]),
-                            KernelArg::I32(n as i32),
-                            KernelArg::I32(ff as i32),
-                            KernelArg::I32(info.gate_bytes as i32),
-                            KernelArg::I32(info.gate_rb as i32),
-                        ],
-                        [((2 * ff).div_ceil(16) * n_jobs) as u32, 1, 1],
-                        1,
-                    )
-                    .map_err(|e| format!("mt xmx_moe_gu: {e}"))?;
-            } else {
-                self.be
-                    .launch_wg(
-                        "hm_moe_gu_grouped_iq4",
-                        &[
-                            KernelArg::Ptr(self.moe_use_dev[0]),
-                            KernelArg::Ptr(self.moe_use_dev[5]),
-                            KernelArg::Ptr(self.moe_use_dev[1]),
-                            KernelArg::Ptr(self.moe_use_dev[2]),
-                            KernelArg::Ptr(self.moe_use_dev[6]),
-                            KernelArg::U32(n as u32),
-                            KernelArg::U32(ff as u32),
-                            KernelArg::U32(info.gate_bytes as u32),
-                            KernelArg::U32((info.gate_bytes / ff) as u32),
-                        ],
-                        [((2 * ff).div_ceil(32)) as u32, n_jobs as u32, 1],
-                        256,
-                    )
-                    .map_err(|e| format!("mt hm_moe_gu_grouped_iq4: {e}"))?;
-            }
+            self.be
+                .launch_wg(
+                    "hm_moe_gu_grouped_iq4",
+                    &[
+                        KernelArg::Ptr(self.moe_use_dev[0]),
+                        KernelArg::Ptr(self.moe_use_dev[5]),
+                        KernelArg::Ptr(self.moe_use_dev[1]),
+                        KernelArg::Ptr(self.moe_use_dev[2]),
+                        KernelArg::Ptr(self.moe_use_dev[6]),
+                        KernelArg::U32(n as u32),
+                        KernelArg::U32(ff as u32),
+                        KernelArg::U32(info.gate_bytes as u32),
+                        KernelArg::U32((info.gate_bytes / ff) as u32),
+                    ],
+                    [((2 * ff).div_ceil(32)) as u32, n_jobs as u32, 1],
+                    256,
+                )
+                .map_err(|e| format!("mt hm_moe_gu_grouped_iq4: {e}"))?;
             self.bar()?;
         }
         // 6. routed + shared act and shared gate for all tokens (one launch)
@@ -5502,43 +5472,23 @@ impl GpuModel {
         self.bar()?;
         // 7. routed down: grouped Q4_K jobs + shared down batched GEMV
         if n_jobs > 0 {
-            if xmx_moe {
-                self.be
-                    .launch_wg(
-                        "xmx_moe_down",
-                        &[
-                            KernelArg::Ptr(self.moe_use_dev[3]),
-                            KernelArg::Ptr(self.moe_use_dev[4]),
-                            KernelArg::Ptr(self.moe_use_dev[5]),
-                            KernelArg::Ptr(self.moe_use_dev[6]),
-                            KernelArg::I32(ff as i32),
-                            KernelArg::I32(n as i32),
-                            KernelArg::I32((info.gate_bytes + info.up_bytes) as i32),
-                            KernelArg::I32(info.down_rb as i32),
-                        ],
-                        [(n.div_ceil(16) * n_jobs) as u32, 1, 1],
-                        1,
-                    )
-                    .map_err(|e| format!("mt xmx_moe_down: {e}"))?;
-            } else {
-                self.be
-                    .launch_wg(
-                        "hm_moe_down_grouped_q4k",
-                        &[
-                            KernelArg::Ptr(self.moe_use_dev[3]),
-                            KernelArg::Ptr(self.moe_use_dev[4]),
-                            KernelArg::Ptr(self.moe_use_dev[5]),
-                            KernelArg::Ptr(self.moe_use_dev[6]),
-                            KernelArg::U32((info.gate_bytes + info.up_bytes) as u32),
-                            KernelArg::U32(ff as u32),
-                            KernelArg::U32(n as u32),
-                            KernelArg::U32((info.down_bytes / n) as u32),
-                        ],
-                        [n.div_ceil(32) as u32, n_jobs as u32, 1],
-                        256,
-                    )
-                    .map_err(|e| format!("mt hm_moe_down_grouped_q4k: {e}"))?;
-            }
+            self.be
+                .launch_wg(
+                    "hm_moe_down_grouped_q4k",
+                    &[
+                        KernelArg::Ptr(self.moe_use_dev[3]),
+                        KernelArg::Ptr(self.moe_use_dev[4]),
+                        KernelArg::Ptr(self.moe_use_dev[5]),
+                        KernelArg::Ptr(self.moe_use_dev[6]),
+                        KernelArg::U32((info.gate_bytes + info.up_bytes) as u32),
+                        KernelArg::U32(ff as u32),
+                        KernelArg::U32(n as u32),
+                        KernelArg::U32((info.down_bytes / n) as u32),
+                    ],
+                    [n.div_ceil(32) as u32, n_jobs as u32, 1],
+                    256,
+                )
+                .map_err(|e| format!("mt hm_moe_down_grouped_q4k: {e}"))?;
         }
         let y_sh = self.wsb_base + (self.ws_off.downs + topk_cfg * n) as u64 * 4;
         let x_sh = self.wsb_base + (self.ws_off.acts + topk_cfg * ff) as u64 * 4;
