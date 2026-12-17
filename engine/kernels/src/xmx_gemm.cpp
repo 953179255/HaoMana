@@ -659,7 +659,8 @@ static inline esimd::simd<bf16, 32> decode_q4k_32(const uint8_t* wrow, int k0) {
 template <int TYPE>  // 3 = IQ4_XS gate/up, 4 = Q4_K down
 static inline void moe_tile_body(const uint64_t* x_ptrs, const uint64_t* y0_ptrs,
                                  const uint64_t* y1_ptrs, const uint64_t* base_arr,
-                                 const uint32_t* job_m, int K, int n_tiles, int w_off,
+                                 const uint64_t* up_bases, const uint32_t* job_m,
+                                 int K, int n_tiles, int w_off,
                                  int row_bytes, int flags, sycl::nd_item<1> it) {
     constexpr int kABytes = 1024;         // 2 k-halves x 16 rows x 16 bf16
     constexpr int kBBytes = 32 * 2 * 512; // 32 col-tiles x 2 halves x 512 B
@@ -671,7 +672,12 @@ static inline void moe_tile_body(const uint64_t* x_ptrs, const uint64_t* y0_ptrs
     int M = (int)job_m[jid];
     if (M > 16) M = 16;
     const int split = flags & 1;
-    const uint64_t base = base_arr[jid] + (uint64_t)(split ? (nt ? w_off : 0) : w_off);
+    uint64_t base;
+    if (TYPE == 3 && split && nt && up_bases != nullptr) {
+        base = up_bases[jid];
+    } else {
+        base = base_arr[jid] + (uint64_t)(split ? (nt ? w_off : 0) : w_off);
+    }
     const int row0 = split ? 0 : nt * 512;
     esimd::simd<float, 16> kv;
     if constexpr (TYPE == 3) {
@@ -753,6 +759,7 @@ struct HmMoeGuIq4Xmx {
     const uint64_t* y0_ptrs;
     const uint64_t* y1_ptrs;
     const uint64_t* base_arr;
+    const uint64_t* up_bases;
     const uint32_t* job_m;
     int K, n_tiles, w_off, row_bytes, flags;
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
@@ -760,8 +767,8 @@ struct HmMoeGuIq4Xmx {
             sycl::ext::intel::experimental::grf_size<256>};
     }
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        moe_tile_body<3>(x_ptrs, y0_ptrs, y1_ptrs, base_arr, job_m, K, n_tiles, w_off,
-                         row_bytes, flags, it);
+        moe_tile_body<3>(x_ptrs, y0_ptrs, y1_ptrs, base_arr, up_bases, job_m, K, n_tiles,
+                         w_off, row_bytes, flags, it);
     }
 };
 
@@ -770,6 +777,7 @@ struct HmMoeDownQ4KXmx {
     const uint64_t* y0_ptrs;
     const uint64_t* y1_ptrs;
     const uint64_t* base_arr;
+    const uint64_t* up_bases;
     const uint32_t* job_m;
     int K, n_tiles, w_off, row_bytes, flags;
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
@@ -777,29 +785,31 @@ struct HmMoeDownQ4KXmx {
             sycl::ext::intel::experimental::grf_size<256>};
     }
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        moe_tile_body<4>(x_ptrs, y0_ptrs, y1_ptrs, base_arr, job_m, K, n_tiles, w_off,
-                         row_bytes, flags, it);
+        moe_tile_body<4>(x_ptrs, y0_ptrs, y1_ptrs, base_arr, up_bases, job_m, K, n_tiles,
+                         w_off, row_bytes, flags, it);
     }
 };
 
 extern "C" void hm_xmx_launch_moe_gu(
     sycl::queue* q, const uint64_t* x_ptrs, const uint64_t* y0_ptrs,
-    const uint64_t* y1_ptrs, const uint64_t* base_arr, const uint32_t* job_m,
-    int K, int n_tiles, int w_off, int row_bytes, int flags, int n_jobs) {
+    const uint64_t* y1_ptrs, const uint64_t* base_arr, const uint64_t* up_bases,
+    const uint32_t* job_m, int K, int n_tiles, int w_off, int row_bytes, int flags,
+    int n_jobs) {
     q->parallel_for(
         sycl::nd_range<1>(sycl::range<1>((size_t)n_tiles * n_jobs), sycl::range<1>(32)),
-        HmMoeGuIq4Xmx{x_ptrs, y0_ptrs, y1_ptrs, base_arr, job_m, K, n_tiles, w_off,
-                      row_bytes, flags});
+        HmMoeGuIq4Xmx{x_ptrs, y0_ptrs, y1_ptrs, base_arr, up_bases, job_m, K, n_tiles,
+                      w_off, row_bytes, flags});
 }
 
 extern "C" void hm_xmx_launch_moe_down(
     sycl::queue* q, const uint64_t* x_ptrs, const uint64_t* y0_ptrs,
-    const uint64_t* y1_ptrs, const uint64_t* base_arr, const uint32_t* job_m,
-    int K, int n_tiles, int w_off, int row_bytes, int flags, int n_jobs) {
+    const uint64_t* y1_ptrs, const uint64_t* base_arr, const uint64_t* up_bases,
+    const uint32_t* job_m, int K, int n_tiles, int w_off, int row_bytes, int flags,
+    int n_jobs) {
     q->parallel_for(
         sycl::nd_range<1>(sycl::range<1>((size_t)n_tiles * n_jobs), sycl::range<1>(32)),
-        HmMoeDownQ4KXmx{x_ptrs, y0_ptrs, y1_ptrs, base_arr, job_m, K, n_tiles, w_off,
-                        row_bytes, flags});
+        HmMoeDownQ4KXmx{x_ptrs, y0_ptrs, y1_ptrs, base_arr, up_bases, job_m, K, n_tiles,
+                        w_off, row_bytes, flags});
 }
 
 // 32-row x 256-col Q8_0 tile for medium/small-N projections (N <= 2048):

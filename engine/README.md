@@ -959,3 +959,23 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
 - **已接入但默认关闭的稠密路径**（`HAOMANA_XMX_GG=1`，`launch_gemv_mt` 顶部）：去量化到 48 MiB bf16 scratch 后跑 `xmx_gg_bf16`，逐 token 输出与基线一致；但 **chunk=64 下反而变慢**（530t 4.37 s vs 3.0 s）：每 64 token 都要重付全部稠密权重的去量化写回（~6 GB/chunk）+ M=64→128 补齐 + 每个 GEMM 后必须等 scratch 释放。因此保持 opt-in，等大 chunk 管线一起启用。默认路径回归 530t 3.09 s、输出与基线一致。
 - **下一步（里程碑 2，Aila 真正拉开差距的地方）**：抄 Aila 的预填充主循环——chunk 1024–8192、每 token 工作区从 ~600 KiB 压到 ~90 KiB（bf16 激活 + 复用 PLE/QSA 临时区）、专家按层 band（≤16 专家）从 pinned 主机池经独立 copy 队列流式进 VRAM、`xmx_dequant` 一次 → `xmx_gg_bf16` 跑完该 band 的所有行、双 bank 重叠；dense 走同一 `xmx_dequant`+`xmx_gg_bf16`。这是把有效算力从当前 ~1 TFLOPS 推到 4 TFLOPS 级、把 180 tok/s 拉向 600+ 的唯一路径。
 - **验收**：`gg_bf16_check` PASS；默认 530t 输出与基线逐 token 一致；原有内核检查保持通过（本轮未改其内核）。
+
+## 第六轮：大 chunk + 层专家预取 + BF16 grouped GEMM 稠密（2026-12-18）
+
+- **默认变化**：`HAOMANA_XMX_SLM` 改为默认开启（`=0` 可关）；`PREFILL_MAX_BATCH` 默认 64→1024（`HAOMANA_PREFILL_BATCH` 可调，上限 4096）；热专家预载现在填满整个缓存（含共享溢出池，2528 槽）。
+- **大 chunk 流式 MoE（`moe_layer_stream_mt` + `stream_prefetch_layer`，m≥128）**：
+  - 每层入口（`moe_pre_mt` 后）把该层全部专家的原始 GGUF 分片经 CPU memcpy 到 pinned、再由独立 copy 队列 DMA 到 VRAM 层缓冲（布局：全部 gate / 全部 up / 全部 down 三个连续区），生产线程与 DMA 重叠，且与当前层已排队的 dense/attention 内核并行。
+  - 两层 ping-pong VRAM 缓冲（2×416 MiB；pinned 416 MiB），下一层预取覆盖上一层 MoE 计算，去掉层首同步。
+  - 专属 MoE 内核 `HmMoeGuIq4Xmx` 新增独立的 `up_bases` 指针数组（模板参数第 5 个，内核 11 参数；down 未使用该参数被编译器裁剪仍为 10 参数），gate/up 可来自不同基址的连续区；`HmMoeDownQ4KXmx` 走 down 区基址。
+  - 仅 GPU 计算：路由仍在主机（一次 D2H + rayon top-k），之后一次提交 16-token 专家 job 表，顺序排队 gate/up → act → down → shared down → combine，无 CPU miss、无缓存准入。
+- **稠密 GG 默认化**：`HAOMANA_XMX_GG` 在 SLM 开启且 m≥128 时自动启用（ty 8/12/13/14）；530 token 预填充 profile 中全部稠密矩阵都走 `xmx_dequant + xmx_gg_bf16`。
+- **实测（B570，budget 6500 MiB，贪心）**：
+  - 530-token 重复提示 8 token：默认预填充 **1.96–2.12 s**（原 2.94–2.97 s，1.45×；交接初 6.52 s），输出与基线逐 token 一致；解码冷启动 60 token 33 ms/tok（74.7% 命中）。
+  - 1712-token 重复提示：**4.39 s（约 390 tok/s）** vs 旧 chunk64 7.29 s（1.66×）。
+  - 1088-token（chunk 1024 + 尾块 64 走旧 SLM 路径）：3.30 s vs 纯旧路径 4.71 s，输出逐 token 一致（验证新 `up_bases` 内核的旧 10 参回退路径）。
+  - 验收：lib 单测 3/3；`gpu_kernels_check / mt_check / qsa_attn_check / batch_check / gpu_batch_check / slm_gemm_check / split_check / gg_bf16_check` 全 PASS。
+- **负结果（已回退/避免）**：
+  - 跳过缓存命中专家做紧凑分片拷贝：memcpy 任务碎片化，层耗时反而 42→45 ms（已改回全量连续拷贝）。
+  - 直接 pageable mmap→VRAM copyq（不经 pinned）：层耗时 58–73 ms，远慢于 pinned 管线。
+  - chunk 2048（1.28 GiB 工作区）：超出 WDDM 实际可用上限，稠密/专家被挤出后 1712 token 反而 8.5 s。
+- **与 Aila 剩余差距（诚实）**：Aila 的 641–766 tok/s 来自 chunk 8192 + 745 MiB 工作区（约 91 KiB/token）；本引擎单 token 工作区仍约 653 KiB，chunk 只到 1024。当前每层预取 436 MiB 有效约 10.4 GiB/s（pinned 读写与 DMA 争主机内存带宽），单 chunk 固定 1.6–1.7 s；MoE gu/down 内核约 2.7 TFLOPS（job 按专家切分、平均行数不足 16 造成填充浪费）。要再上一个台阶需要工作区压缩（bf16/相位复用）把 chunk 提到 4096–8192、以及更高效的 MoE grouped 内核/更大 host pinned 专家池。

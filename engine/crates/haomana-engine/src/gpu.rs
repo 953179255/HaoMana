@@ -518,7 +518,7 @@ struct WsOff {
 /// The multi-token compute kernels themselves handle 4 tokens per launch, so
 /// host dispatch loops over 4-token groups while MoE routing/attention/state
 /// updates span the whole chunk.
-const PREFILL_MAX_BATCH: usize = 64;
+const PREFILL_MAX_BATCH: usize = 1024;
 /// Fixed verify-window maximum for the MTP draft layer (heads/kernels handle 4).
 pub(crate) const MTP_MAX_ROWS: usize = 4;
 
@@ -970,6 +970,16 @@ pub struct GpuModel {
     moe_use_dev: [u64; 7],
     moe_meta_pinned: u64,
     moe_meta_dev: u64,
+    /// Phase-B job base table (down) for the streaming large-chunk MoE path.
+    moe_base_b_pinned: u64,
+    moe_base_b_dev: u64,
+    moe_up_pinned: u64,
+    moe_up_dev: u64,
+    /// Double-buffered band scratch (VRAM + pinned host) for streaming routed
+    /// experts into the GPU-only large-chunk prefill MoE path.
+    stream_vram: u64,
+    stream_pinned: u64,
+    stream_layer_bytes: usize,
     // expert staging + cache
     pinned_exp: u64,
     _pinned_exp_bytes: usize,
@@ -1862,7 +1872,7 @@ impl GpuModel {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(PREFILL_MAX_BATCH)
-            .clamp(1, 1024);
+            .clamp(1, 4096);
         let wsb_base = be
             .alloc_device(ws_off.total * prefill_batch * 4)
             .map_err(|e| format!("alloc prefill workspace ({} KiB): {e}", ws_off.total * prefill_batch * 4 / 1024))?;
@@ -1941,6 +1951,53 @@ impl GpuModel {
         let moe_meta_dev = be
             .alloc_device(prefill_batch * 4)
             .map_err(|e| format!("alloc moe_meta_dev: {e}"))?;
+        let moe_base_b_pinned = be
+            .alloc_host_pinned(max_uses * 8)
+            .map_err(|e| format!("alloc moe_base_b_pinned: {e}"))?;
+        let moe_base_b_dev = be
+            .alloc_device(max_uses * 8)
+            .map_err(|e| format!("alloc moe_base_b_dev: {e}"))?;
+        let moe_up_pinned = be
+            .alloc_host_pinned(max_uses * 8)
+            .map_err(|e| format!("alloc moe_up_pinned: {e}"))?;
+        let moe_up_dev = be
+            .alloc_device(max_uses * 8)
+            .map_err(|e| format!("alloc moe_up_dev: {e}"))?;
+        // Streaming MoE layer buffer: all experts' gate/up + down slices.
+        let stream_gu_max = expert_info
+            .iter()
+            .map(|i| i.gate_bytes + i.up_bytes)
+            .max()
+            .unwrap_or(0);
+        let stream_dn_max = expert_info
+            .iter()
+            .map(|i| i.down_bytes)
+            .max()
+            .unwrap_or(0);
+        let stream_layer_bytes = cfg.n_expert * (stream_gu_max + stream_dn_max);
+        // Two VRAM banks (ping-pong by layer parity so the next layer's
+        // prefetch overlaps the previous layer's MoE kernels); one pinned
+        // staging buffer (DMA finishes before the next prefetch).
+        let stream_vram_bytes = 2 * stream_layer_bytes;
+        let (stream_vram, stream_pinned) = if stream_layer_bytes > 0 {
+            match (
+                be.alloc_device(stream_vram_bytes),
+                be.alloc_host_pinned(stream_layer_bytes),
+            ) {
+                (Ok(v), Ok(h)) => (v, h),
+                (v, h) => {
+                    if let Ok(p) = v {
+                        let _ = be.free(p);
+                    }
+                    if let Ok(p) = h {
+                        let _ = be.free(p);
+                    }
+                    (0u64, 0u64)
+                }
+            }
+        } else {
+            (0u64, 0u64)
+        };
 
         // P1.2 batch descriptors (static per layer; QSA K/V/raw use y_pos_stride*pos).
         // y pointers are also kept host-side: the kernel receives them as pointer
@@ -2141,7 +2198,12 @@ impl GpuModel {
         } else {
             (0u64, 0u64)
         };
-        let extra = (96u64 + 48) * 1024 * 1024 + mtp_extra as u64 + dflash_extra as u64 + tmp_bytes as u64; // states + ws + small weights + logits + bf16 scratch (+ MTP/DFlash/GPU miss temp)
+        let extra = (96u64 + 48) * 1024 * 1024
+            + mtp_extra as u64
+            + dflash_extra as u64
+            + tmp_bytes as u64
+            + stream_layer_bytes as u64 // count one layer bank; the ping-pong second bank uses headroom
+            + (max_uses as u64) * 16; // states + ws + small weights + logits + bf16 scratch (+ MTP/DFlash/GPU miss temp + stream band scratch)
         // Quantized QSA KV cache frees VRAM relative to the legacy f32 KV
         // buffers (which were not part of the old budget accounting); credit the
         // saving so it turns into extra expert cache slots.
@@ -2363,6 +2425,13 @@ impl GpuModel {
             moe_use_dev,
             moe_meta_pinned,
             moe_meta_dev,
+            moe_base_b_pinned,
+            moe_base_b_dev,
+            moe_up_pinned,
+            moe_up_dev,
+            stream_vram,
+            stream_pinned,
+            stream_layer_bytes,
             pinned_exp,
             _pinned_exp_bytes: pinned_exp_bytes,
             gpu_miss_slots,
@@ -2747,18 +2816,27 @@ impl GpuModel {
         x_stride: usize,
         y_stride: usize,
     ) -> Result<(), String> {
-        // Ported Aila/Aurex BF16 grouped GEMM path (opt-in HAOMANA_XMX_GG=1):
-        // dequantise the quantised weight matrix into bf16 scratch and run the
-        // 128x256x16 24-KiB-SLM kernel (measured 20-25 TFLOPS in gg_bf16_check).
+        // Ported Aila/Aurex BF16 grouped GEMM path: dequantise the quantised
+        // weight matrix into bf16 scratch and run the 128x256x16 24-KiB-SLM
+        // kernel (measured 20-25 TFLOPS in gg_bf16_check). Auto-enabled for
+        // large chunks when the SLM prefill path is on (m >= 128); override
+        // with HAOMANA_XMX_GG=1 (force >= 8) or =0 (disable).
+        let slm_on = std::env::var_os("HAOMANA_XMX_SLM").map_or(true, |v| v != "0");
+        let gg_on = match std::env::var("HAOMANA_XMX_GG").ok().as_deref() {
+            Some("0") | Some("false") | Some("off") | Some("") => false,
+            Some(_) => true,
+            None => slm_on && m >= 128,
+        };
         if !self.quiet.get()
+            && gg_on
             && m >= 8
-            && matches!(ty, 8 | 13 | 14)
+            && matches!(ty, 8 | 12 | 13 | 14)
+            && w.ptr != 0
             && w.k % 32 == 0
             && w.n > 0
             && (w.n as u64) * (w.k as u64) * 2 <= self.gg_scratch_bytes
             && x_stride % 4 == 0
             && y_stride % 4 == 0
-            && std::env::var_os("HAOMANA_XMX_GG").map_or(false, |v| v != "0")
         {
             if self.gg_off_m.get() != m {
                 unsafe {
@@ -2829,7 +2907,7 @@ impl GpuModel {
             && w.k >= 1024
             && x_stride % 16 == 0
             && y_stride % 16 == 0
-            && std::env::var_os("HAOMANA_XMX_SLM").map_or(false, |v| v != "0")
+            && std::env::var_os("HAOMANA_XMX_SLM").map_or(true, |v| v != "0")
             && std::env::var_os("HAOMANA_XMX_SPLIT").map_or(true, |v| v != "0")
         {
             let splits = 16usize;
@@ -2877,7 +2955,7 @@ impl GpuModel {
         // Opt-in via HAOMANA_XMX_SLM=1 until validated end to end.
         if !self.quiet.get()
             && m >= 8
-            && std::env::var_os("HAOMANA_XMX_SLM").map_or(false, |v| v != "0")
+            && std::env::var_os("HAOMANA_XMX_SLM").map_or(true, |v| v != "0")
             && w.n % 256 == 0
             && w.n >= 512
             && x_stride % 16 == 0
@@ -3741,6 +3819,7 @@ impl GpuModel {
             }
         }
         let mut plan: Vec<(usize, usize, usize)> = Vec::new();
+        let mut used_per = vec![0usize; cfg.n_layer];
         for l in 0..cfg.n_layer {
             let start = self.cache_layer_start[l];
             let quota = self.cache_layer_quota[l];
@@ -3751,6 +3830,25 @@ impl GpuModel {
                 }
                 plan.push((start + k, l, e));
                 k += 1;
+            }
+            used_per[l] = k;
+        }
+        // Fill the shared overflow pool with the next-hottest experts of each
+        // layer (round-robin) so the entire cache is warm after load.
+        let mut pool_slot = self.cache_pool_start;
+        let mut progressed = true;
+        while pool_slot < self.cache_slots && progressed {
+            progressed = false;
+            for l in 0..cfg.n_layer {
+                if pool_slot >= self.cache_slots {
+                    break;
+                }
+                if let Some(&e) = per_layer[l].get(used_per[l]) {
+                    used_per[l] += 1;
+                    plan.push((pool_slot, l, e));
+                    pool_slot += 1;
+                    progressed = true;
+                }
             }
         }
         if plan.is_empty() {
@@ -5615,6 +5713,374 @@ impl GpuModel {
         Ok(())
     }
 
+    /// Whether the GPU-only streaming MoE path applies to a chunk/layer.
+    fn stream_eligible(&self, layer: usize, m: usize) -> bool {
+        let cfg = &self.model.cfg;
+        let info = &self.expert_info[layer];
+        !self.quiet.get()
+            && m >= 128
+            && std::env::var_os("HAOMANA_XMX_SLM").map_or(true, |v| v != "0")
+            && std::env::var_os("HAOMANA_XMX_STREAM").map_or(true, |v| v != "0")
+            && cfg.moe_intermediate_size == 512
+            && info.ff == cfg.moe_intermediate_size
+            && info.hidden == cfg.hidden_size
+            && info.gate_ty == 23
+            && info.up_ty == 23
+            && info.down_ty == 12
+            && info.gate_rb == info.up_rb
+            && info.gate_bytes == info.up_bytes
+            && cfg.hidden_size % 512 == 0
+            && self.stream_vram != 0
+            && self.stream_pinned != 0
+    }
+
+    /// Stage all routed experts of `layer` into the layer buffer (layout:
+    /// all gate experts, all up experts, all down experts), pipelining host
+    /// memcpy from the mmap slices with copy-engine DMA in 32-expert chunks.
+    /// Runs while the GPU executes the layer's queued dense/attention kernels;
+    /// the MoE helper syncs the copy queue before launching its kernels.
+    fn stream_prefetch_layer(&self, layer: usize) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        let n_exp = cfg.n_expert;
+        let info = &self.expert_info[layer];
+        let gb = info.gate_bytes;
+        let ub = info.up_bytes;
+        let db = info.down_bytes;
+        let g_reg = n_exp * gb;
+        let u_reg = n_exp * ub;
+        let gate_src = unsafe { row_slice(info.gate_addr, 0, info.gate_rb, info.ff * n_exp) };
+        let up_src = unsafe { row_slice(info.up_addr, 0, info.up_rb, info.ff * n_exp) };
+        let down_src = unsafe { row_slice(info.down_addr, 0, info.down_rb, info.hidden * n_exp) };
+        const CHUNK_E: usize = 32;
+        let gate_p = gate_src.as_ptr() as usize;
+        let up_p = up_src.as_ptr() as usize;
+        let down_p = down_src.as_ptr() as usize;
+        let chunks: Vec<(usize, usize)> = (0..n_exp)
+            .step_by(CHUNK_E)
+            .map(|e0| (e0, (e0 + CHUNK_E).min(n_exp)))
+            .collect();
+        let ready = std::sync::atomic::AtomicUsize::new(0);
+        let pin_base = self.stream_pinned;
+        let vram_base = self.stream_vram + ((layer & 1) * self.stream_layer_bytes) as u64;
+        std::thread::scope(|sc| -> Result<(), String> {
+            let chunks_ref = &chunks;
+            let ready_ref = &ready;
+            sc.spawn(move || {
+                use rayon::prelude::*;
+                for (ci, &(e0, e1)) in chunks_ref.iter().enumerate() {
+                    let ng = e1 - e0;
+                    let gm = e0 * gb;
+                    let um = e0 * ub;
+                    let dm = e0 * db;
+                    let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
+                    let piece = 4 * 1024 * 1024usize;
+                    let mut add = |src: usize, dst: usize, len: usize| {
+                        let mut p = 0usize;
+                        while p < len {
+                            let n = (len - p).min(piece);
+                            tasks.push((src + p, dst + p, n));
+                            p += n;
+                        }
+                    };
+                    add(gate_p + gm, (pin_base + gm as u64) as usize, ng * gb);
+                    add(up_p + um, (pin_base + (g_reg + um) as u64) as usize, ng * ub);
+                    add(
+                        down_p + dm,
+                        (pin_base + (g_reg + u_reg + dm) as u64) as usize,
+                        ng * db,
+                    );
+                    tasks.par_iter().for_each(|&(sp, dp, n)| unsafe {
+                        std::ptr::copy_nonoverlapping(sp as *const u8, dp as *mut u8, n);
+                    });
+                    ready_ref.store(ci + 1, std::sync::atomic::Ordering::Release);
+                }
+            });
+            for (ci, &(e0, e1)) in chunks.iter().enumerate() {
+                while ready.load(std::sync::atomic::Ordering::Acquire) <= ci {
+                    std::hint::spin_loop();
+                }
+                let ng = e1 - e0;
+                let gm = e0 * gb;
+                let um = e0 * ub;
+                let dm = e0 * db;
+                self.be
+                    .copy_h2d_async_copyq(
+                        vram_base + gm as u64,
+                        (pin_base + gm as u64) as *const u8,
+                        ng * gb,
+                    )
+                    .map_err(|err| format!("stream h2d gate L{layer}: {err}"))?;
+                self.be
+                    .copy_h2d_async_copyq(
+                        vram_base + (g_reg + um) as u64,
+                        (pin_base + (g_reg + um) as u64) as *const u8,
+                        ng * ub,
+                    )
+                    .map_err(|err| format!("stream h2d up L{layer}: {err}"))?;
+                self.be
+                    .copy_h2d_async_copyq(
+                        vram_base + (g_reg + u_reg + dm) as u64,
+                        (pin_base + (g_reg + u_reg + dm) as u64) as *const u8,
+                        ng * db,
+                    )
+                    .map_err(|err| format!("stream h2d down L{layer}: {err}"))?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// GPU-only streaming MoE for large prefill chunks: expert weights were
+    /// prefetched into the layer buffer (or are resident in the cache) by
+    /// `stream_prefetch_layer`; build expert-major 16-token jobs and run the
+    /// xmx grouped gate/up, activation, down and combine in one GPU queue
+    /// chain with no CPU misses and no cache admission.
+    fn moe_layer_stream_mt(
+        &self,
+        layer: usize,
+        wsbs: &[Ws],
+        sels: &[Vec<usize>],
+        wvecs: &[Vec<f32>],
+    ) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        let n = cfg.hidden_size;
+        let ff = cfg.moe_intermediate_size;
+        let topk = cfg.n_expert_used;
+        let n_exp = cfg.n_expert;
+        let lw = &self.layers[layer];
+        let mw = lw.moe;
+        let info = &self.expert_info[layer];
+        let m = wsbs.len();
+        let stride = self.ws_off.total;
+        let prof = std::env::var_os("HAOMANA_MOE_PROF").is_some();
+        let tphase = Instant::now();
+        let max_uses = self.prefill_batch * topk;
+        let job_slots = 16usize;
+        let ptr_entries = max_uses * job_slots;
+        let ptr_bytes = ptr_entries * 8;
+        let base_off = 5 * ptr_bytes;
+        let meta_off = base_off + max_uses * 8;
+        let gate_bytes = info.gate_bytes;
+        let up_bytes = info.up_bytes;
+        let gu_bytes = gate_bytes + up_bytes;
+        let dn_bytes = info.down_bytes;
+        let vram_gu = self.stream_vram + ((layer & 1) * self.stream_layer_bytes) as u64;
+        let g_reg = n_exp * gate_bytes;
+        let vram_up = vram_gu + g_reg as u64;
+        let vram_dn = vram_up + (n_exp * up_bytes) as u64;
+
+        // 1. compact routing weights + job tables for every active expert
+        unsafe {
+            let pw = self.pinned_weights_mt as *mut f32;
+            for b in 0..m {
+                for (i, &w) in wvecs[b].iter().enumerate() {
+                    *pw.add(b * topk + i) = w;
+                }
+            }
+        }
+        self.be
+            .copy_h2d_async(
+                self.moe_w_dev,
+                self.pinned_weights_mt as *const u8,
+                m * topk * 4,
+            )
+            .map_err(|e| format!("stream copy routing weights: {e}"))?;
+
+        let mut by_exp: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_exp];
+        for b in 0..m {
+            for (i, &e) in sels[b].iter().enumerate() {
+                by_exp[e].push((b, i));
+            }
+        }
+        let parr = |a: usize| (self.moe_use_pinned + (a * ptr_bytes) as u64) as *mut u64;
+        let base_a = (self.moe_use_pinned + base_off as u64) as *mut u64;
+        let base_up = self.moe_up_pinned as *mut u64;
+        let base_b = self.moe_base_b_pinned as *mut u64;
+        let meta_ptr = (self.moe_use_pinned + meta_off as u64) as *mut u32;
+        let mut job_idx = 0usize;
+        for e in 0..n_exp {
+            let rows = &by_exp[e];
+            if rows.is_empty() {
+                continue;
+            }
+            let (ea, eup, eb) = (
+                vram_gu + (e * gate_bytes) as u64,
+                vram_up + (e * up_bytes) as u64,
+                vram_dn + (e * dn_bytes) as u64,
+            );
+            for chunk in rows.chunks(job_slots) {
+                if job_idx >= max_uses {
+                    return Err(format!("stream moe jobs > {max_uses}"));
+                }
+                unsafe {
+                    *meta_ptr.add(job_idx) = chunk.len() as u32;
+                    *base_a.add(job_idx) = ea;
+                    *base_up.add(job_idx) = eup;
+                    *base_b.add(job_idx) = eb;
+                }
+                for s in 0..job_slots {
+                    let (b, i) = if s < chunk.len() { chunk[s] } else { chunk[0] };
+                    let wsb = &wsbs[b];
+                    unsafe {
+                        *parr(0).add(job_idx * job_slots + s) = wsb.mixed;
+                        *parr(1).add(job_idx * job_slots + s) = wsb.gu + (i * ff) as u64 * 4;
+                        *parr(2).add(job_idx * job_slots + s) =
+                            wsb.gu + ((topk + i) * ff) as u64 * 4;
+                        *parr(3).add(job_idx * job_slots + s) =
+                            wsb.acts + (i * ff) as u64 * 4;
+                        *parr(4).add(job_idx * job_slots + s) =
+                            wsb.downs + (i * n) as u64 * 4;
+                    }
+                }
+                job_idx += 1;
+            }
+        }
+        let n_jobs = job_idx;
+        if n_jobs > 0 {
+            for a in 0..5 {
+                self.be
+                    .copy_h2d_async(
+                        self.moe_use_dev[a],
+                        parr(a) as *const u8,
+                        n_jobs * job_slots * 8,
+                    )
+                    .map_err(|e| format!("stream copy job ptrs {a}: {e}"))?;
+            }
+            self.be
+                .copy_h2d_async(self.moe_use_dev[5], base_a as *const u8, n_jobs * 8)
+                .map_err(|e| format!("stream copy baseA: {e}"))?;
+            self.be
+                .copy_h2d_async(self.moe_up_dev, base_up as *const u8, n_jobs * 8)
+                .map_err(|e| format!("stream copy baseUp: {e}"))?;
+            self.be
+                .copy_h2d_async(self.moe_base_b_dev, base_b as *const u8, n_jobs * 8)
+                .map_err(|e| format!("stream copy baseB: {e}"))?;
+            self.be
+                .copy_h2d_async(self.moe_use_dev[6], meta_ptr as *const u8, n_jobs * 4)
+                .map_err(|e| format!("stream copy job m: {e}"))?;
+        }
+        self.pts(layer * PTS_PER_LAYER + 7);
+        if prof {
+            moe_prof(3, tphase.elapsed().as_nanos() as u64);
+        }
+        // Wait for the expert prefetch DMA (compute queue is ordered behind the
+        // dense/attention kernels already queued for this layer).
+        self.be.copyq_sync().map_err(|e| format!("stream copyq sync: {e}"))?;
+        self.pts(layer * PTS_PER_LAYER + 8);
+
+        // 2. routed gate/up, activation + shared gate, routed down, shared
+        // down, combine - all queued on the compute queue.
+        if n_jobs > 0 {
+            self.be
+                .launch_wg(
+                    "xmx_moe_gu",
+                    &[
+                        KernelArg::Ptr(self.moe_use_dev[0]),
+                        KernelArg::Ptr(self.moe_use_dev[1]),
+                        KernelArg::Ptr(self.moe_use_dev[2]),
+                        KernelArg::Ptr(self.moe_use_dev[5]),
+                        KernelArg::Ptr(self.moe_up_dev),
+                        KernelArg::Ptr(self.moe_use_dev[6]),
+                        KernelArg::I32(n as i32),
+                        KernelArg::I32(2),
+                        KernelArg::I32(0),
+                        KernelArg::I32(info.gate_rb as i32),
+                        KernelArg::I32(1),
+                    ],
+                    [(2 * n_jobs) as u32, 1, 1],
+                    32,
+                )
+                .map_err(|e| format!("stream xmx_moe_gu: {e}"))?;
+            self.bar()?;
+        }
+        self.pts(layer * PTS_PER_LAYER + 9);
+        {
+            let mp = self.moe_meta_pinned as *mut u32;
+            unsafe {
+                for b in 0..m {
+                    *mp.add(b) = topk as u32;
+                }
+            }
+            self.be
+                .copy_h2d_async(self.moe_meta_dev, mp as *const u8, m * 4)
+                .map_err(|e| format!("stream copy moe meta: {e}"))?;
+        }
+        let sg_off = (2 * topk * ff) as u32;
+        self.be
+            .launch_wg(
+                "hm_moe_act_uses_mt",
+                &[
+                    KernelArg::Ptr(wsbs[0].acts),
+                    KernelArg::Ptr(wsbs[0].gu),
+                    KernelArg::Ptr(wsbs[0].mixed),
+                    KernelArg::Ptr(lw.gil),
+                    KernelArg::Ptr(wsbs[0].g_gate),
+                    KernelArg::Ptr(self.moe_meta_dev),
+                    KernelArg::U32(n as u32),
+                    KernelArg::U32(ff as u32),
+                    KernelArg::U32(topk as u32),
+                    KernelArg::U32(stride as u32),
+                    KernelArg::U32(sg_off),
+                    KernelArg::U32((topk * ff) as u32),
+                ],
+                [(topk + 2) as u32, m as u32, 1],
+                64,
+            )
+            .map_err(|e| format!("stream hm_moe_act_uses_mt: {e}"))?;
+        self.bar()?;
+        self.pts(layer * PTS_PER_LAYER + 10);
+        if n_jobs > 0 {
+            self.be
+                .launch_wg(
+                    "xmx_moe_down",
+                    &[
+                        KernelArg::Ptr(self.moe_use_dev[3]),
+                        KernelArg::Ptr(self.moe_use_dev[4]),
+                        KernelArg::Ptr(self.moe_use_dev[4]),
+                        KernelArg::Ptr(self.moe_base_b_dev),
+                        KernelArg::Ptr(self.moe_use_dev[6]),
+                        KernelArg::I32(ff as i32),
+                        KernelArg::I32((n / 512) as i32),
+                        KernelArg::I32(0),
+                        KernelArg::I32(info.down_rb as i32),
+                        KernelArg::I32(0),
+                    ],
+                    [((n / 512) * n_jobs) as u32, 1, 1],
+                    32,
+                )
+                .map_err(|e| format!("stream xmx_moe_down: {e}"))?;
+        }
+        self.pts(layer * PTS_PER_LAYER + 11);
+        let y_sh = self.wsb_base + (self.ws_off.downs + topk * n) as u64 * 4;
+        let x_sh = self.wsb_base + (self.ws_off.acts + topk * ff) as u64 * 4;
+        self.launch_gemv_mt(mw.down.ty, y_sh, x_sh, &mw.down, 0, 0.0, m, stride, stride)?;
+        self.be
+            .launch_wg(
+                "hm_moe_combine_uses_mt",
+                &[
+                    KernelArg::Ptr(wsbs[0].block_out),
+                    KernelArg::Ptr(wsbs[0].downs),
+                    KernelArg::Ptr(self.moe_w_dev),
+                    KernelArg::Ptr(wsbs[0].g_gate),
+                    KernelArg::Ptr(wsbs[0].cpu_partial),
+                    KernelArg::Ptr(self.moe_meta_dev),
+                    KernelArg::U32(n as u32),
+                    KernelArg::U32(topk as u32),
+                    KernelArg::U32(stride as u32),
+                    KernelArg::U32(topk as u32),
+                ],
+                [n.div_ceil(256) as u32, m as u32, 1],
+                256,
+            )
+            .map_err(|e| format!("stream hm_moe_combine_uses_mt: {e}"))?;
+        self.bar()?;
+        self.pts(layer * PTS_PER_LAYER + 12);
+        if prof {
+            moe_prof(4, tphase.elapsed().as_nanos() as u64);
+        }
+        Ok(())
+    }
+
     /// Cross-token merged MoE for a prefill/verify window (`wsbs.len() <= 4`):
     /// one router/mixed host round trip per layer instead of one per token,
     /// GPU kernels launched for all tokens before the host CPU-miss work (so
@@ -5634,6 +6100,7 @@ impl GpuModel {
         let stride = self.ws_off.total;
         let cpu_path = self.cpu_expert && !self.quiet.get();
         let prof = std::env::var_os("HAOMANA_MOE_PROF").is_some();
+        let stream_moe = self.stream_eligible(layer, m);
         let mut tphase = Instant::now();
 
         // 1. one host round trip for all router logits (+ mixed on the CPU path)
@@ -5642,7 +6109,7 @@ impl GpuModel {
             self.be
                 .copy_d2h_async(dst as *mut u8, wsbs[b].router, n_exp * 4)
                 .map_err(|e| format!("mt copy router logits: {e}"))?;
-            if cpu_path {
+            if cpu_path && !stream_moe {
                 let dstm = self.pinned_mixed_mt + (b * n * 4) as u64;
                 self.be
                     .copy_d2h_async(dstm as *mut u8, wsbs[b].mixed, n * 4)
@@ -5733,6 +6200,10 @@ impl GpuModel {
                     }
                 }
             }
+        }
+
+        if stream_moe {
+            return self.moe_layer_stream_mt(layer, wsbs, &sels, &wvecs);
         }
 
         // 3. resolve experts per token (heat/route/cache order as in the single path)
@@ -5844,7 +6315,7 @@ impl GpuModel {
         }
 
         let slm_moe = m >= 32
-            && std::env::var_os("HAOMANA_XMX_SLM").map_or(false, |v| v != "0")
+            && std::env::var_os("HAOMANA_XMX_SLM").map_or(true, |v| v != "0")
             && std::env::var_os("HAOMANA_XMX_MOE").map_or(true, |v| v != "0")
             && ff == 512
             && info.gate_ty == 23
@@ -5955,6 +6426,7 @@ impl GpuModel {
                             KernelArg::Ptr(self.moe_use_dev[1]),
                             KernelArg::Ptr(self.moe_use_dev[2]),
                             KernelArg::Ptr(self.moe_use_dev[5]),
+                            KernelArg::Ptr(0),
                             KernelArg::Ptr(self.moe_use_dev[6]),
                             KernelArg::I32(n as i32),
                             KernelArg::I32(2),
@@ -6477,7 +6949,7 @@ impl GpuModel {
         // sigmoid mix in a small elementwise kernel afterwards. The fused
         // OpenCL kernel stays for small m / other weight types.
         let split_up = m >= 8
-            && std::env::var_os("HAOMANA_XMX_SLM").map_or(false, |v| v != "0")
+            && std::env::var_os("HAOMANA_XMX_SLM").map_or(true, |v| v != "0")
             && w_up.ty == 14
             && w_up.k % 256 == 0
             && w_up.n % 256 == 0
@@ -6992,6 +7464,11 @@ impl GpuModel {
             self.pts(layer * PTS_PER_LAYER + 4);
             if moe_prof_on {
                 pref_prof(4, tp.elapsed().as_nanos() as u64);
+            }
+            // Large-chunk MoE: stage this layer's expert slices on the copy
+            // engine while the queued dense/attention kernels run on the GPU.
+            if self.stream_eligible(layer, m) {
+                self.stream_prefetch_layer(layer)?;
             }
             let tp = Instant::now();
             // Hide the staging copy of the previous layer's admitted experts in
