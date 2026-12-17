@@ -40,6 +40,44 @@ thread_local! {
     static FINE: Cell<usize> = Cell::new(usize::MAX);
     /// HAOMANA_MOE_PROF: host wall time per merged-MoE phase (ns).
     static MOE_PROF: RefCell<[u64; 14]> = RefCell::new([0; 14]);
+    /// HAOMANA_MOE_PROF: host wall time per prefill layer section (ns).
+    /// 0 gr1, 1 gdn, 2 qsa, 3 gr2, 4 moe_pre, 5 pump, 6 moe_mt, 7 ple, 8 embed/copies.
+    static PREFILL_PROF: RefCell<[u64; 9]> = RefCell::new([0; 9]);
+    /// HAOMANA_PREFILL_TS: GPU timestamp trace for prefill (slot index base or
+    /// usize::MAX when off). Per layer 13 marks: 0 layer start, 1 after gr1,
+    /// 2 after attn, 3 after gr2, 4 after moe_pre, 5 after pump, 6 after router
+    /// sync, 7 after upload bar, 8 before routed gu launch, 9 after gu launch,
+    /// 10 after act launch, 11 after down launch, 12 after combine launch.
+    static PREFILL_TS: Cell<usize> = Cell::new(usize::MAX);
+}
+
+const PTS_PER_LAYER: usize = 20;
+
+#[inline]
+fn pref_prof(idx: usize, ns: u64) {
+    PREFILL_PROF.with(|p| {
+        p.borrow_mut()[idx] += ns;
+    });
+}
+
+fn pref_prof_reset() {
+    PREFILL_PROF.with(|p| *p.borrow_mut() = [0; 9]);
+}
+
+fn pref_prof_print() {
+    let v = PREFILL_PROF.with(|p| *p.borrow());
+    eprintln!(
+        "[prefill-phases] gr1={:.1} gdn={:.1} qsa={:.1} gr2={:.1} moe_pre={:.1} pump={:.1} moe_mt={:.1} ple={:.1} emb={:.1} ms",
+        v[0] as f64 / 1e6,
+        v[1] as f64 / 1e6,
+        v[2] as f64 / 1e6,
+        v[3] as f64 / 1e6,
+        v[4] as f64 / 1e6,
+        v[5] as f64 / 1e6,
+        v[6] as f64 / 1e6,
+        v[7] as f64 / 1e6,
+        v[8] as f64 / 1e6,
+    );
 }
 
 #[inline]
@@ -661,7 +699,11 @@ fn upload_weight(
         std::env::var_os("HAOMANA_XMX"),
         Some(v) if v != "0"
     );
-    if xmx_on && t.ggml_type == 8 && nrows >= 256 && ne0 % 32 == 0 && ne0 % 16 == 0 {
+    // Only shapes large enough to feed the XMX tile grid (N >= 1024 and
+    // K >= 1024): small-N projections (hc down N=256, k/v and shexp N=512)
+    // starve the one-work-item-per-tile DPAS kernel and are faster on the
+    // OpenCL multi-token GEMV.
+    if xmx_on && t.ggml_type == 8 && nrows >= 1024 && ne0 >= 1024 && ne0 % 32 == 0 && ne0 % 16 == 0 {
         let k = ne0;
         let qbytes = k / 32 * 34;
         let ntiles = nrows.div_ceil(16);
@@ -711,8 +753,10 @@ fn upload_weight(
     // re-encoded Q8-compatible XMX packed copy so the DPAS Q8 kernel can run
     // them (weight read shared across 8-row tiles instead of 4-row chunks).
     if (xmx_on || xmx_q6k) && xmx_ptr == 0 && ne0 % 32 == 0 && ne0 % 16 == 0 {
+        // Q5_K dense now runs on the raw-block DPAS kernel (xmx_q5k) without
+        // an extra re-encoded copy; only the Q6_K head still uses the packed Q8
+        // layout.
         let want = match t.ggml_type {
-            13 if xmx_on && nrows >= 1024 && ne0 % 256 == 0 => true,
             14 if xmx_q6k && nrows >= 1024 && ne0 % 256 == 0 => true,
             _ => false,
         };
@@ -1818,7 +1862,9 @@ impl GpuModel {
             .alloc_host_pinned(PREFILL_MAX_BATCH * n * 4)
             .map_err(|e| format!("alloc pinned_partial_mt: {e}"))?;
         let max_uses = PREFILL_MAX_BATCH * topk;
-        let ptr_entries = max_uses * 4;
+        // 8 token slots per expert-major job (HM_MOE_MAXM): one weight decode
+        // serves up to 8 tokens of the same expert.
+        let ptr_entries = max_uses * 8;
         let ptr_bytes = ptr_entries * 8;
         let base_bytes = max_uses * 8;
         let job_meta_bytes = max_uses * 4;
@@ -2365,6 +2411,14 @@ impl GpuModel {
         self.be.append_barrier().map_err(|e| e.to_string())
     }
 
+    /// Prefill GPU timestamp mark (no-op unless HAOMANA_PREFILL_TS is set).
+    #[inline]
+    fn pts(&self, slot: usize) {
+        if PREFILL_TS.with(|c| c.get()) != usize::MAX {
+            let _ = self.be.append_timestamp(self.pinned_seq + (slot as u64) * 8);
+        }
+    }
+
     fn seq_mark(&self, idx: usize) -> Result<(), String> {
         self.be
             .append_timestamp(self.pinned_seq + (idx as u64) * 8)
@@ -2423,6 +2477,38 @@ impl GpuModel {
     /// GEMV with v2 `flags` (bit0 = round output to bf16). Small matrices and
     /// `HAOMANA_GEMV_V1=1` fall back to the v1 kernel (flags must then be 0).
     fn enqueue_gemv_flags(&self, w: &DevWeight, x: u64, y: u64, flags: u32) -> Result<(), String> {
+        // P1-4: single-token GEMV through the XMX DPAS tile kernels.
+        //   Q5_K -> xmx_q5k on the raw GGUF blocks (no packed copy needed)
+        //   Q8_0 -> xmx_q8 on the packed VNNI copy (requires HAOMANA_XMX=1)
+        // Only shapes with enough 16-col tiles (N >= 2048) to fill the GPU.
+        if !self.quiet.get()
+            && std::env::var_os("HAOMANA_XMX_DECODE").map_or(false, |v| v != "0")
+            && w.n >= 2048
+        {
+            let cand: Option<(&str, u64)> = match w.ty {
+                13 if w.k % 256 == 0 => Some(("xmx_q5k", w.ptr)),
+                8 if w.xmx_ptr != 0 && w.k % 16 == 0 => Some(("xmx_q8", w.xmx_ptr)),
+                _ => None,
+            };
+            if let Some((kname, wptr)) = cand {
+                let grid_n = w.n.div_ceil(16) as u32;
+                let args = [
+                    KernelArg::Ptr(x),
+                    KernelArg::Ptr(wptr),
+                    KernelArg::Ptr(y),
+                    KernelArg::I32(1),
+                    KernelArg::I32(w.n as i32),
+                    KernelArg::I32(w.k as i32),
+                    KernelArg::I32(w.k as i32),
+                    KernelArg::I32(w.n as i32),
+                    KernelArg::I32(flags as i32),
+                    KernelArg::F32(0.0),
+                ];
+                if self.be.launch_wg(kname, &args, [grid_n, 1, 1], 1).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
         let v2 = self.gemv_v2_active(w);
         let name = kernel_for(w.ty, v2)?;
         if v2 {
@@ -2594,44 +2680,45 @@ impl GpuModel {
         // slightly versus the f32 GEMV path, so the default stays on the old
         // path to keep MTP-vs-plain outputs bitwise comparable.
         if !self.quiet.get() && m >= 8 && std::env::var_os("HAOMANA_XMX").map_or(false, |v| v != "0") {
-            let kname = match ty {
-                // Q5_K dense projections run through the DPAS Q8 kernel when
-                // upload_weight built the re-encoded Q8-compatible packed copy
-                // (N >= 1024); otherwise the raw Q5_K DPAS kernel reads the
-                // original GGUF blocks (no extra VRAM copy).
-                13 if w.k % 32 == 0 && w.n >= 1024 && w.xmx_ptr != 0 => {
-                    Some(("xmx_q8", w.xmx_ptr))
-                }
-                8 if w.k % 32 == 0 && w.n >= 256 && w.xmx_ptr != 0 => {
-                    Some(("xmx_q8", w.xmx_ptr))
-                }
-                _ => None,
-            };
-            if let Some((kname, wptr)) = kname {
-                // M >= 32: the 4-row-tile kernels (32 rows per work-item) reuse
-                // each decoded weight tile across 32 rows instead of 8.
-                let (kname, rows_per) = if m >= 32 {
-                    let k32 = if kname == "xmx_q8" { "xmx_q8_m32" } else { "xmx_q5k_m32" };
-                    (k32, 32usize)
-                } else {
-                    (kname, 8usize)
+            // DPAS tiles: one work-item per 16-col x (8 | 32)-row tile.
+            //   Q5_K -> xmx_q5k(_m32) on the raw GGUF blocks (no extra VRAM)
+            //   Q8_0 -> xmx_q8(_m32) on the packed VNNI copy (large shapes only)
+            // Small tile counts (grid_n * grid_y < 128) starve the GPU: those
+            // shapes stay on the OpenCL multi-token kernel below.
+            let (rows_per, cand): (usize, Option<(&str, u64)>) = if m >= 32 {
+                let k = match ty {
+                    13 if w.k % 256 == 0 && w.k >= 512 => Some(("xmx_q5k_m32", w.ptr)),
+                    8 if w.xmx_ptr != 0 && w.k % 16 == 0 && w.k >= 16 => Some(("xmx_q8_m32", w.xmx_ptr)),
+                    _ => None,
                 };
+                (32, k)
+            } else {
+                let k = match ty {
+                    13 if w.k % 256 == 0 && w.k >= 512 => Some(("xmx_q5k", w.ptr)),
+                    8 if w.xmx_ptr != 0 && w.k % 16 == 0 && w.k >= 16 => Some(("xmx_q8", w.xmx_ptr)),
+                    _ => None,
+                };
+                (8, k)
+            };
+            if let Some((kname, wptr)) = cand {
                 let grid_n = w.n.div_ceil(16).max(1) as u32;
                 let grid_y = m.div_ceil(rows_per).max(1) as u32;
-                let args = [
-                    KernelArg::Ptr(x),
-                    KernelArg::Ptr(wptr),
-                    KernelArg::Ptr(y),
-                    KernelArg::I32(m as i32),
-                    KernelArg::I32(w.n as i32),
-                    KernelArg::I32(w.k as i32),
-                    KernelArg::I32(x_stride as i32),
-                    KernelArg::I32(y_stride as i32),
-                    KernelArg::I32(flags as i32),
-                    KernelArg::F32(aux),
-                ];
-                if self.be.launch_wg(kname, &args, [grid_n * grid_y, 1, 1], 1).is_ok() {
-                    return Ok(());
+                if grid_n.saturating_mul(grid_y) >= 128 {
+                    let args = [
+                        KernelArg::Ptr(x),
+                        KernelArg::Ptr(wptr),
+                        KernelArg::Ptr(y),
+                        KernelArg::I32(m as i32),
+                        KernelArg::I32(w.n as i32),
+                        KernelArg::I32(w.k as i32),
+                        KernelArg::I32(x_stride as i32),
+                        KernelArg::I32(y_stride as i32),
+                        KernelArg::I32(flags as i32),
+                        KernelArg::F32(aux),
+                    ];
+                    if self.be.launch_wg(kname, &args, [grid_n * grid_y, 1, 1], 1).is_ok() {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -2642,34 +2729,29 @@ impl GpuModel {
             other => return Err(format!("no multi-token GEMV kernel for ggml type {other}")),
         };
         let grid = (w.n.div_ceil(16)).max(1) as u32;
-        // The multi-token kernels handle at most 8 tokens per launch (HM_MT_MAXM);
-        // for a larger prefill chunk dispatch 8-token groups with pointer offsets.
-        let mut off = 0usize;
-        while off < m {
-            let mm = (m - off).min(8);
-            let yg = y + (off * y_stride) as u64 * 4;
-            let xg = x + (off * x_stride) as u64 * 4;
-            self.be
-                .launch_wg(
-                    name,
-                    &[
-                        KernelArg::Ptr(yg),
-                        KernelArg::Ptr(xg),
-                        KernelArg::Ptr(w.ptr),
-                        KernelArg::U32(w.n as u32),
-                        KernelArg::U32(w.k as u32),
-                        KernelArg::U32(flags),
-                        KernelArg::F32(aux),
-                        KernelArg::U32(mm as u32),
-                        KernelArg::U32(x_stride as u32),
-                        KernelArg::U32(y_stride as u32),
-                    ],
-                    [grid, 1, 1],
-                    256,
-                )
-                .map_err(|e| format!("launch {name}: {e}"))?;
-            off += mm;
-        }
+        // The multi-token kernels handle at most 8 tokens per work-group slice
+        // (HM_MT_MAXM); all slices of a chunk run in one launch (grid.y) so the
+        // same weight rows are read close together and hit in L2 instead of
+        // re-reading the matrix once per 8-token launch.
+        self.be
+            .launch_wg(
+                name,
+                &[
+                    KernelArg::Ptr(y),
+                    KernelArg::Ptr(x),
+                    KernelArg::Ptr(w.ptr),
+                    KernelArg::U32(w.n as u32),
+                    KernelArg::U32(w.k as u32),
+                    KernelArg::U32(flags),
+                    KernelArg::F32(aux),
+                    KernelArg::U32(m as u32),
+                    KernelArg::U32(x_stride as u32),
+                    KernelArg::U32(y_stride as u32),
+                ],
+                [grid, m.div_ceil(8) as u32, 1],
+                256,
+            )
+            .map_err(|e| format!("launch {name}: {e}"))?;
         Ok(())
     }
 
@@ -5148,6 +5230,7 @@ impl GpuModel {
             }
         }
         self.be.sync_inner().map_err(|e| e.to_string())?;
+        self.pts(layer * PTS_PER_LAYER + 6);
         if prof {
             moe_prof(0, tphase.elapsed().as_nanos() as u64);
             moe_prof(7, 1);
@@ -5334,16 +5417,19 @@ impl GpuModel {
             }
         }
         self.bar()?;
+        self.pts(layer * PTS_PER_LAYER + 7);
         if prof {
             moe_prof(3, tphase.elapsed().as_nanos() as u64);
             tphase = Instant::now();
         }
 
         // 4b. Expert-major job tables: group hit uses by expert base and pack
-        // up to 4 tokens per job so one weight decode serves all of them.
+        // up to 8 tokens per job so one weight decode serves all of them
+        // (HM_MOE_MAXM in the grouped kernels).
         let topk_cfg = topk;
         let max_uses = PREFILL_MAX_BATCH * topk_cfg;
-        let ptr_entries = max_uses * 4;
+        let job_slots = 8usize;
+        let ptr_entries = max_uses * job_slots;
         let ptr_bytes = ptr_entries * 8;
         let mut meta_host: Vec<u32> = vec![0; m];
         let mut by_base: std::collections::HashMap<u64, Vec<(usize, usize)>> =
@@ -5363,10 +5449,10 @@ impl GpuModel {
         let mut job_xa: Vec<u64> = Vec::new();
         let mut job_yd: Vec<u64> = Vec::new();
         for (base, entries) in by_base.into_iter() {
-            for chunk in entries.chunks(4) {
+            for chunk in entries.chunks(job_slots) {
                 job_base.push(base);
                 job_m.push(chunk.len() as u32);
-                for mslot in 0..4usize {
+                for mslot in 0..job_slots {
                     let (b, i) = if mslot < chunk.len() { chunk[mslot] } else { chunk[0] };
                     job_x.push(wsbs[b].mixed);
                     job_yg.push(wsbs[b].gu + (i * ff) as u64 * 4);
@@ -5391,7 +5477,11 @@ impl GpuModel {
                 }
                 if n_jobs > 0 {
                     self.be
-                        .copy_h2d_async(self.moe_use_dev[a], dst as *const u8, n_jobs * 4 * 8)
+                        .copy_h2d_async(
+                            self.moe_use_dev[a],
+                            dst as *const u8,
+                            n_jobs * job_slots * 8,
+                        )
                         .map_err(|e| format!("mt copy job ptrs {a}: {e}"))?;
                 }
             }
@@ -5425,6 +5515,7 @@ impl GpuModel {
         }
 
         // 5. routed gate/up: one job launch per unique-expert token group
+        self.pts(layer * PTS_PER_LAYER + 8);
         if n_jobs > 0 {
             self.be
                 .launch_wg(
@@ -5446,6 +5537,7 @@ impl GpuModel {
                 .map_err(|e| format!("mt hm_moe_gu_grouped_iq4: {e}"))?;
             self.bar()?;
         }
+        self.pts(layer * PTS_PER_LAYER + 9);
         // 6. routed + shared act and shared gate for all tokens (one launch)
         let sg_off = (2 * topk_cfg * ff) as u32;
         self.be
@@ -5470,6 +5562,7 @@ impl GpuModel {
             )
             .map_err(|e| format!("mt hm_moe_act_uses_mt: {e}"))?;
         self.bar()?;
+        self.pts(layer * PTS_PER_LAYER + 10);
         // 7. routed down: grouped Q4_K jobs + shared down batched GEMV
         if n_jobs > 0 {
             self.be
@@ -5493,6 +5586,7 @@ impl GpuModel {
         let y_sh = self.wsb_base + (self.ws_off.downs + topk_cfg * n) as u64 * 4;
         let x_sh = self.wsb_base + (self.ws_off.acts + topk_cfg * ff) as u64 * 4;
         self.launch_gemv_mt(mw.down.ty, y_sh, x_sh, &mw.down, 0, 0.0, m, stride, stride)?;
+        self.pts(layer * PTS_PER_LAYER + 11);
         if std::env::var_os("HAOMANA_MOE_GPU_PROF").is_some() {
             self.be.sync_inner().map_err(|e| e.to_string())?;
             moe_prof(12, (tphase.elapsed().as_nanos()) as u64);
@@ -5584,6 +5678,7 @@ impl GpuModel {
             )
             .map_err(|e| format!("mt hm_moe_combine_uses_mt: {e}"))?;
         self.bar()?;
+        self.pts(layer * PTS_PER_LAYER + 12);
         if std::env::var_os("HAOMANA_MOE_GPU_PROF").is_some() {
             self.be.sync_inner().map_err(|e| e.to_string())?;
             moe_prof(13, (tphase.elapsed().as_nanos()) as u64);
@@ -5894,6 +5989,7 @@ impl GpuModel {
             )
             .map_err(|e| format!("hm_gr_norm_w_mt: {e}"))?;
         self.bar()?;
+        self.pts(layer * PTS_PER_LAYER + 16);
         let o = &self.ws_off;
         let xq0 = self.ws_field0(o.xq);
         let lo0 = self.ws_field0(o.lo);
@@ -5901,35 +5997,32 @@ impl GpuModel {
         self.launch_gemv_mt(w_down.ty, lo0, xq0, &w_down, 2, 1.0f32 / hc as f32, m, stride, stride)?;
         self.launch_gemv_mt(w_inject.ty, inj0, xq0, &w_inject, 1, 0.0, m, stride, stride)?;
         self.bar()?;
+        self.pts(layer * PTS_PER_LAYER + 17);
         let mixed0 = self.ws_field0(o.mixed);
         let xn0 = self.ws_field0(o.xn);
-        let mut off = 0usize;
-        while off < m {
-            let mm = (m - off).min(4);
-            let shift = (off * stride) as u64 * 4;
-            self.be
-                .launch_wg(
-                    "hm_gr_up_mix_mt",
-                    &[
-                        KernelArg::Ptr(mixed0 + shift),
-                        KernelArg::Ptr(lo0 + shift),
-                        KernelArg::Ptr(w_up.ptr),
-                        KernelArg::Ptr(xn0 + shift),
-                        KernelArg::U32(n as u32),
-                        KernelArg::U32(w_up.k as u32),
-                        KernelArg::U32(hc as u32),
-                        KernelArg::U32(w_up.ty),
-                        KernelArg::U32(w_up.row_bytes as u32),
-                        KernelArg::U32(mm as u32),
-                        KernelArg::U32(stride as u32),
-                        KernelArg::U32(stride as u32),
-                    ],
-                    [n.div_ceil(8) as u32, 1, 1],
-                    256,
-                )
-                .map_err(|e| format!("hm_gr_up_mix_mt: {e}"))?;
-            off += mm;
-        }
+        // One launch for the whole chunk: kernel slice grid.y handles up to 8
+        // tokens per work-group (HM_MT_MAXM).
+        self.be
+            .launch_wg(
+                "hm_gr_up_mix_mt",
+                &[
+                    KernelArg::Ptr(mixed0),
+                    KernelArg::Ptr(lo0),
+                    KernelArg::Ptr(w_up.ptr),
+                    KernelArg::Ptr(xn0),
+                    KernelArg::U32(n as u32),
+                    KernelArg::U32(w_up.k as u32),
+                    KernelArg::U32(hc as u32),
+                    KernelArg::U32(w_up.ty),
+                    KernelArg::U32(w_up.row_bytes as u32),
+                    KernelArg::U32(m as u32),
+                    KernelArg::U32(stride as u32),
+                    KernelArg::U32(stride as u32),
+                ],
+                [n.div_ceil(8) as u32, m.div_ceil(8) as u32, 1],
+                256,
+            )
+            .map_err(|e| format!("hm_gr_up_mix_mt: {e}"))?;
         self.bar()?;
         Ok(())
     }
@@ -6013,6 +6106,7 @@ impl GpuModel {
         self.launch_gemv_mt(alpha_w.ty, self.ws_field0(o.alpha), mixed0, &alpha_w, 0, 0.0, m, stride, stride)?;
         self.launch_gemv_mt(beta_w.ty, self.ws_field0(o.beta_raw), mixed0, &beta_w, 0, 0.0, m, stride, stride)?;
         self.bar()?;
+        self.pts(layer * PTS_PER_LAYER + 13);
         for (b, ws) in wsbs.iter().enumerate() {
             self.gdn_recur_dev(layer, ws)?;
             if let Some(m) = &self.mtp {
@@ -6039,6 +6133,7 @@ impl GpuModel {
                 }
             }
         }
+        self.pts(layer * PTS_PER_LAYER + 14);
         self.launch_gemv_mt(
             out_w.ty,
             self.ws_field0(o.block_out),
@@ -6127,6 +6222,7 @@ impl GpuModel {
             g += mm;
         }
         self.bar()?;
+        self.pts(layer * PTS_PER_LAYER + 13);
         let cfg = &self.model.cfg;
         let width_cap = cfg.idx_top_k + cfg.idx_block - 1;
         let old_attn = std::env::var_os("HAOMANA_QSA_ATTN_OLD").is_some();
@@ -6144,6 +6240,7 @@ impl GpuModel {
                 self.qsa_norm_rope_dev(layer, pos0 + b, ws)?;
             }
             self.bar()?;
+            self.pts(layer * PTS_PER_LAYER + 14);
             let scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
             let group = cfg.n_head / cfg.n_head_kv;
             self.be
@@ -6167,6 +6264,7 @@ impl GpuModel {
                 )
                 .map_err(|e| format!("hm_qsa_attn_v2_mt: {e}"))?;
             self.bar()?;
+            self.pts(layer * PTS_PER_LAYER + 15);
             let o_w2 = match self.layers[layer].attn {
                 AttnW::Qsa { o, .. } => o,
                 _ => return Err(format!("qsa_layer_mt called on recurrent layer {layer}")),
@@ -6257,6 +6355,11 @@ impl GpuModel {
         let moe_prof_on = std::env::var_os("HAOMANA_MOE_PROF").is_some();
         if moe_prof_on {
             moe_prof_reset();
+            pref_prof_reset();
+        }
+        let ts_on = std::env::var_os("HAOMANA_PREFILL_TS").is_some();
+        if ts_on {
+            PREFILL_TS.with(|c| c.set(0));
         }
         let chunk_t0 = Instant::now();
         let fresh_session = s.pos == 0 || s.gpu_tag != self.state_tag;
@@ -6287,6 +6390,9 @@ impl GpuModel {
                 .map_err(|e| format!("upload r (slot {b}): {e}"))?;
         }
         self.bar()?;
+        if moe_prof_on {
+            pref_prof(8, chunk_t0.elapsed().as_nanos() as u64);
+        }
         if self.mtp.is_some() && self.dflash.is_none() {
             self.mtp_prefill_begin(fresh_session, pos0, chunk[0])?;
         }
@@ -6303,6 +6409,7 @@ impl GpuModel {
         let state_len = (cfg.ple_conv_kernel.max(1) - 1).max(1) * cfg.ple_dilation;
         let mut pending_write = false;
         for layer in 0..cfg.n_layer {
+            self.pts(layer * PTS_PER_LAYER);
             if let Some(d) = &self.dflash {
                 if d.capture_tap_enabled(layer) {
                     if pending_write {
@@ -6326,6 +6433,8 @@ impl GpuModel {
                     }
                     pending_write = false;
                 }
+                let tp = Instant::now();
+                self.pts(layer * PTS_PER_LAYER + 18);
                 for b in 0..m {
                     let p = pos0 + b;
                     let t0 = chunk[b];
@@ -6334,27 +6443,64 @@ impl GpuModel {
                     let head = (s.ple_head + b) % state_len;
                     self.ple_update_ws(&wsbs[b], t0, p1, p2, head, b, true)?;
                 }
+                self.pts(layer * PTS_PER_LAYER + 19);
+                if moe_prof_on {
+                    pref_prof(7, tp.elapsed().as_nanos() as u64);
+                }
             }
+            let tp = Instant::now();
             self.gr_read_mt(layer, false, pending_write, &wsbs)?;
             pending_write = false;
+            self.pts(layer * PTS_PER_LAYER + 1);
+            if moe_prof_on {
+                pref_prof(0, tp.elapsed().as_nanos() as u64);
+            }
+            let tp = Instant::now();
             if cfg.recurrent_layers[layer] {
                 self.gdn_layer_mt(layer, &wsbs)?;
+                if moe_prof_on {
+                    pref_prof(1, tp.elapsed().as_nanos() as u64);
+                }
             } else {
                 self.qsa_layer_mt(layer, pos0, &wsbs)?;
+                if moe_prof_on {
+                    pref_prof(2, tp.elapsed().as_nanos() as u64);
+                }
             }
+            self.pts(layer * PTS_PER_LAYER + 2);
             pending_write = true;
+            let tp = Instant::now();
             self.gr_read_mt(layer, true, pending_write, &wsbs)?;
+            self.pts(layer * PTS_PER_LAYER + 3);
+            if moe_prof_on {
+                pref_prof(3, tp.elapsed().as_nanos() as u64);
+            }
+            let tp = Instant::now();
             self.moe_pre_mt(layer, m)?;
+            self.pts(layer * PTS_PER_LAYER + 4);
+            if moe_prof_on {
+                pref_prof(4, tp.elapsed().as_nanos() as u64);
+            }
+            let tp = Instant::now();
             // Hide the staging copy of the previous layer's admitted experts in
             // this layer's dense + router GPU window.
             self.stage_pump_copy(PUMP_MAX)?;
+            self.pts(layer * PTS_PER_LAYER + 5);
+            if moe_prof_on {
+                pref_prof(5, tp.elapsed().as_nanos() as u64);
+            }
             if std::env::var_os("HAOMANA_MOE_LEGACY").is_some() {
                 for b in 0..m {
                     self.batch_route_slot.set(b);
                     self.moe_layer_dev_post(layer, &wsbs[b], &admits[b])?;
                 }
+                self.pts(layer * PTS_PER_LAYER + 12);
             } else {
+                let tp = Instant::now();
                 self.moe_layer_mt(layer, &wsbs, &admits, true)?;
+                if moe_prof_on {
+                    pref_prof(6, tp.elapsed().as_nanos() as u64);
+                }
             }
             pending_write = true;
         }
@@ -6421,6 +6567,45 @@ impl GpuModel {
                 self.maybe_decay_freq(ntok);
             }
         }
+        if ts_on {
+            PREFILL_TS.with(|c| c.set(usize::MAX));
+            let n = cfg.n_layer * PTS_PER_LAYER;
+            let ts = unsafe { std::slice::from_raw_parts(self.pinned_seq as *const u64, n) };
+            let mut d = [0f64; 12];
+            for l in 0..cfg.n_layer {
+                let b = l * PTS_PER_LAYER;
+                for k in 0..12 {
+                    let a = ts[b + k];
+                    let bv = ts[b + k + 1];
+                    d[k] += (bv.wrapping_sub(a)) as f64 * 0.0515 / 1000.0;
+                }
+            }
+            let sub = |a: usize, bb: usize| (ts[bb].wrapping_sub(ts[a])) as f64 * 0.0515 / 1000.0;
+            let (mut gp, mut gr, mut go, mut qp, mut qr, mut qa) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+            let (mut gnorm, mut gdn, mut gup, mut g2norm, mut g2dn, mut g2up, mut ple) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+            for l in 0..cfg.n_layer {
+                let b = l * PTS_PER_LAYER;
+                ple += sub(b + 18, b + 19);
+                // attn gr_read would be b0->b1 but ple (layer 1) sits between;
+                // gr1 sub-phases are measured from the gr_read_mt marks.
+                if cfg.recurrent_layers[l] {
+                    gp += sub(b + 1, b + 13);
+                    gr += sub(b + 13, b + 14);
+                    go += sub(b + 14, b + 2);
+                } else {
+                    qp += sub(b + 1, b + 13);
+                    qr += sub(b + 13, b + 14) + sub(b + 15, b + 2);
+                    qa += sub(b + 14, b + 15);
+                }
+            }
+            // gr2 sub-phases (layer L): gr2 spans b2->b3; gr1 g3 is not marked separately,
+            let _ = (gnorm, gdn, gup, g2norm, g2dn, g2up);
+            eprintln!(
+                "[prefill-gpu] m={m} gr1+ple={:.1} att={:.1} gr2={:.1} pre={:.1} pump={:.1} sync={:.1} routeh={:.1} jobprep={:.1} gu={:.1} act={:.1} down={:.1} cpu+comb={:.1} ms | ple={:.1} gdn[proj={:.1} recur={:.1} out={:.1}] qsa[proj={:.1} rope+o={:.1} attn={:.1}]",
+                d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
+                ple, gp, gr, go, qp, qr, qa
+            );
+        }
         if moe_prof_on {
             eprintln!(
                 "[prefill-prof] m={m} layers={:.2}ms total={:.2}ms ({:.2} ms/tok)",
@@ -6428,6 +6613,7 @@ impl GpuModel {
                 tok_start.elapsed().as_secs_f64() * 1e3,
                 tok_start.elapsed().as_secs_f64() * 1e3 / m.max(1) as f64
             );
+            pref_prof_print();
             moe_prof_print();
         }
         if stats_on {
