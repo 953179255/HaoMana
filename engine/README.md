@@ -945,3 +945,17 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
   - verify 窗口（m=2）启用 SLM MoE：verify 层耗时略降但端到端 MTP 仍 34 ms/tok（瓶颈是每层 CPU miss 与路由同步），已恢复 `m>=32` 门控。
   - 上轮遗留：`HAOMANA_CPU_EXPERT=0` + 大 chunk 曾在 `slot_addr` 越界 panic（`resolve_experts_stream` 时钟淘汰未限制在 `cache_pool_end` 内），本轮未修，仍建议保持 CPU miss 路径。
 - **验收**：lib 单测 3/3 PASS；`gpu_kernels_check`、`mt_check`、`qsa_attn_check`、`batch_check`、`gpu_batch_check`、`slm_gemm_check`、`split_check` 全 PASS；530t 贪心输出与基线一致。新增示例 `slm_gemm_check.rs`、`split_check.rs`。
+
+## 第五轮：直接移植 Aila/Aurex 的 BF16 grouped GEMM（2026-12-18 上午，里程碑 1）
+
+用户明确要求照抄 Aila 架构。Aila（MIT）把预填充算力做在 **BF16 预反量化 + 大 chunk + GPU 流式专家** 上，其核心算子是 Aurex 的 `GroupedGemmBf16Xe2SlmKernel`（BM=128、BN=256、BK=16、32 线程 WG、双缓冲 24 KiB SLM → 每 Xe 核 2 个 WG）。
+
+- **已移植内核**（`kernels/src/xmx_gemm.cpp`，注明 MIT 来源）：
+  - `xmx_gg_bf16`（`HmGgBf16Xmx`）：在 Aurex 内核基础上增加 f32 输入行（加载时转 bf16，数值语义与原 GEMV 一致）、显式 `x_stride`/`y_stride`、`flags&2` silu(aux·x) 与 `flags&3` bf16 舍入尾声，f32 输出；一次发射由设备 `offsets` 解析每个专家的行区间。
+  - `xmx_dequant`（`HmDequantXmx`）：GGUF Q5_K/Q8_0/Q6_K/IQ4_XS/Q4_K 原始块 → bf16 行主序；复用已对拍过的 `slm_decode32` / `decode_iq4_32` / `decode_q4k_32`，`gg_bf16_check` 验证 max_abs=0（逐位一致）。
+- **实测（B570，`examples/gg_bf16_check.rs`）**：
+  - 数值：跨专家/空专家/边界行/奇异 stride 全部 PASS（f32 输出 rel_l2 ≤6.4e-7）。
+  - 性能：dense 形 M=512 N=8192 K=2048 **20.6 TFLOPS**；MoE band 8×256 行 N=1024 K=2048 **23.9 TFLOPS**；16×64 行 **25.1 TFLOPS（按 128 行补齐计）**；M=64 时因 BM=128 补齐为 **8.1 TFLOPS（有效）/16.2（补齐）**——比现有 SLM 瓦片内核（3.9 TFLOPS）高一个量级。
+- **已接入但默认关闭的稠密路径**（`HAOMANA_XMX_GG=1`，`launch_gemv_mt` 顶部）：去量化到 48 MiB bf16 scratch 后跑 `xmx_gg_bf16`，逐 token 输出与基线一致；但 **chunk=64 下反而变慢**（530t 4.37 s vs 3.0 s）：每 64 token 都要重付全部稠密权重的去量化写回（~6 GB/chunk）+ M=64→128 补齐 + 每个 GEMM 后必须等 scratch 释放。因此保持 opt-in，等大 chunk 管线一起启用。默认路径回归 530t 3.09 s、输出与基线一致。
+- **下一步（里程碑 2，Aila 真正拉开差距的地方）**：抄 Aila 的预填充主循环——chunk 1024–8192、每 token 工作区从 ~600 KiB 压到 ~90 KiB（bf16 激活 + 复用 PLE/QSA 临时区）、专家按层 band（≤16 专家）从 pinned 主机池经独立 copy 队列流式进 VRAM、`xmx_dequant` 一次 → `xmx_gg_bf16` 跑完该 band 的所有行、双 bank 重叠；dense 走同一 `xmx_dequant`+`xmx_gg_bf16`。这是把有效算力从当前 ~1 TFLOPS 推到 4 TFLOPS 级、把 180 tok/s 拉向 600+ 的唯一路径。
+- **验收**：`gg_bf16_check` PASS；默认 530t 输出与基线逐 token 一致；原有内核检查保持通过（本轮未改其内核）。

@@ -142,6 +142,8 @@ mod imp {
         ("_ZTSN5hmxmx15HmMoeDownQ4KXmxE", "xmx_moe_down"),
         ("_ZTSN5hmxmx12HmSplitQ8XmxE", "xmx_split_q8"),
         ("_ZTSN5hmxmx13HmTile32Q8XmxE", "xmx_tile32_q8"),
+        ("_ZTSN5hmxmx11HmGgBf16XmxE", "xmx_gg_bf16"),
+        ("_ZTSN5hmxmx12HmDequantXmxE", "xmx_dequant"),
     ];
 
     pub type ZeResult = u32;

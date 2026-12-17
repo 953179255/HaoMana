@@ -1033,4 +1033,200 @@ extern "C" void hm_xmx_launch_q5k_m32(
         HmGemmQ5KXmx4{x, w, y, M, N, K, x_stride, y_stride, flags, aux});
 }
 
+
+// ---------------------------------------------------------------- BF16 grouped GEMM (Aila/Aurex port)
+// Ported from Aurex's GroupedGemmBf16Xe2SlmKernel (MIT license, Copyright
+// (c) 2026 Blackwood416). BM=128 x BN=256 x BK=16, 32-thread work-group,
+// two 12 KiB SLM stages (24 KiB total -> 2 work-groups per Xe core on
+// Battlemage). One launch resolves each expert's row range from the device
+// offsets array; W is pre-dequantised bf16 [experts][N][K]. Inputs are f32
+// rows (round-to-bf16 on load, matching the GEMV path) with an explicit row
+// stride; output is f32 with its own row stride and the same optional
+// silu(aux*x) / bf16-round epilogue flags as the SLM tile kernels.
+struct HmGgBf16Xmx {
+    const float* A;
+    const bf16* W;
+    const int32_t* offsets;
+    float* C;
+    int num_experts, total_tokens, N, K, x_stride, y_stride, grid_n, flags;
+    float aux;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int BM = 128, BN = 256, BK = 16;
+        constexpr int ABytes = BM * BK * 2;
+        constexpr int BTileBytes = BK * 16 * 2;
+        constexpr int StageBytes = ABytes + BN * BK * 2;
+        esimd::slm_init<2 * StageBytes>();
+        const int gid = (int)it.get_group(0);
+        const int tid = (int)it.get_local_id(0);
+        int mt = gid / grid_n;
+        const int n0 = (gid % grid_n) * BN;
+        int expert = 0, m0 = 0, end = 0;
+        for (; expert < num_experts; ++expert) {
+            const int s = offsets[expert], e = offsets[expert + 1];
+            if (s < 0 || e > total_tokens || e <= s) continue;
+            const int tiles = (e - s - 1) / BM + 1;
+            if (mt < tiles) { m0 = s + mt * BM; end = e; break; }
+            mt -= tiles;
+        }
+        if (expert == num_experts) return;
+        const bf16* w = W + (size_t)expert * (size_t)N * (size_t)K;
+        auto stage = [&](int bank, int k0) SYCL_ESIMD_FUNCTION {
+            const int base = bank * StageBytes;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int row = m0 + tid * 4 + r;
+                esimd::simd<bf16, BK> av(0.0f);
+                if (row < end) {
+                    esimd::simd<float, BK> xf = esimd::block_load<float, BK>(
+                        A + (size_t)row * (size_t)x_stride + k0);
+                    av = esimd::convert<bf16>(xf);
+                }
+                esimd::slm_block_store<bf16, BK>(base + (tid * 4 + r) * BK * 2, av);
+            }
+            const int col = n0 + tid * 8;
+            esimd::simd<uint32_t, 8> wcol[8];
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                wcol[c] = 0u;
+                if (col + c < N) {
+                    const auto* p = w + (size_t)(col + c) * (size_t)K + k0;
+                    esimd::simd<bf16, BK> v = esimd::block_load<bf16, BK>(p);
+                    wcol[c] = v.template bit_cast_view<uint32_t>().read();
+                }
+            }
+            const int bbase = base + ABytes + (tid / 2) * BTileBytes + (tid % 2) * 32;
+#pragma unroll
+            for (int kp = 0; kp < BK / 2; ++kp) {
+                esimd::simd<uint32_t, 8> packed;
+#pragma unroll
+                for (int c = 0; c < 8; ++c) packed[c] = wcol[c][kp];
+                esimd::slm_block_store<uint32_t, 8>(bbase + kp * 64, packed);
+            }
+        };
+        const int tm = (tid / 8) * 32;
+        const int tn = (tid % 8) * 32;
+        esimd::simd<float, 128> acc[4][2];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            acc[r][0] = 0.0f;
+            acc[r][1] = 0.0f;
+        }
+        stage(0, 0);
+        esimd::barrier();
+        for (int k0 = 0; k0 < K; k0 += BK) {
+            const int bank = (k0 / BK) & 1;
+            const int base = bank * StageBytes;
+            if (k0 + BK < K) stage(bank ^ 1, k0 + BK);
+            esimd::simd<bf16, 256> b[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int addr = base + ABytes + (tn / 16 + j) * BTileBytes;
+                b[j].template select<128, 1>(0) = esimd::slm_block_load<bf16, 128>(addr);
+                b[j].template select<128, 1>(128) = esimd::slm_block_load<bf16, 128>(addr + 256);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                auto a = esimd::slm_block_load<bf16, 128>(base + (tm + i * 8) * BK * 2);
+#pragma unroll
+                for (int j = 0; j < 2; ++j)
+                    acc[i][j] = esimd::xmx::dpas<8, 8, float, float, bf16, bf16>(acc[i][j], b[j], a);
+            }
+            if (k0 + BK < K) esimd::barrier();
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int row = m0 + tm + i * 8 + r;
+                if (row >= end) continue;
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int col = n0 + tn + j * 16;
+                    if (col >= N) continue;
+                    esimd::simd<float, 16> v = acc[i][j].template select<16, 1>(r * 16);
+                    if (flags & 2) {
+                        v = v * aux;
+                        v = v / (1.0f + esimd::exp(-v));
+                    }
+                    if (flags & 3) {
+                        v = esimd::convert<float>(esimd::convert<bf16>(v));
+                    }
+                    float* dst = C + (size_t)row * (size_t)y_stride + col;
+                    if (N - col >= 16 && (col & 15) == 0 && ((y_stride & 3) == 0))
+                        esimd::block_store<float, 16>(dst, v);
+                    else
+                        for (int c = 0; c < 16 && col + c < N; ++c) dst[c] = v[c];
+                }
+            }
+        }
+    }
+};
+
+// Dequantise one GGUF-quantised matrix (raw row blocks) into a contiguous
+// bf16 [rows][K] buffer. One work-item handles 32 consecutive K values (the
+// natural block granularity of every supported format).
+struct HmDequantXmx {
+    const uint8_t* src;
+    bf16* dst;
+    int n_rows, chunks_per_row, row_bytes, ty;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int gid = (int)it.get_group(0);
+        const int tid = (int)it.get_local_id(0);
+        const long cid = (long)gid * 32 + tid;
+        const long total = (long)n_rows * chunks_per_row;
+        if (cid >= total) return;
+        const int row = (int)(cid / chunks_per_row);
+        const int kb = (int)(cid % chunks_per_row);
+        const int k0 = kb * 32;
+        const uint8_t* wrow = src + (size_t)row * (size_t)row_bytes;
+        esimd::simd<bf16, 32> bv;
+        if (ty == 13) {
+            bv = slm_decode32<0>(wrow, k0);
+        } else if (ty == 8) {
+            bv = slm_decode32<1>(wrow, k0);
+        } else if (ty == 14) {
+            bv = slm_decode32<2>(wrow, k0);
+        } else if (ty == 23) {
+            esimd::simd<float, 16> kv;
+            kv[0] = -127.0f; kv[1] = -104.0f; kv[2] = -83.0f; kv[3] = -65.0f;
+            kv[4] = -49.0f;  kv[5] = -35.0f;  kv[6] = -22.0f; kv[7] = -10.0f;
+            kv[8] = 1.0f;    kv[9] = 13.0f;   kv[10] = 25.0f; kv[11] = 38.0f;
+            kv[12] = 53.0f;  kv[13] = 69.0f;  kv[14] = 89.0f; kv[15] = 113.0f;
+            bv = decode_iq4_32(wrow, k0, kv);
+        } else {
+            bv = decode_q4k_32(wrow, k0);
+        }
+        esimd::block_store<bf16, 32>((dst + cid * 32), bv);
+    }
+};
+
+extern "C" void hm_xmx_launch_gg_bf16(
+    sycl::queue* q, const float* A, const bf16* W, const int32_t* offsets, float* C,
+    int num_experts, int total_tokens, int N, int K, int x_stride, int y_stride,
+    int flags, float aux) {
+    const int grid_n = (N + 255) / 256;
+    const size_t grid_m = (size_t)(total_tokens / 128) + (size_t)num_experts;
+    q->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(grid_m * (size_t)grid_n * 32), sycl::range<1>(32)),
+        HmGgBf16Xmx{A, W, offsets, C, num_experts, total_tokens, N, K, x_stride, y_stride,
+                    grid_n, flags, aux});
+}
+
+extern "C" void hm_xmx_launch_dequant(
+    sycl::queue* q, const uint8_t* src, void* dst, int n_rows, int chunks_per_row,
+    int row_bytes, int ty) {
+    const long total = (long)n_rows * chunks_per_row;
+    const size_t wgs = (size_t)((total + 31) / 32);
+    q->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
+        HmDequantXmx{src, (bf16*)dst, n_rows, chunks_per_row, row_bytes, ty});
+}
+
 }  // namespace hmxmx

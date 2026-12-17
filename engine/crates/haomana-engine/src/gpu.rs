@@ -933,6 +933,13 @@ pub struct GpuModel {
     /// Split-K partial slices scratch for the SLM Q8_0 tile (16 slices x
     /// prefill_batch x 256 f32).
     split_partial: u64,
+    /// BF16 weight scratch for the ported grouped-GEMM prefill path
+    /// (dequant quantised rows -> bf16, run xmx_gg_bf16).
+    gg_scratch: u64,
+    gg_scratch_bytes: u64,
+    gg_off_dev: u64,
+    gg_off_pinned: u64,
+    gg_off_m: Cell<usize>,
     /// Compact per-token routing weights for the prefill MoE combine kernel
     /// ([m][topk] f32), uploaded in one copy per layer.
     moe_w_dev: u64,
@@ -1867,6 +1874,12 @@ impl GpuModel {
         let split_partial = be
             .alloc_device(16 * prefill_batch * 256 * 4)
             .map_err(|e| format!("alloc split-k partial: {e}"))?;
+        let gg_scratch_bytes = 48usize * 1024 * 1024;
+        let gg_scratch = be
+            .alloc_device(gg_scratch_bytes)
+            .map_err(|e| format!("alloc gg bf16 scratch: {e}"))?;
+        let gg_off_dev = be.alloc_device(16).map_err(|e| format!("alloc gg offsets: {e}"))?;
+        let gg_off_pinned = be.alloc_host_pinned(16).map_err(|e| format!("alloc gg pinned: {e}"))?;
         let moe_w_dev = be
             .alloc_device(prefill_batch * topk * 4)
             .map_err(|e| format!("alloc moe routing weights: {e}"))?;
@@ -2128,7 +2141,7 @@ impl GpuModel {
         } else {
             (0u64, 0u64)
         };
-        let extra = 96u64 * 1024 * 1024 + mtp_extra as u64 + dflash_extra as u64 + tmp_bytes as u64; // states + ws + small weights + logits (+ MTP/DFlash/GPU miss temp)
+        let extra = (96u64 + 48) * 1024 * 1024 + mtp_extra as u64 + dflash_extra as u64 + tmp_bytes as u64; // states + ws + small weights + logits + bf16 scratch (+ MTP/DFlash/GPU miss temp)
         // Quantized QSA KV cache frees VRAM relative to the legacy f32 KV
         // buffers (which were not part of the old budget accounting); credit the
         // saving so it turns into extra expert cache slots.
@@ -2323,6 +2336,11 @@ impl GpuModel {
             ws_off,
             prefill_batch,
             split_partial,
+            gg_scratch,
+            gg_scratch_bytes: gg_scratch_bytes as u64,
+            gg_off_dev,
+            gg_off_pinned,
+            gg_off_m: Cell::new(usize::MAX),
             moe_w_dev,
             pinned_ple_mt,
             batch_mode: Cell::new(false),
@@ -2729,6 +2747,78 @@ impl GpuModel {
         x_stride: usize,
         y_stride: usize,
     ) -> Result<(), String> {
+        // Ported Aila/Aurex BF16 grouped GEMM path (opt-in HAOMANA_XMX_GG=1):
+        // dequantise the quantised weight matrix into bf16 scratch and run the
+        // 128x256x16 24-KiB-SLM kernel (measured 20-25 TFLOPS in gg_bf16_check).
+        if !self.quiet.get()
+            && m >= 8
+            && matches!(ty, 8 | 13 | 14)
+            && w.k % 32 == 0
+            && w.n > 0
+            && (w.n as u64) * (w.k as u64) * 2 <= self.gg_scratch_bytes
+            && x_stride % 4 == 0
+            && y_stride % 4 == 0
+            && std::env::var_os("HAOMANA_XMX_GG").map_or(false, |v| v != "0")
+        {
+            if self.gg_off_m.get() != m {
+                unsafe {
+                    let p = self.gg_off_pinned as *mut i32;
+                    *p = 0;
+                    *p.add(1) = m as i32;
+                }
+                self.be
+                    .copy_h2d_async(self.gg_off_dev, self.gg_off_pinned as *const u8, 8)
+                    .map_err(|e| format!("gg upload offsets: {e}"))?;
+                self.bar()?;
+                self.gg_off_m.set(m);
+            }
+            let chunks = (w.n as u64) * ((w.k / 32) as u64);
+            let wgs = ((chunks + 31) / 32).max(1) as u32;
+            self.be
+                .launch_wg(
+                    "xmx_dequant",
+                    &[
+                        KernelArg::Ptr(w.ptr),
+                        KernelArg::Ptr(self.gg_scratch),
+                        KernelArg::I32(w.n as i32),
+                        KernelArg::I32((w.k / 32) as i32),
+                        KernelArg::I32(w.row_bytes as i32),
+                        KernelArg::I32(ty as i32),
+                    ],
+                    [wgs, 1, 1],
+                    32,
+                )
+                .map_err(|e| format!("launch xmx_dequant: {e}"))?;
+            self.bar()?;
+            let grid_n = w.n.div_ceil(256);
+            let grid_m = m / 128 + 1;
+            self.be
+                .launch_wg(
+                    "xmx_gg_bf16",
+                    &[
+                        KernelArg::Ptr(x),
+                        KernelArg::Ptr(self.gg_scratch),
+                        KernelArg::Ptr(self.gg_off_dev),
+                        KernelArg::Ptr(y),
+                        KernelArg::I32(1),
+                        KernelArg::I32(m as i32),
+                        KernelArg::I32(w.n as i32),
+                        KernelArg::I32(w.k as i32),
+                        KernelArg::I32(x_stride as i32),
+                        KernelArg::I32(y_stride as i32),
+                        KernelArg::I32(grid_n as i32),
+                        KernelArg::I32(flags as i32),
+                        KernelArg::F32(aux),
+                    ],
+                    [(grid_m * grid_n) as u32, 1, 1],
+                    32,
+                )
+                .map_err(|e| format!("launch xmx_gg_bf16: {e}"))?;
+            // Scratch is reused by the next dequant: wait for this GEMM before
+            // returning so a following call cannot overwrite W mid-read.
+            self.bar()?;
+            return Ok(());
+        }
         // Small-N, long-K Q8_0 projections (hc down: N=256, K=8192) split K
         // across 16 WGs of the SLM tile kernel and reduce with one launch.
         if !self.quiet.get()
