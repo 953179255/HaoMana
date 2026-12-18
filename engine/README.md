@@ -994,3 +994,17 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
   - Aila（`aila推理引擎/scripts/bench.py --filler 400 --ctx 8192 --gen 48`，7860t 提示）：no-MTP 预填充 777.7 tok/s（TTFT 10.1 s），解码 30.59 tok/s（32.69 ms/tok）；`--mtp` 预填充 760.8 tok/s，解码 46.56 tok/s（21.48 ms/tok）。
   - 短提示（530t 合成 bench）：Aila pp ≈360 tok/s、tg ≈78 tok/s；HaoMana 530t 预填充 240 tok/s、解码 34 ms/tok（29 tok/s）。差距主要在长上下文 QSA 与 MoE/稠密内核有效算力。
 - **负结果/观察**：chunk 4096 相对 2048/1024 在 530t/1712t/4120t 上没有显著预填充收益；不发散改 clamp（8192 需 1.1 GiB 工作区且收益未知）。长上下文（>2048）耗时随 QSA 二次增长，是下一步重点。
+
+## 第八轮：MTP 预填充批大小修复 + 验证窗提交/缓存优化（2026-12-18）
+
+- **根因**：`prefill_tokens` 在 MTP 开启时把预填充 chunk 强制压到 `batch=4`（`mtp_prefill_after` 的 pinned embedding 只有 5 槽），导致 530t 预填充从正常 2.0 s 膨胀到 **11.7 s**（132 个小 chunk 逐个做 MoE 路由/CPU miss）。
+- **修复**：
+  - 去掉 MTP 下的 `batch.min(4)` 限制；`load_mtp` 按 `max(5, prefill_batch)` 分配 pinned embedding 槽（默认 1024 槽多占约 8 MiB pinned host），`mtp_cell_run` 校验槽位。
+  - `commit_verify_routes` 不再每轮同步等待 staging DMA（`sync_inner + stage_wait`），改为只入队；在下一轮 `spec_step` 的 draft 链之后统一 `stage_wait`，把等待藏进 draft 时间。
+  - 大 chunk 流式 MoE 虽然不写专家缓存，但预填充路由本身是强热度信号：开启 LFU 时把 prompt 路由频率记入 `cache_freq`，首个解码 token 优先准入 prompt 热点专家。
+- **实测（B570，530t 提示，贪心，MTP drafts=1）**：
+  - 预填充：**11.7 s → 2.23 s（约 5.3×）**；同条件非 MTP 为 1.92 s，MTP 额外开销从 +9.7 s 降到 **+0.31 s**。
+  - 预填充后 60 token 解码：普通 1.87 s（32 ms/tok，81.6% 命中）；MTP 2.07 s（35 ms/tok，80.4% 命中）。MTP 稳态每轮约 draft 4.0 ms + verify 48–50 ms + commit 0.5–1.5 ms，连续 100% 接受时 ≈26.5 ms/token，与非 MTP 稳态基本持平；冷启动缓存预热阶段仍略慢。
+  - 200 token 连续生成：普通 27 ms/tok（92.0% 命中）vs MTP 30 ms/tok（91.0% 命中）。
+- **验收**：lib 单测 3/3；8 个内核检查全部 exit 0；530t 普通/MTP drafts1/2 前 8 token、1050t 混合块、1t 提示 60 token 解码均与基线逐 token 一致。
+- **负结果（已回退）**：把 SLM XMX grouped MoE 门槛降到 m=2 反而慢（m=2 verify 49 vs 44 ms/tok）；小窗口改为逐行 decode v2 内核（共享一次 router 同步）也慢（37 vs 30 ms/tok，且命中降到 74%）。Aila 的 MTP 优势来自其 grouped XMX 专家内核 + L0 命令回放 + CPU miss 异步重叠，使 width=2 验证只有单 token 的约 1.2× 耗时；本引擎验证窗约 1.8×，当前受每 token MoE 专家权重解码吞吐限制，需内核级突破才能让 MTP 稳定快于普通解码。

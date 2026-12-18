@@ -16,6 +16,8 @@ use super::*;
 use std::path::{Path, PathBuf};
 
 pub(crate) const MTP_PIN_SLOTS: usize = 5;
+// Pinned embedding slots = max(MTP_PIN_SLOTS, prefill_batch) so a full prompt
+// chunk can stage each row's embedding without overwriting an in-flight H2D copy.
 
 #[allow(dead_code)]
 pub(crate) struct MtpDev {
@@ -100,6 +102,7 @@ pub(crate) struct MtpDev {
     pub(super) snap_ple_bytes: usize,
     // pinned host staging
     pub(super) pinned_emb: u64,
+    pub(super) emb_slots: usize,
     pub(super) pinned_router: u64,
     pub(super) pinned_bases: u64,
     pub(super) pinned_weights: u64,
@@ -317,6 +320,7 @@ pub(super) fn load_mtp(
     cfg: &crate::ModelConfig,
     max_ctx: usize,
     max_drafts: usize,
+    prefill_slots: usize,
     layers: &[LayerW],
     ple_ring: u64,
     rope_inv: u64,
@@ -534,8 +538,12 @@ pub(super) fn load_mtp(
     )?;
     let batch_mixer = mk_batch(&[desc_of(&mixer_hc_down, ws.xq, ws.lo, 2, inv_hc, 0)], 256)?;
 
-    // Pinned staging for embeddings (5 slots: 0..3 catch-up cells, 4 draft chain).
-    let pinned_emb = be.alloc_host_pinned(MTP_PIN_SLOTS * n * 4).map_err(|e| format!("alloc pinned_emb: {e}"))?;
+    // Pinned staging for embeddings (0..3 catch-up cells, 4 draft chain, and
+    // one slot per token for prefill chunk catch-up).
+    let emb_slots = MTP_PIN_SLOTS.max(prefill_slots.max(1));
+    let pinned_emb = be
+        .alloc_host_pinned(emb_slots * n * 4)
+        .map_err(|e| format!("alloc pinned_emb: {e}"))?;
     let pinned_router = be.alloc_host_pinned(n_expert * 4).map_err(|e| format!("alloc pinned_router: {e}"))?;
     let pinned_bases = be.alloc_host_pinned(topk * 8).map_err(|e| format!("alloc pinned_bases: {e}"))?;
     let pinned_weights = be.alloc_host_pinned(topk * 4).map_err(|e| format!("alloc pinned_weights: {e}"))?;
@@ -643,6 +651,7 @@ pub(super) fn load_mtp(
         snap_ple_off,
         snap_ple_bytes,
         pinned_emb,
+        emb_slots,
         pinned_router,
         pinned_bases,
         pinned_weights,
@@ -1243,6 +1252,9 @@ impl GpuModel {
         if token < 0 || token as usize >= emb_w.nrows {
             return Err(format!("MTP token {token} outside vocab {}", emb_w.nrows));
         }
+        if pin_slot >= m.emb_slots {
+            return Err(format!("mtp pin slot {pin_slot} >= {}", m.emb_slots));
+        }
         let psrc = m.pinned_emb + (pin_slot as u64) * (n as u64 * 4);
         {
             let buf = unsafe { std::slice::from_raw_parts_mut(psrc as *mut f32, n) };
@@ -1585,6 +1597,9 @@ impl GpuModel {
         x.extend_from_slice(&drafts);
         let mm = drafts.len();
         m.snap_active.set(mm);
+        // Land the previous round's accepted-row staging DMA during the draft
+        // step instead of blocking the end of the previous round.
+        self.stage_wait()?;
         let t_verify = Instant::now();
         let ids_res = self.verify_chunk(s, &x);
         m.snap_active.set(0);

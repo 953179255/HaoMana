@@ -2153,7 +2153,7 @@ impl GpuModel {
             let t = Instant::now();
             let max_drafts = max_drafts.clamp(1, MTP_MAX_ROWS - 1);
             let (mut dev, bytes) =
-                mtp::load_mtp(&be, &cfg, max_ctx, max_drafts, &layers, ws.ple_ring, rope_inv, dir)?;
+                mtp::load_mtp(&be, &cfg, max_ctx, max_drafts, prefill_batch, &layers, ws.ple_ring, rope_inv, dir)?;
             eprintln!(
                 "[gpu] MTP draft layer: {} ({} MiB resident, drafts={}) in {:.2}s",
                 dir.display(),
@@ -4637,6 +4637,7 @@ impl GpuModel {
         if !self.cache_lfu || !self.cpu_expert || self.quiet.get() || accepted_drafts == 0 {
             return Ok(());
         }
+
         let m = self.verify_m.get();
         let topk = self.verify_topk.get();
         let a = accepted_drafts.min(m.saturating_sub(1));
@@ -4662,9 +4663,10 @@ impl GpuModel {
         drop(routes);
         let need_flush = !self.pending_staging.borrow().is_empty();
         if need_flush {
+            // Queue the staging DMA without blocking the decode round; the next
+            // verify window's `stage_wait` (called after its draft chain) clears
+            // the in-flight flags once the copy queue has landed.
             self.flush_staging()?;
-            self.be.sync_inner().map_err(|e| e.to_string())?;
-            self.stage_wait()?;
         }
         Ok(())
     }
@@ -6220,6 +6222,15 @@ impl GpuModel {
         }
 
         if stream_moe {
+            // Stream MoE computes exclusively on the GPU and never touches the
+            // expert cache, but the prompt's routing still carries strong
+            // hotness signal: record it in the LFU table so the first decode
+            // tokens admit prompt-hot experts instead of evicting them.
+            if bump_all && self.cache_lfu && self.cpu_expert && !self.quiet.get() {
+                for b in 0..m {
+                    self.bump_freq(layer, &sels[b]);
+                }
+            }
             return self.moe_layer_stream_mt(layer, wsbs, &sels, &wvecs);
         }
 
@@ -7651,10 +7662,6 @@ impl GpuModel {
         }
         let trace = std::env::var_os("HAOMANA_TRACE").is_some();
         let mut batch = self.prefill_batch;
-        // MTP prompt K/V prefetch assumes the small (<=4) chunk layout.
-        if self.mtp.is_some() && self.dflash.is_none() {
-            batch = batch.min(4);
-        }
         if batch <= 1 || trace || tokens.len() == 1 {
             let mut logits = Vec::new();
             for &t in tokens {
