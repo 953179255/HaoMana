@@ -472,7 +472,6 @@ pub(super) fn load_mtp(
         xq,
         gate: 0,
         lo,
-        inj_raw: 0,
         inject,
         mixed,
         block_out,
@@ -483,8 +482,6 @@ pub(super) fn load_mtp(
         dec: 0,
         beta: 0,
         h: 0,
-        q: 0,
-        k: 0,
         gy: 0,
         router: router_buf,
         gu,
@@ -691,10 +688,10 @@ impl MtpDev {
         }
         // ws activation scratch (keep verify_logits via arg_ids/snap_buf below)
         let ws_ptrs = [
-            self.ws.r, self.ws.xn, self.ws.xq, self.ws.gate, self.ws.lo, self.ws.inj_raw,
+            self.ws.r, self.ws.xn, self.ws.xq, self.ws.gate, self.ws.lo,
             self.ws.inject, self.ws.mixed, self.ws.block_out, self.ws.qkv, self.ws.z,
             self.ws.alpha, self.ws.beta_raw, self.ws.dec, self.ws.beta, self.ws.h,
-            self.ws.q, self.ws.k, self.ws.gy, self.ws.router, self.ws.gu, self.ws.acts,
+            self.ws.gy, self.ws.router, self.ws.gu, self.ws.acts,
             self.ws.downs, self.ws.weights, self.ws.g_gate, self.ws.ple_emb, self.ws.ple_key,
             self.ws.ple_value, self.ws.ple_key_n, self.ws.ple_query_n, self.ws.ple_gated,
             self.ws.ple_normed, self.ws.ple_ring, self.ws.qsa_qfull, self.ws.qsa_qn,

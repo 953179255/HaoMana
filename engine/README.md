@@ -979,3 +979,18 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
   - 直接 pageable mmap→VRAM copyq（不经 pinned）：层耗时 58–73 ms，远慢于 pinned 管线。
   - chunk 2048（1.28 GiB 工作区）：超出 WDDM 实际可用上限，稠密/专家被挤出后 1712 token 反而 8.5 s。
 - **与 Aila 剩余差距（诚实）**：Aila 的 641–766 tok/s 来自 chunk 8192 + 745 MiB 工作区（约 91 KiB/token）；本引擎单 token 工作区仍约 653 KiB，chunk 只到 1024。当前每层预取 436 MiB 有效约 10.4 GiB/s（pinned 读写与 DMA 争主机内存带宽），单 chunk 固定 1.6–1.7 s；MoE gu/down 内核约 2.7 TFLOPS（job 按专家切分、平均行数不足 16 造成填充浪费）。要再上一个台阶需要工作区压缩（bf16/相位复用）把 chunk 提到 4096–8192、以及更高效的 MoE grouped 内核/更大 host pinned 专家池。
+
+## 第七轮：每 token 工作区相位复用压缩 + 流式 MoE 同步修复（2026-12-18）
+
+- **工作区压缩（纯相位复用，不改算术）**：每 token 槽位只保留跨阶段存活的 `r`、`mixed==block_out`、`inject/weights/g_gate/bases/cpu_partial`；其余阶段临时量（GR/PLE/GDN/QSA/MoE）共用 scratch pool，同阶段内 `qkv==h`、`gu==downs`、`router==acts`、`ple_key==ple_key_n==ple_normed` 等按相位复用；删除死字段 `inj_raw/q/k`。
+  - 1024 槽工作区 **638.8 → 138.2 MiB（约 138 KiB/token）**；4096 槽 **553.0 MiB**，启动日志无 WDDM 驱逐。
+- **修复流式 MoE 同步缺失**：在 `moe_layer_stream_mt` 的 `copyq_sync()` 之后、`xmx_moe_gu` 之前，以及 `copy_h2d_async(moe_meta_dev)` 之后、`hm_moe_act_uses_mt` 之前补 `self.bar()`（与非流式 `moe_layer_mt` 对齐）。此前缺失 barrier 让内核可能读到未就绪的任务表/meta，导致大 chunk 首 token 随机错误；补后 530t chunk1024 连跑 6 次全部与基线逐 token 一致。
+- **验收（B570，`HAOMANA_VRAM_BUDGET_MB=6500`）**：
+  - lib 单测 3/3；8 个内核检查示例全部 exit 0。
+  - 530t（单 chunk）、1050t 混合块（1024+26，尾块 legacy）、1t 提示 60 token 解码、MTP `--mtp-drafts 1/2`（530t 首 8 token）全部与提交版基线二进制逐 token 一致。
+  - 1t 解码 59 token 2.04 s（34 ms/tok，29 tok/s，缓存命中 80.2%）。
+- **速度与 Aila 同机对照（B570；HaoMana=IQ4_XS GGUF，Aila=BNB-NF4，量化和提示模板不同，仅作量级参考）**：
+  - HaoMana：530t chunk1024 预填充 2.21 s（240 tok/s）；1712t chunk2048/4096 预填充 3.76–3.80 s（450–455 tok/s）；4120t 预填充 36.7–38.2 s（约 108–112 tok/s，受长上下文 QSA 影响，与 chunk 1024/2048/4096 关系不大）；7837t（bench.py filler=400 原文）默认 chunk1024 预填充 96.39 s（81.3 tok/s），47 token 解码 56 ms/tok。
+  - Aila（`aila推理引擎/scripts/bench.py --filler 400 --ctx 8192 --gen 48`，7860t 提示）：no-MTP 预填充 777.7 tok/s（TTFT 10.1 s），解码 30.59 tok/s（32.69 ms/tok）；`--mtp` 预填充 760.8 tok/s，解码 46.56 tok/s（21.48 ms/tok）。
+  - 短提示（530t 合成 bench）：Aila pp ≈360 tok/s、tg ≈78 tok/s；HaoMana 530t 预填充 240 tok/s、解码 34 ms/tok（29 tok/s）。差距主要在长上下文 QSA 与 MoE/稠密内核有效算力。
+- **负结果/观察**：chunk 4096 相对 2048/1024 在 530t/1712t/4120t 上没有显著预填充收益；不发散改 clamp（8192 需 1.1 GiB 工作区且收益未知）。长上下文（>2048）耗时随 QSA 二次增长，是下一步重点。

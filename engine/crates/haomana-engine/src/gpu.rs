@@ -426,7 +426,6 @@ struct Ws {
     xq: u64,        // [hc, n]
     gate: u64,      // [hc, n]
     lo: u64,        // [lo_len]
-    inj_raw: u64,   // [hc]
     inject: u64,    // [hc]
     mixed: u64,     // [n]
     block_out: u64, // [n]
@@ -437,8 +436,6 @@ struct Ws {
     dec: u64,       // [hv]
     beta: u64,      // [hv]
     h: u64,         // [conv_c]
-    q: u64,         // [qk_dim]
-    k: u64,         // [qk_dim]
     gy: u64,        // [v_dim]
     router: u64,    // [n_expert]
     gu: u64,        // [(2*topk+2)*ff]
@@ -476,7 +473,6 @@ struct WsOff {
     xq: usize,
     gate: usize,
     lo: usize,
-    inj_raw: usize,
     inject: usize,
     mixed: usize,
     block_out: usize,
@@ -487,8 +483,6 @@ struct WsOff {
     dec: usize,
     beta: usize,
     h: usize,
-    q: usize,
-    k: usize,
     gy: usize,
     router: usize,
     gu: usize,
@@ -1763,7 +1757,6 @@ impl GpuModel {
             xq: f32buf(hc_dim, "xq")?,
             gate: f32buf(hc_dim, "gate")?,
             lo: f32buf(lo_len, "lo")?,
-            inj_raw: f32buf(cfg.hc, "inj_raw")?,
             inject: f32buf(cfg.hc, "inject")?,
             mixed: f32buf(n, "mixed")?,
             block_out: f32buf(n, "block_out")?,
@@ -1774,8 +1767,6 @@ impl GpuModel {
             dec: f32buf(hv, "dec")?,
             beta: f32buf(hv, "beta")?,
             h: f32buf(conv_c, "h")?,
-            q: f32buf(hk * s_dim, "q")?,
-            k: f32buf(hk * s_dim, "k")?,
             gy: f32buf(v_dim, "gy")?,
             router: f32buf(cfg.n_expert, "router")?,
             gu: f32buf((2 * topk + 2) * ff, "gu")?,
@@ -1805,65 +1796,92 @@ impl GpuModel {
             cpu_partial: f32buf(n, "cpu_partial")?,
         };
         // Per-token workspace layout for batched prefill (one arena of
-        // PREFILL_MAX_BATCH contiguous token slots; fields aligned to 16 floats).
+        // prefill_batch contiguous token slots). Only `r` (the residual), the
+        // `mixed`/`block_out` handoff pair and four tiny per-layer handoff
+        // buffers are live across a whole layer; every other field is scratch
+        // for a single phase of the layer (hyper-connection read, PLE update,
+        // GDN recurrence, QSA attention or MoE) and aliases one shared pool.
+        // This cuts a token slot from 653 KiB to ~138 KiB with identical
+        // arithmetic, so chunk 4096 fits in ~550 MiB of VRAM.
         let ws_off = {
+            let a16 = |x: usize| (x + 15) & !15usize;
+            let l_r = a16(hc_dim);
+            let l_n = a16(n);
             let mut c = 0usize;
-            let mut o = WsOff {
-                r: 0, xn: 0, xq: 0, gate: 0, lo: 0, inj_raw: 0, inject: 0, mixed: 0,
-                block_out: 0, qkv: 0, z: 0, alpha: 0, beta_raw: 0, dec: 0, beta: 0,
-                h: 0, q: 0, k: 0, gy: 0, router: 0, gu: 0, acts: 0, downs: 0, weights: 0,
-                g_gate: 0, ple_emb: 0, ple_key: 0, ple_value: 0, ple_key_n: 0,
-                ple_query_n: 0, ple_gated: 0, ple_normed: 0, qsa_qfull: 0, qsa_qn: 0,
-                qsa_iq: 0, qsa_attn: 0, qsa_kf: 0, qsa_vf: 0, bases: 0, cpu_partial: 0, total: 0,
+            let mut take = |len: usize| -> usize {
+                let off = c;
+                c += a16(len.max(1));
+                off
             };
-            macro_rules! fld {
-                ($name:ident, $n:expr) => {{
-                    o.$name = c;
-                    c += (($n as usize) + 15) & !15usize;
-                }};
+            let r = take(hc_dim);
+            let mixed = take(n);
+            // block_out is the previous phase's output: it is read by the next
+            // norm kernel before the up-mix overwrites `mixed`, and MoE combine
+            // overwrites it again after reading `mixed` (act kernel) earlier.
+            let block_out = mixed;
+            let inject = take(cfg.hc);
+            let weights = take(topk);
+            let g_gate = take(1);
+            let bases = take(topk * 2);
+            let cpu_partial = take(n);
+            let pool = c;
+            // gr_read: xn | xq / gate | lo. `gate` (up-projection output) reuses
+            // xq's region: the down/inject GEMVs finish (barrier) before the up
+            // GEMV writes it.
+            let xn = pool;
+            let xq = pool + l_r;
+            let gate = xq;
+            let lo = xq + l_r;
+            let gr_end = lo + a16(lo_len);
+            // PLE: key -> key_n (in-place norm), query_n + gated (in-place gate
+            // after its dot reduction), emb, value, normed = key_n region.
+            let ple_key = pool;
+            let ple_key_n = ple_key;
+            let ple_query_n = pool + l_r;
+            let ple_gated = ple_query_n;
+            let ple_emb = pool + 2 * l_r;
+            let ple_value = ple_emb + l_n;
+            let ple_normed = ple_key;
+            let ple_end = ple_value + l_n;
+            // GDN: qkv -> h (in-place conv, elementwise per channel) | z | gy |
+            // dec / beta / alpha / beta_raw (the latter two are per-head tiny).
+            let qkv = pool;
+            let h = qkv;
+            let z = qkv + a16(conv_c);
+            let gy = z + a16(v_dim);
+            let dec = gy + a16(v_dim);
+            let beta = dec + a16(hv);
+            let alpha = beta + a16(hv);
+            let beta_raw = alpha + a16(hv);
+            let gdn_end = beta_raw + a16(hv);
+            // QSA: qfull | qn | attn | iq | kf | vf (the last two only when
+            // KV is kept quantised).
+            let qsa_qfull = pool;
+            let qsa_qn = qsa_qfull + a16(nh * 2 * hd);
+            let qsa_attn = qsa_qn + a16(nh * hd);
+            let qsa_iq = qsa_attn + a16(nh * hd);
+            let qsa_kf = qsa_iq + a16(ikh * idim);
+            let qsa_vf = qsa_kf + a16(nkv * hd);
+            let qsa_end = qsa_vf + a16(nkv * hd);
+            // MoE: gu and downs overlap (gu is dead once act finished; down
+            // writes downs afterwards), acts sits after the larger of them so
+            // it is disjoint from gu during act and from downs during down.
+            // The router logits reuse the acts region: they are copied D2H
+            // before the act kernel (or any routed job) runs.
+            let gu = pool;
+            let downs = pool;
+            let acts = pool + a16(((2 * topk + 2) * ff).max((topk + 1) * n));
+            let router = acts;
+            let moe_end = acts + a16((topk + 1) * ff);
+            let total = moe_end.max(gr_end).max(ple_end).max(gdn_end).max(qsa_end);
+            WsOff {
+                r, xn, xq, gate, lo, inject, mixed, block_out, qkv, z, alpha,
+                beta_raw, dec, beta, h, gy, router, gu, acts, downs, weights,
+                g_gate, ple_emb, ple_key, ple_value, ple_key_n, ple_query_n,
+                ple_gated, ple_normed, qsa_qfull, qsa_qn, qsa_iq, qsa_attn,
+                qsa_kf, qsa_vf, bases, cpu_partial,
+                total,
             }
-            fld!(r, hc_dim);
-            fld!(xn, hc_dim);
-            fld!(xq, hc_dim);
-            fld!(gate, hc_dim);
-            fld!(lo, lo_len);
-            fld!(inj_raw, cfg.hc);
-            fld!(inject, cfg.hc);
-            fld!(mixed, n);
-            fld!(block_out, n);
-            fld!(qkv, conv_c);
-            fld!(z, v_dim);
-            fld!(alpha, hv);
-            fld!(beta_raw, hv);
-            fld!(dec, hv);
-            fld!(beta, hv);
-            fld!(h, conv_c);
-            fld!(q, hk * s_dim);
-            fld!(k, hk * s_dim);
-            fld!(gy, v_dim);
-            fld!(router, cfg.n_expert);
-            fld!(gu, (2 * topk + 2) * ff);
-            fld!(acts, (topk + 1) * ff);
-            fld!(downs, (topk + 1) * n);
-            fld!(weights, topk);
-            fld!(g_gate, 1);
-            fld!(ple_emb, n);
-            fld!(ple_key, hc_dim);
-            fld!(ple_value, n);
-            fld!(ple_key_n, hc_dim);
-            fld!(ple_query_n, hc_dim);
-            fld!(ple_gated, hc_dim);
-            fld!(ple_normed, hc_dim);
-            fld!(qsa_qfull, nh * 2 * hd);
-            fld!(qsa_qn, nh * hd);
-            fld!(qsa_iq, ikh * idim);
-            fld!(qsa_attn, nh * hd);
-            fld!(qsa_kf, nkv * hd);
-            fld!(qsa_vf, nkv * hd);
-            fld!(bases, topk * 2);
-            fld!(cpu_partial, n);
-            o.total = c;
-            o
         };
         // Prefill chunk arena sized at load time: HAOMANA_PREFILL_BATCH sets
         // the slot count (default 64, up to 1024). Larger chunks amortise the
@@ -2754,7 +2772,6 @@ impl GpuModel {
             xq: p(o.xq),
             gate: p(o.gate),
             lo: p(o.lo),
-            inj_raw: p(o.inj_raw),
             inject: p(o.inject),
             mixed: p(o.mixed),
             block_out: p(o.block_out),
@@ -2765,8 +2782,6 @@ impl GpuModel {
             dec: p(o.dec),
             beta: p(o.beta),
             h: p(o.h),
-            q: p(o.q),
-            k: p(o.k),
             gy: p(o.gy),
             router: p(o.router),
             gu: p(o.gu),
@@ -5966,6 +5981,7 @@ impl GpuModel {
         // Wait for the expert prefetch DMA (compute queue is ordered behind the
         // dense/attention kernels already queued for this layer).
         self.be.copyq_sync().map_err(|e| format!("stream copyq sync: {e}"))?;
+        self.bar()?;
         self.pts(layer * PTS_PER_LAYER + 8);
 
         // 2. routed gate/up, activation + shared gate, routed down, shared
@@ -6004,6 +6020,7 @@ impl GpuModel {
             self.be
                 .copy_h2d_async(self.moe_meta_dev, mp as *const u8, m * 4)
                 .map_err(|e| format!("stream copy moe meta: {e}"))?;
+            self.bar()?;
         }
         let sg_off = (2 * topk * ff) as u32;
         self.be
