@@ -242,12 +242,98 @@ mod avx2 {
         (hsum256(acc0), hsum256(acc1))
     }
 
+    /// Four IQ4_XS rows dotted against the same q8 vector: the xq group load and
+    /// scale are shared, four independent accumulators hide the FMA latency, and
+    /// the per-block header decode is hoisted out of the inner group loop.
+    /// Per-row arithmetic order is identical to `dot_iq4_xs_row_q8_avx2`.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn dot4_iq4_xs_row_q8_avx2(
+        w0: *const u8,
+        w1: *const u8,
+        w2: *const u8,
+        w3: *const u8,
+        q: &Q8Vec,
+    ) -> (f32, f32, f32, f32) {
+        let nb = q.q.len() / 256;
+        let kv = _mm_setr_epi8(
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        );
+        let mask = _mm_set1_epi8(0x0f);
+        let ones = _mm256_set1_epi16(1);
+        let qbase = q.q.as_ptr();
+        let sbase = q.scale.as_ptr();
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+        let wp = [w0, w1, w2, w3];
+        for blk in 0..nb {
+            let mut b = [std::ptr::null::<u8>(); 4];
+            let mut dl = [[0f32; 8]; 4];
+            for r in 0..4 {
+                let p = wp[r].add(blk * 136);
+                b[r] = p;
+                let d = fp16_to_f32(read_u16_ptr(p));
+                let sh = read_u16_ptr(p.add(2));
+                let sl = p.add(4);
+                for ib in 0..8 {
+                    let ls = (((*sl.add(ib >> 1) >> (4 * (ib & 1))) & 15) as i32)
+                        | ((((sh >> (2 * ib)) & 3) as i32) << 4);
+                    dl[r][ib] = d * (ls - 32) as f32;
+                }
+            }
+            for ib in 0..8 {
+                let g = blk * 8 + ib;
+                let xq = _mm256_loadu_si256(qbase.add(g * 32) as *const __m256i);
+                let sc = *sbase.add(g);
+                let mut acc = [acc0, acc1, acc2, acc3];
+                for r in 0..4 {
+                    let q16 = _mm_loadu_si128(b[r].add(8 + 16 * ib) as *const __m128i);
+                    let lo = _mm_and_si128(q16, mask);
+                    let hi = _mm_and_si128(_mm_srli_epi16(q16, 4), mask);
+                    let lv = _mm_shuffle_epi8(kv, lo);
+                    let hv = _mm_shuffle_epi8(kv, hi);
+                    let wv = _mm256_inserti128_si256(_mm256_castsi128_si256(lv), hv, 1);
+                    let aw = _mm256_abs_epi8(wv);
+                    let sx = _mm256_sign_epi8(xq, wv);
+                    let p16 = _mm256_maddubs_epi16(aw, sx);
+                    let p32 = _mm256_madd_epi16(p16, ones);
+                    acc[r] = _mm256_fmadd_ps(
+                        _mm256_cvtepi32_ps(p32),
+                        _mm256_set1_ps(dl[r][ib] * sc),
+                        acc[r],
+                    );
+                }
+                acc0 = acc[0];
+                acc1 = acc[1];
+                acc2 = acc[2];
+                acc3 = acc[3];
+            }
+        }
+        (hsum256(acc0), hsum256(acc1), hsum256(acc2), hsum256(acc3))
+    }
+
     #[inline]
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn gemv_iq4_xs_q8_avx2(w: &[u8], nrows: usize, q: &Q8Vec, out: &mut [f32]) {
         let rb = q.q.len() / 256 * 136;
         let wp = w.as_ptr();
         let mut r = 0usize;
+        while r + 3 < nrows {
+            let (a0, a1, a2, a3) = dot4_iq4_xs_row_q8_avx2(
+                wp.add(r * rb),
+                wp.add((r + 1) * rb),
+                wp.add((r + 2) * rb),
+                wp.add((r + 3) * rb),
+                q,
+            );
+            out[r] = a0;
+            out[r + 1] = a1;
+            out[r + 2] = a2;
+            out[r + 3] = a3;
+            r += 4;
+        }
         while r + 1 < nrows {
             let (a0, a1) = dot2_iq4_xs_row_q8_avx2(wp.add(r * rb), wp.add((r + 1) * rb), q);
             out[r] = a0;
@@ -392,6 +478,16 @@ mod avx2 {
         let ones = _mm256_set1_epi16(1);
         for r in 0..nrows {
             let row = wbase.add(r * rb);
+            // Software prefetch the next row (every other cache line; two rows
+            // ahead) while this row decodes.
+            if r + 2 < nrows {
+                let np = wbase.add((r + 2) * rb);
+                let mut off = 0usize;
+                while off < rb {
+                    _mm_prefetch(np.add(off) as *const i8, _MM_HINT_T0);
+                    off += 128;
+                }
+            }
             let mut acc = [_mm256_setzero_ps(); N];
             for blk in 0..nb {
                 let b = row.add(blk * 136);
@@ -454,6 +550,14 @@ mod avx2 {
         let mask = _mm256_set1_epi8(0x0f);
         for r in 0..nrows {
             let row = wbase.add(r * rb);
+            if r + 2 < nrows {
+                let np = wbase.add((r + 2) * rb);
+                let mut off = 0usize;
+                while off < rb {
+                    _mm_prefetch(np.add(off) as *const i8, _MM_HINT_T0);
+                    off += 128;
+                }
+            }
             let mut acc = [_mm256_setzero_ps(); N];
             let mut total = [0f32; N];
             for blk in 0..nb {

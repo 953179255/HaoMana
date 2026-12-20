@@ -1008,3 +1008,24 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
   - 200 token 连续生成：普通 27 ms/tok（92.0% 命中）vs MTP 30 ms/tok（91.0% 命中）。
 - **验收**：lib 单测 3/3；8 个内核检查全部 exit 0；530t 普通/MTP drafts1/2 前 8 token、1050t 混合块、1t 提示 60 token 解码均与基线逐 token 一致。
 - **负结果（已回退）**：把 SLM XMX grouped MoE 门槛降到 m=2 反而慢（m=2 verify 49 vs 44 ms/tok）；小窗口改为逐行 decode v2 内核（共享一次 router 同步）也慢（37 vs 30 ms/tok，且命中降到 74%）。Aila 的 MTP 优势来自其 grouped XMX 专家内核 + L0 命令回放 + CPU miss 异步重叠，使 width=2 验证只有单 token 的约 1.2× 耗时；本引擎验证窗约 1.8×，当前受每 token MoE 专家权重解码吞吐限制，需内核级突破才能让 MTP 稳定快于普通解码。
+
+
+## 第九轮（续）：GDN 无屏障递推 + QSA 分片解码注意力 + 默认 4096 分块 + 显存预算核算（2026-12-19）
+
+- **GDN 多 token 递推改为三次发射、token 路径零工作组屏障**（`hm_gdn_qk_norm_mt` / `hm_gdn_step5_mt` / `hm_gdn_out_norm_mt`，`haomana.cl`）：
+  旧 `hm_gdn_step3_mt` 每个 token 步约 17 道工作组屏障（两个 RMSNorm 的 f64 归约树 + 规约），实测约 6 µs/token；新写法每线程穿一格状态列（行 0..95 在 SLM、96..127 在寄存器），通信只在 16 线程子组内，每 token 5 道屏障。
+  与旧内核逐位一致（`examples/gdn_step_check`：4096 token、输出 16.7M + 状态 52 万值 0 位差），4096 token 递推 24.6 ms → 10.6 ms（6.0 → 2.35 µs/token）。
+- **QSA 解码注意力分片（flash-decoding 式）**：`hm_qsa_attn_dec`（grid `[nh, nsplits]`，每片 ≤288 格，亚组宽归约打分、片内 softmax 与 V 部分和）+ `hm_qsa_attn_dec_merge`（片上在线 softmax 合并 + gate）。
+  旧单头内核每头只有 1 个 256 线程工作组、冷 KV 缓存下 1.2 ms/层；分片后冷缓存 0.13–0.15 ms/层，热/冷都远快于旧路径。解码头与 MTP verify 小块（m ≤ 4）都用它；MTP draft 层的稠密草案注意力同样走分片（`use_ids=0`），4.15 ms → 0.56 ms/次。
+  数值：分片输出与 f64 参考误差 0（个别 bf16 末位按分片顺序不同）；解码输出文字仍正确（“Answer: 7419.”）。
+- **默认预填充分块 1024 → 4096**（`PREFILL_MAX_BATCH=4096`，工作区 553 MiB）。
+- **显存预算核算补上预填充工作区**（`ws_arena_bytes`：4096 槽 arena + split partial + gg scratch + mt qsa 缓冲），dxgi 路径上限 7200 → 7000 MiB；不设 `HAOMANA_VRAM_BUDGET_MB` 时 7.8K 上下文不再在第 1 个解码 token 撞 out-of-device-memory。
+- **暂存泵默认开启**（`HAOMANA_STAGE_PUMP` 默认 1）：把准入专家的 mmap→pinned 拷贝藏进下一层稠密窗口，普通解码 35 → 31 ms/tok。
+- **MTP 默认 drafts=2**（3 行验证窗）：验证窗 MoE 仍占 ~52 ms，但第二张草案接受率高，7.8K 上下文 160 token 解码 35 ms/tok（drafts=1 为 37）。
+- **清理**：移除 `MOE_TQ_HOST` 计时、`HAOMANA_MOE_TQ_FLAGS`/`HAOMANA_MOE_TQ_DEBUG`、`qsa_debug_dump_attn`/`qsa_debug_scores` 与 XMX tiled MoE 内核里的 benchmark flag 钩子；修正 prefill 时间戳里 QSA 子阶段的标记（`qsa[proj/attn/o]`）。
+- **实测（B570 10 GB，默认 `dxgi` 预算 7000 MiB，`HAOMANA_VRAM_BUDGET_MB=6500` 亦可）**：
+  - 7837 token 预填充：**9.0–9.2 s**（约 850–870 tok/s；Aila 同机同题 10.1 s / 777.7 tok/s）。
+  - 7.8K 上下文稳态解码（160 token）：**31–33 ms/tok**（约 30–32 tok/s）；Aila no-MTP 32.69 ms/tok。
+  - 7.8K 上下文 MTP 解码（160 token）：**35 ms/tok**（Aila MTP 21.48 ms/tok）。
+  - 3887 token 预填充 4.2–4.8 s；530 token 预填充 1.9–2.0 s、解码 29 ms/tok（普通）/ 30–32（MTP）。
+- **检查**：lib 单测 3/3；`moe_tq_check`、`qsa_score_check`、`gpu_kernels_check`、`mt_check`、`qsa_attn_check`、`batch_check`、`gpu_batch_check`、`slm_gemm_check`、`split_check`、`gdn_step_check` 全部 PASS；`gpu_gen` 输出正确（“Answer: 7419.”）。

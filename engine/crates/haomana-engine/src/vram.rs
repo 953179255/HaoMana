@@ -164,7 +164,11 @@ pub fn effective_budget() -> (u64, &'static str) {
     if let Some((budget, usage)) = query_dxgi_video_memory() {
         let avail = budget.saturating_sub(usage).saturating_sub(384 * MIB);
         if avail >= 3072 * MIB {
-            return (avail.min(7200 * MIB), "dxgi");
+            // 7000 MiB ceiling: the 4096-slot prefill arena (~553 MiB) is part
+            // of the budget accounting, and at 7200 MiB the first 7.8K-context
+            // decode token hits out-of-device-memory (driver-side allocations
+            // not visible to the budget); 7000 MiB leaves enough headroom.
+            return (avail.min(7000 * MIB), "dxgi");
         }
     }
     (6500 * MIB, "default")

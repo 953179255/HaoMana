@@ -663,6 +663,145 @@ __kernel void hm_ple_commit(__global float *r, __global float *ring,
 }
 
 
+
+// Multi-token PLE stages for a prefill chunk: grid = (stream, token), every
+// work-group runs the per-token kernel's arithmetic on token slot b's rows.
+__kernel void hm_ple_prep_mt(__global float *key_n, __global float *query_n,
+                             __global const float *key, __global const float *r,
+                             __global const float *norm_key, __global const float *norm_query,
+                             uint n, uint hc, float eps, uint stride) {
+    uint c = get_group_id(0);
+    uint b = get_group_id(1);
+    if (c >= hc) return;
+    uint lid = get_local_id(0);
+    ulong base = (ulong)b * stride + (ulong)c * n;
+    __local double b1[HM_WG];
+    __local double b2[HM_WG];
+    double s1 = 0.0, s2 = 0.0;
+    for (uint d = lid; d < n; d += HM_WG) {
+        double vk = (double)key[base + d];
+        double vq = (double)r[base + d];
+        s1 += vk * vk;
+        s2 += vq * vq;
+    }
+    b1[lid] = s1;
+    b2[lid] = s2;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_WG / 2; s > 0; s >>= 1) {
+        if (lid < s) {
+            b1[lid] += b1[lid + s];
+            b2[lid] += b2[lid + s];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv1 = (float)(1.0 / sqrt(b1[0] / (double)n + (double)eps));
+    float inv2 = (float)(1.0 / sqrt(b2[0] / (double)n + (double)eps));
+    ulong nb = (ulong)b * stride + (ulong)c * n;
+    for (uint d = lid; d < n; d += HM_WG) {
+        key_n[nb + d] = round_bf16_f32(key[base + d] * inv1 * norm_key[(ulong)c * n + d]);
+        query_n[nb + d] = round_bf16_f32(r[base + d] * inv2 * norm_query[(ulong)c * n + d]);
+    }
+}
+
+__kernel void hm_ple_gate_mt(__global float *gated, __global const float *key_n,
+                             __global const float *query_n, __global const float *value,
+                             uint n, uint hc, float inv_sqrt, uint stride) {
+    uint c = get_group_id(0);
+    uint b = get_group_id(1);
+    if (c >= hc) return;
+    uint lid = get_local_id(0);
+    ulong kb = (ulong)b * stride + (ulong)c * n;
+    ulong vb = (ulong)b * stride;
+    __local float buf[HM_WG];
+    __local float gate_s[1];
+    float acc = 0.0f;
+    for (uint d = lid; d < n; d += HM_WG)
+        acc += key_n[kb + d] * query_n[kb + d];
+    float total = wg_reduce(buf, lid, acc);
+    if (lid == 0) {
+        float raw = total * inv_sqrt;
+        float sign = raw >= 0.0f ? 1.0f : -1.0f;
+        float g = sign * sqrt(fmax(fabs(raw), 1e-6f));
+        gate_s[0] = sigmoid_f(g);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float gate = gate_s[0];
+    for (uint d = lid; d < n; d += HM_WG) {
+        float vr = round_bf16_f32(value[vb + d]);
+        gated[kb + d] = round_bf16_f32(vr * gate);
+    }
+}
+
+__kernel void hm_ple_norm_mt(__global float *normalized, __global const float *gated,
+                             __global const float *norm_conv, uint n, uint hc, float eps,
+                             uint stride) {
+    uint c = get_group_id(0);
+    uint b = get_group_id(1);
+    if (c >= hc) return;
+    uint lid = get_local_id(0);
+    ulong base = (ulong)b * stride + (ulong)c * n;
+    __local double bb[HM_WG];
+    double s = 0.0;
+    for (uint d = lid; d < n; d += HM_WG) {
+        double v = (double)gated[base + d];
+        s += v * v;
+    }
+    bb[lid] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint st = HM_WG / 2; st > 0; st >>= 1) {
+        if (lid < st) bb[lid] += bb[lid + st];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = (float)(1.0 / sqrt(bb[0] / (double)n + (double)eps));
+    for (uint d = lid; d < n; d += HM_WG)
+        normalized[base + d] =
+            round_bf16_f32(gated[base + d] * inv * norm_conv[(ulong)c * n + d]);
+}
+
+// Dilated conv + SiLU + gated residual into r for every token of the chunk
+// (grid = (hc_dim, token)). A tap at chunk-relative offset o reads that
+// token's `normalized` slot when o >= 0 and otherwise the ring slot the
+// per-token kernel would read (the ring is only rewritten after this launch,
+// by hm_ple_ring_write).
+__kernel void hm_ple_commit_mt(__global float *r, __global const float *ring,
+                               __global const float *gated, __global const float *normalized,
+                               __global const float *conv_w, uint head0, uint state_len,
+                               uint hc_dim, uint kconv, uint dilation, uint m, uint stride) {
+    uint i = get_global_id(0);
+    uint b = get_group_id(1);
+    if (i >= hc_dim || b >= m) return;
+    uint head = (head0 + b) % state_len;
+    uint r1 = (head + dilation) % state_len;
+    uint r2 = (head + 2u * dilation) % state_len;
+    float w0 = conv_w[(ulong)i * kconv];
+    float w1 = conv_w[(ulong)i * kconv + 1];
+    float w2 = conv_w[(ulong)i * kconv + 2];
+    float w3 = conv_w[(ulong)i * kconv + 3];
+    int o0 = (int)b - (int)state_len;
+    int o1 = o0 + (int)dilation;
+    int o2 = o0 + 2 * (int)dilation;
+    float v0 = (o0 >= 0) ? normalized[(ulong)o0 * stride + i] : ring[(ulong)head * hc_dim + i];
+    float v1 = (o1 >= 0) ? normalized[(ulong)o1 * stride + i] : ring[(ulong)r1 * hc_dim + i];
+    float v2 = (o2 >= 0) ? normalized[(ulong)o2 * stride + i] : ring[(ulong)r2 * hc_dim + i];
+    ulong base = (ulong)b * stride;
+    float conv_val = v0 * w0 + v1 * w1 + v2 * w2 + normalized[base + i] * w3;
+    float elem = round_bf16_f32(gated[base + i] + silu_f(conv_val));
+    r[base + i] = round_bf16_f32(r[base + i] + elem);
+}
+
+// Ring <- normalized for the last state_len tokens of the chunk (the only
+// ones a later token's conv can still read).
+__kernel void hm_ple_ring_write(__global float *ring, __global const float *normalized,
+                                uint head0, uint state_len, uint hc_dim, uint m, uint stride) {
+    uint i = get_global_id(0);
+    if (i >= hc_dim) return;
+    uint first = (m > state_len) ? (m - state_len) : 0u;
+    for (uint b = first; b < m; b++) {
+        uint head = (head0 + b) % state_len;
+        ring[(ulong)head * hc_dim + i] = normalized[(ulong)b * stride + i];
+    }
+}
+
 // ---------------------------------------------------------------- QSA / indexer
 // Per-head weighted RMSNorm (f64 sum of squares) followed by NEOX partial RoPE
 // on the first n_rot dims. `src_stride` lets the Q projection read the first
@@ -943,6 +1082,9 @@ __kernel void hm_qsa_attn_v2(__global float *attn, __global float *logits_buf,
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     float mxv = lb[0];
+    // Every work-item must read the max before work-item 0 reuses lb[0]
+    // for its phase-3 partial (a slow reader would take that sum as the max).
+    barrier(CLK_LOCAL_MEM_FENCE);
 
     // Phase 3: exp + sum.
     float part = 0.0f;
@@ -1111,6 +1253,733 @@ __kernel void hm_qsa_attn_v2_mt(__global float *attn, __global const float *qn,
     } else if (tid < hd) {
         __global const float *gate = qfull_b + (ulong)h * 2u * (ulong)hd + hd;
         attn_b[(ulong)h * (ulong)hd + tid] = round_bf16_f32((o_run / l_run) * sigmoid_f(gate[tid]));
+    }
+}
+
+// Batched selected-cell QSA attention for chunks that reach past the indexer
+// top-k width: one 256-thread workgroup per (head, token), grid = [nh, m].
+// Same two-pass arithmetic as the per-token hm_qsa_attn_v2 with use_ids == 1
+// (the score row lives in local memory), so every token's output is
+// bit-identical to the per-token path. ids[b * id_stride + t] lists the
+// attended cells of token b in ascending order, n_sel = min(n_kv, id_stride).
+#define HM_QSA_MAXSEL 2176
+
+__kernel void hm_qsa_attn_v2_sel_mt(__global float *attn, __global const uint *ids,
+                                    __global const float *qn, __global const float *q_full,
+                                    __global const float *k_cache, __global const float *v_cache,
+                                    uint pos0, uint nkv, uint hd, uint group,
+                                    uint id_stride, float scale, uint stride) {
+    uint h = get_group_id(0);
+    uint b = get_group_id(1);
+    uint tid = get_local_id(0);
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint nwarps = get_local_size(0) >> 5;
+    uint n_kv = pos0 + b + 1u;
+    uint n_sel = min(n_kv, id_stride);
+    uint kv = h / group;
+    __global const float *qn_b = qn + (ulong)b * (ulong)stride;
+    __global const float *qfull_b = q_full + (ulong)b * (ulong)stride;
+    __global float *attn_b = attn + (ulong)b * (ulong)stride;
+    __global const float *qh = qn_b + (ulong)h * (ulong)hd;
+    ulong ctx_stride = (ulong)nkv * (ulong)hd;
+    __global const float *kbase = k_cache + (ulong)kv * (ulong)hd;
+    __global const float *vbase = v_cache + (ulong)kv * (ulong)hd;
+    __global const uint *idb = ids + (ulong)b * (ulong)id_stride;
+    __local float lb[HM_QSA_ATTN_WG];
+    __local float lgl[HM_QSA_MAXSEL];
+
+    // Phase 1: score every selected key; one warp per key, coalesced over d.
+    uint niter = (n_sel + nwarps - 1u) / nwarps;
+    for (uint it = 0; it < niter; it++) {
+        uint t = it * nwarps + warp;
+        float acc = 0.0f;
+        if (t < n_sel) {
+            uint id = idb[t];
+            __global const float *kr = kbase + (ulong)id * ctx_stride;
+            if ((hd & 127u) == 0u) {
+                for (uint d0 = lane << 2; d0 < hd; d0 += 128u) {
+                    float4 qv = *(__global const float4 *)(qh + d0);
+                    float4 kvv = *(__global const float4 *)(kr + d0);
+                    acc += qv.x * kvv.x + qv.y * kvv.y + qv.z * kvv.z + qv.w * kvv.w;
+                }
+            } else {
+                for (uint d = lane; d < hd; d += 32u) acc += qh[d] * kr[d];
+            }
+        }
+        // hm_warp_sum contains workgroup barriers: every warp enters every iter.
+        float s = hm_warp_sum(lb, lane, warp, acc);
+        if (lane == 0u && t < n_sel) lgl[t] = s * scale;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Phase 2: max over logits.
+    float mx = -3.402823466e+38f;
+    for (uint t = tid; t < n_sel; t += HM_QSA_ATTN_WG) mx = max(mx, lgl[t]);
+    lb[tid] = mx;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+        if (tid < s) lb[tid] = max(lb[tid], lb[tid + s]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float mxv = lb[0];
+    // Every work-item must read the max before work-item 0 reuses lb[0]
+    // for its phase-3 partial (a slow reader would take that sum as the max).
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Phase 3: exp + sum.
+    float part = 0.0f;
+    for (uint t = tid; t < n_sel; t += HM_QSA_ATTN_WG) {
+        float e = exp(lgl[t] - mxv);
+        lgl[t] = e;
+        part += e;
+    }
+    lb[tid] = part;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+        if (tid < s) lb[tid] += lb[tid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = 1.0f / lb[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Phase 4: gated weighted sum of V rows (d contiguous across threads).
+    __global const float *gate = qfull_b + (ulong)h * 2u * (ulong)hd + hd;
+    for (uint d = tid; d < hd; d += HM_QSA_ATTN_WG) {
+        float acc = 0.0f;
+        for (uint t = 0; t < n_sel; t++) {
+            uint id = idb[t];
+            __global const float *vr = vbase + (ulong)id * ctx_stride;
+            acc += (lgl[t] * inv) * vr[d];
+        }
+        attn_b[(ulong)h * (ulong)hd + d] = round_bf16_f32(acc * sigmoid_f(gate[d]));
+    }
+}
+
+// Split-cell decode attention (flash-decoding style): grid [nh, nsplits],
+// 256 threads per work-group. A single work-group per head (hm_qsa_attn_v2)
+// gives the GPU 16 work-groups and synchronises the whole group twice per
+// scored cell, so on a cold KV cache the loads are serialised behind the
+// barriers and the kernel runs ~10x slower than its bandwidth bound. Here the
+// selected cells are split across `nsplits` work-groups; each scores its slice
+// with one warp per cell (a 32-wide sub-group reduce, no work-group barrier),
+// computes the slice softmax (max, sum) and the weighted V partial, and
+// hm_qsa_attn_dec_merge combines the slices with an online softmax and applies
+// the output gate. The arithmetic is the same as hm_qsa_attn_v2 up to the
+// summation order of the merge (rounding only).
+#define HM_QSA_DEC_MAXNS 288
+
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void hm_qsa_attn_dec(__global float *part, __global const uint *ids,
+                              __global const float *qn, __global const float *k_cache,
+                              __global const float *v_cache,
+                              uint pos0, uint nkv, uint hd, uint group,
+                              uint id_stride, uint nsplits, float scale, uint pstride,
+                              uint use_ids) {
+    uint h = get_group_id(0);
+    uint sp = get_group_id(1);
+    uint tid = get_local_id(0);
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint nwarps = get_local_size(0) >> 5;
+    uint n_kv = pos0 + 1u;
+    uint n_sel = min(n_kv, id_stride);
+    uint t0 = (uint)(((ulong)n_sel * (ulong)sp) / (ulong)nsplits);
+    uint t1 = (uint)(((ulong)n_sel * (ulong)(sp + 1u)) / (ulong)nsplits);
+    uint ns = t1 - t0;
+    uint kv = h / group;
+    ulong ctx_stride = (ulong)nkv * (ulong)hd;
+    __global const float *qh = qn + (ulong)h * (ulong)hd;
+    __global const float *kbase = k_cache + (ulong)kv * (ulong)hd;
+    __global const float *vbase = v_cache + (ulong)kv * (ulong)hd;
+    __global float *pp = part + (ulong)(h * nsplits + sp) * (ulong)pstride;
+    __local float lgl[HM_QSA_DEC_MAXNS];
+    __local float lb[256];
+    if (ns == 0u) {
+        if (tid == 0u) {
+            pp[hd] = -3.402823466e+38f;
+            pp[hd + 1u] = 0.0f;
+        }
+        return;
+    }
+    // Phase 1: one warp per cell, 32-wide sub-group reduce (no barriers).
+    for (uint t = warp; t < ns; t += nwarps) {
+        uint id = use_ids ? ids[t0 + t] : (t0 + t);
+        __global const float *kr = kbase + (ulong)id * ctx_stride;
+        float acc = 0.0f;
+        if ((hd & 127u) == 0u) {
+            for (uint d0 = lane << 2; d0 < hd; d0 += 128u) {
+                float4 qv = *(__global const float4 *)(qh + d0);
+                float4 kvv = *(__global const float4 *)(kr + d0);
+                acc += qv.x * kvv.x + qv.y * kvv.y + qv.z * kvv.z + qv.w * kvv.w;
+            }
+        } else {
+            for (uint d = lane; d < hd; d += 32u) acc += qh[d] * kr[d];
+        }
+        float s = sub_group_reduce_add(acc);
+        if (lane == 0u) lgl[t] = s * scale;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Phase 2: max over the slice.
+    float mx = -3.402823466e+38f;
+    for (uint t = tid; t < ns; t += 256u) mx = max(mx, lgl[t]);
+    lb[tid] = mx;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) lb[tid] = max(lb[tid], lb[tid + s]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float mxv = lb[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Phase 3: exp + sum.
+    float prt = 0.0f;
+    for (uint t = tid; t < ns; t += 256u) {
+        float e = exp(lgl[t] - mxv);
+        lgl[t] = e;
+        prt += e;
+    }
+    lb[tid] = prt;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) lb[tid] += lb[tid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid == 0u) {
+        pp[hd] = mxv;
+        pp[hd + 1u] = lb[0];
+    }
+
+    // Phase 4: weighted V sum over the slice (d contiguous across threads).
+    for (uint d = tid; d < hd; d += 256u) {
+        float acc = 0.0f;
+        for (uint t = 0; t < ns; t++) {
+            uint id = use_ids ? ids[t0 + t] : (t0 + t);
+            acc += lgl[t] * vbase[(ulong)id * ctx_stride + d];
+        }
+        pp[d] = acc;
+    }
+}
+
+__kernel void hm_qsa_attn_dec_merge(__global float *attn, __global const float *part,
+                                    __global const float *q_full,
+                                    uint hd, uint nsplits, uint pstride) {
+    uint h = get_group_id(0);
+    uint tid = get_local_id(0);
+    float m = -3.402823466e+38f;
+    for (uint sp = 0; sp < nsplits; sp++)
+        m = max(m, part[(ulong)(h * nsplits + sp) * pstride + hd]);
+    float l = 0.0f;
+    for (uint sp = 0; sp < nsplits; sp++) {
+        ulong base = (ulong)(h * nsplits + sp) * pstride;
+        l += part[base + hd + 1u] * exp(part[base + hd] - m);
+    }
+    float inv = 1.0f / l;
+    __global const float *gate = q_full + (ulong)h * 2u * (ulong)hd + hd;
+    for (uint d = tid; d < hd; d += get_local_size(0)) {
+        float acc = 0.0f;
+        for (uint sp = 0; sp < nsplits; sp++) {
+            ulong base = (ulong)(h * nsplits + sp) * pstride;
+            acc += (exp(part[base + hd] - m) * inv) * part[base + d];
+        }
+        attn[(ulong)h * (ulong)hd + d] = round_bf16_f32(acc * sigmoid_f(gate[d]));
+    }
+}
+
+// Grouped variant of hm_qsa_attn_v2_sel_mt: one 256-thread work-group per
+// (token, kv head, block of HM_QSA_HG consecutive query heads). The query
+// heads of a kv head attend the same selected cells, so the K row of a cell is
+// read once for HM_QSA_HG heads in phase 1 and its V row once in phase 4
+// instead of once per query head (the ungrouped kernel is bound by that
+// traffic: ~1 KB of K and V per cell per head). Every head's arithmetic is the
+// ungrouped kernel's, operation for operation, so the outputs are
+// bit-identical; only the per-cell subgroup reduction publishes all heads'
+// leader partials between one pair of barriers.
+#define HM_QSA_HG 4
+
+__kernel void hm_qsa_attn_v2_sel_grp(__global float *attn, __global const uint *ids,
+                                      __global const float *qn, __global const float *q_full,
+                                      __global const float *k_cache, __global const float *v_cache,
+                                      uint pos0, uint nkv, uint hd, uint group,
+                                      uint id_stride, float scale, uint stride) {
+    uint hb = get_group_id(0);
+    uint b = get_group_id(1);
+    uint tid = get_local_id(0);
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint nwarps = get_local_size(0) >> 5;
+    uint n_kv = pos0 + b + 1u;
+    uint n_sel = min(n_kv, id_stride);
+    uint kv = hb / (group / HM_QSA_HG);
+    uint h0 = kv * group + (hb % (group / HM_QSA_HG)) * HM_QSA_HG;
+    __global const float *qn_b = qn + (ulong)b * (ulong)stride;
+    __global const float *qfull_b = q_full + (ulong)b * (ulong)stride;
+    __global float *attn_b = attn + (ulong)b * (ulong)stride;
+    __global const float *qh = qn_b + (ulong)h0 * (ulong)hd;
+    ulong ctx_stride = (ulong)nkv * (ulong)hd;
+    __global const float *kbase = k_cache + (ulong)kv * (ulong)hd;
+    __global const float *vbase = v_cache + (ulong)kv * (ulong)hd;
+    __global const uint *idb = ids + (ulong)b * (ulong)id_stride;
+    __local float lb[HM_QSA_ATTN_WG];
+    __local float lgl[HM_QSA_HG][HM_QSA_MAXSEL];
+    __local float lps[HM_QSA_ATTN_WG / 32u][HM_QSA_HG][HM_V2_TEAM];
+
+    // Phase 1: score every selected key for all heads; one warp per key,
+    // coalesced over d (hd a multiple of 128).
+    uint sgs = get_sub_group_size();
+    uint sl = get_sub_group_local_id();
+    uint niter = (n_sel + nwarps - 1u) / nwarps;
+    for (uint it = 0; it < niter; it++) {
+        uint t = it * nwarps + warp;
+        float p[HM_QSA_HG];
+        for (uint h = 0; h < HM_QSA_HG; h++) p[h] = 0.0f;
+        if (t < n_sel) {
+            uint id = idb[t];
+            __global const float *kr = kbase + (ulong)id * ctx_stride;
+            for (uint d0 = lane << 2; d0 < hd; d0 += 128u) {
+                float4 kvv = *(__global const float4 *)(kr + d0);
+                for (uint h = 0; h < HM_QSA_HG; h++) {
+                    float4 qv = *(__global const float4 *)(qh + (ulong)h * (ulong)hd + d0);
+                    p[h] += qv.x * kvv.x + qv.y * kvv.y + qv.z * kvv.z + qv.w * kvv.w;
+                }
+            }
+        }
+        for (uint h = 0; h < HM_QSA_HG; h++) {
+            float v = sub_group_reduce_add(p[h]);
+            lps[warp][h][lane] = (sl == 0u) ? v : 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lane < HM_QSA_HG && t < n_sel) {
+            float tt = 0.0f;
+            for (uint k = 0; k < HM_V2_TEAM; k += sgs) tt += lps[warp][lane][k];
+            lgl[lane][t] = tt * scale;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float inv[HM_QSA_HG];
+    for (uint h = 0; h < HM_QSA_HG; h++) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        __local float *lg = lgl[h];
+
+        // Phase 2: max over logits.
+        float mx = -3.402823466e+38f;
+        for (uint t = tid; t < n_sel; t += HM_QSA_ATTN_WG) mx = max(mx, lg[t]);
+        lb[tid] = mx;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+            if (tid < s) lb[tid] = max(lb[tid], lb[tid + s]);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float mxv = lb[0];
+        // Every work-item must read the max before work-item 0 reuses lb[0]
+        // for its phase-3 partial (a slow reader would take that sum as the max).
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Phase 3: exp + sum.
+        float part = 0.0f;
+        for (uint t = tid; t < n_sel; t += HM_QSA_ATTN_WG) {
+            float e = exp(lg[t] - mxv);
+            lg[t] = e;
+            part += e;
+        }
+        lb[tid] = part;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+            if (tid < s) lb[tid] += lb[tid + s];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        inv[h] = 1.0f / lb[0];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Phase 4: gated weighted sum of V rows (d contiguous across threads); one
+    // V row read serves every head of the block.
+    for (uint d = tid; d < hd; d += HM_QSA_ATTN_WG) {
+        float acc[HM_QSA_HG];
+        for (uint h = 0; h < HM_QSA_HG; h++) acc[h] = 0.0f;
+        for (uint t = 0; t < n_sel; t++) {
+            uint id = idb[t];
+            __global const float *vr = vbase + (ulong)id * ctx_stride;
+            float v = vr[d];
+            for (uint h = 0; h < HM_QSA_HG; h++) acc[h] += (lgl[h][t] * inv[h]) * v;
+        }
+        for (uint h = 0; h < HM_QSA_HG; h++) {
+            __global const float *gate = qfull_b + (ulong)(h0 + h) * 2u * (ulong)hd + hd;
+            attn_b[(ulong)(h0 + h) * (ulong)hd + d] = round_bf16_f32(acc[h] * sigmoid_f(gate[d]));
+        }
+    }
+}
+
+
+// All query heads of one kv head per work-group (grid = [nkv, m]): the K and
+// V row of a selected cell is read exactly once per token and kv head, half
+// of hm_qsa_attn_v2_sel_grp's traffic. Scores of 8 heads x 2051 cells do not
+// fit the 64 KiB local memory, so the cells are covered in passes of
+// HM_QSA_HALF with an online softmax merge across passes (one pass, and
+// therefore bit-identical output, while n_sel <= HM_QSA_HALF).
+#define HM_QSA_HG8 8
+#define HM_QSA_HALF 1088
+#define HM_QSA_PF 8
+
+__kernel void hm_qsa_attn_v2_sel_grp8(__global float *attn, __global const uint *ids,
+                                       __global const float *qn, __global const float *q_full,
+                                       __global const float *k_cache, __global const float *v_cache,
+                                       uint pos0, uint nkv, uint hd, uint group,
+                                       uint id_stride, float scale, uint stride) {
+    uint kv = get_group_id(0);
+    uint b = get_group_id(1);
+    uint tid = get_local_id(0);
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint nwarps = get_local_size(0) >> 5;
+    uint n_kv = pos0 + b + 1u;
+    uint n_sel = min(n_kv, id_stride);
+    uint h0 = kv * group;
+    __global const float *qn_b = qn + (ulong)b * (ulong)stride;
+    __global const float *qfull_b = q_full + (ulong)b * (ulong)stride;
+    __global float *attn_b = attn + (ulong)b * (ulong)stride;
+    __global const float *qh = qn_b + (ulong)h0 * (ulong)hd;
+    ulong ctx_stride = (ulong)nkv * (ulong)hd;
+    __global const float *kbase = k_cache + (ulong)kv * (ulong)hd;
+    __global const float *vbase = v_cache + (ulong)kv * (ulong)hd;
+    __global const uint *idb = ids + (ulong)b * (ulong)id_stride;
+    __local float lb[HM_QSA_ATTN_WG];
+    __local float lgl[HM_QSA_HG8][HM_QSA_HALF];
+    __local float lps[HM_QSA_ATTN_WG / 32u][HM_QSA_HG8][HM_V2_TEAM];
+
+    // Running (max, sum, weighted sum) of the online softmax per head.
+    float mm[HM_QSA_HG8], lm[HM_QSA_HG8], am[HM_QSA_HG8];
+    for (uint h = 0; h < HM_QSA_HG8; h++) {
+        mm[h] = -3.402823466e+38f;
+        lm[h] = 0.0f;
+        am[h] = 0.0f;
+    }
+    uint sgs = get_sub_group_size();
+    uint sl = get_sub_group_local_id();
+    uint npass = (n_sel + HM_QSA_HALF - 1u) / HM_QSA_HALF;
+    for (uint pass = 0; pass < npass; pass++) {
+        uint t0 = pass * HM_QSA_HALF;
+        uint t1 = min(n_sel, t0 + HM_QSA_HALF);
+        uint ns = t1 - t0;
+        if (pass > 0u) barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Phase 1: score the pass's cells for all heads; one warp per cell.
+        uint niter = (ns + nwarps - 1u) / nwarps;
+        for (uint it = 0; it < niter; it++) {
+            uint t = t0 + it * nwarps + warp;
+            float p[HM_QSA_HG8];
+            for (uint h = 0; h < HM_QSA_HG8; h++) p[h] = 0.0f;
+            if (t < t1) {
+                uint id = idb[t];
+                __global const float *kr = kbase + (ulong)id * ctx_stride;
+                for (uint d0 = lane << 2; d0 < hd; d0 += 128u) {
+                    float4 kvv = *(__global const float4 *)(kr + d0);
+                    for (uint h = 0; h < HM_QSA_HG8; h++) {
+                        float4 qv = *(__global const float4 *)(qh + (ulong)h * (ulong)hd + d0);
+                        p[h] += qv.x * kvv.x + qv.y * kvv.y + qv.z * kvv.z + qv.w * kvv.w;
+                    }
+                }
+            }
+            for (uint h = 0; h < HM_QSA_HG8; h++) {
+                float v = sub_group_reduce_add(p[h]);
+                lps[warp][h][lane] = (sl == 0u) ? v : 0.0f;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lane < HM_QSA_HG8 && t < t1) {
+                float tt = 0.0f;
+                for (uint k = 0; k < HM_V2_TEAM; k += sgs) tt += lps[warp][lane][k];
+                lgl[lane][t - t0] = tt * scale;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+
+        float mh[HM_QSA_HG8], lh[HM_QSA_HG8], invh[HM_QSA_HG8];
+        for (uint h = 0; h < HM_QSA_HG8; h++) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+            __local float *lg = lgl[h];
+
+            // Phase 2: max over the pass's logits.
+            float mx = -3.402823466e+38f;
+            for (uint t = tid; t < ns; t += HM_QSA_ATTN_WG) mx = max(mx, lg[t]);
+            lb[tid] = mx;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+                if (tid < s) lb[tid] = max(lb[tid], lb[tid + s]);
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            float mxv = lb[0];
+            // Every work-item must read the max before work-item 0 reuses lb[0]
+            // for its phase-3 partial (a slow reader would take that sum as the max).
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            // Phase 3: exp + sum.
+            float part = 0.0f;
+            for (uint t = tid; t < ns; t += HM_QSA_ATTN_WG) {
+                float e = exp(lg[t] - mxv);
+                lg[t] = e;
+                part += e;
+            }
+            lb[tid] = part;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+                if (tid < s) lb[tid] += lb[tid + s];
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            mh[h] = mxv;
+            lh[h] = lb[0];
+            invh[h] = 1.0f / lb[0];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Phase 4: weighted sum of V rows over the pass (d contiguous across
+        // threads; one V row read serves all heads), then the online merge.
+        for (uint d = tid; d < hd; d += HM_QSA_ATTN_WG) {
+            float acc[HM_QSA_HG8];
+            for (uint h = 0; h < HM_QSA_HG8; h++) acc[h] = 0.0f;
+            // Software-pipelined: the V values of HM_QSA_PF cells are in
+            // flight before any of them is accumulated.
+            for (uint t = 0; t < ns; t += HM_QSA_PF) {
+                uint te = min(ns, t + HM_QSA_PF);
+                float vv[HM_QSA_PF];
+                for (uint c = 0; c < HM_QSA_PF; c++) {
+                    if (t + c < te) {
+                        uint id = idb[t0 + t + c];
+                        vv[c] = vbase[(ulong)id * ctx_stride + d];
+                    }
+                }
+                for (uint c = 0; c < HM_QSA_PF; c++) {
+                    if (t + c >= te) break;
+                    float v = vv[c];
+                    for (uint h = 0; h < HM_QSA_HG8; h++) acc[h] += (lgl[h][t + c] * invh[h]) * v;
+                }
+            }
+            for (uint h = 0; h < HM_QSA_HG8; h++) {
+                if (pass == 0u) {
+                    mm[h] = mh[h];
+                    lm[h] = lh[h];
+                    am[h] = acc[h];
+                } else {
+                    float mn = max(mm[h], mh[h]);
+                    float c0 = lm[h] * exp(mm[h] - mn);
+                    float c1 = lh[h] * exp(mh[h] - mn);
+                    am[h] = (c0 * am[h] + c1 * acc[h]) / (c0 + c1);
+                    mm[h] = mn;
+                    lm[h] = c0 + c1;
+                }
+            }
+        }
+    }
+    for (uint d = tid; d < hd; d += HM_QSA_ATTN_WG) {
+        for (uint h = 0; h < HM_QSA_HG8; h++) {
+            __global const float *gate = qfull_b + (ulong)(h0 + h) * 2u * (ulong)hd + hd;
+            attn_b[(ulong)(h0 + h) * (ulong)hd + d] = round_bf16_f32(am[h] * sigmoid_f(gate[d]));
+        }
+    }
+}
+
+
+// Barrier-sparse variant of hm_qsa_attn_v2_sel_grp8 (same cell passes and
+// online merge). The work-group is bound by its barriers - 256 work-items
+// sync twice per scored cell and ~20 times per head reduction - so phase 1
+// gives one cell to one sub-group (its reduce is sub-group-local, no
+// work-group barrier until the phase ends) and phases 2-3 reduce all 8 heads
+// at once with a 32-work-item team per head. The maxima are the per-head
+// kernel's; the score and sum reductions group the same terms in a different
+// (sub-group sized) order, so results differ only by rounding.
+__kernel void hm_qsa_attn_v2_sel_grp8b(__global float *attn, __global const uint *ids,
+                                       __global const float *qn, __global const float *q_full,
+                                       __global const float *k_cache, __global const float *v_cache,
+                                       uint pos0, uint nkv, uint hd, uint group,
+                                       uint id_stride, float scale, uint stride) {
+    uint kv = get_group_id(0);
+    uint b = get_group_id(1);
+    uint tid = get_local_id(0);
+    uint n_kv = pos0 + b + 1u;
+    uint n_sel = min(n_kv, id_stride);
+    uint h0 = kv * group;
+    __global const float *qn_b = qn + (ulong)b * (ulong)stride;
+    __global const float *qfull_b = q_full + (ulong)b * (ulong)stride;
+    __global float *attn_b = attn + (ulong)b * (ulong)stride;
+    __global const float *qh = qn_b + (ulong)h0 * (ulong)hd;
+    ulong ctx_stride = (ulong)nkv * (ulong)hd;
+    __global const float *kbase = k_cache + (ulong)kv * (ulong)hd;
+    __global const float *vbase = v_cache + (ulong)kv * (ulong)hd;
+    __global const uint *idb = ids + (ulong)b * (ulong)id_stride;
+    __local float lgl[HM_QSA_HG8][HM_QSA_HALF];
+    __local float lb2[HM_QSA_HG8][32];
+    __local float lms[HM_QSA_HG8];
+    __local float lls[HM_QSA_HG8];
+
+    uint sgs = get_sub_group_size();
+    uint sl = get_sub_group_local_id();
+    uint team = get_sub_group_id();
+    uint nteams = get_num_sub_groups();
+    float mm[HM_QSA_HG8], lm[HM_QSA_HG8], am[HM_QSA_HG8];
+    for (uint h = 0; h < HM_QSA_HG8; h++) {
+        mm[h] = -3.402823466e+38f;
+        lm[h] = 0.0f;
+        am[h] = 0.0f;
+    }
+    uint npass = (n_sel + HM_QSA_HALF - 1u) / HM_QSA_HALF;
+    for (uint pass = 0; pass < npass; pass++) {
+        uint t0 = pass * HM_QSA_HALF;
+        uint t1 = min(n_sel, t0 + HM_QSA_HALF);
+        uint ns = t1 - t0;
+        if (pass > 0u) barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Phase 1: one sub-group per cell, coalesced over d within the
+        // sub-group (hd a multiple of 4 * sgs).
+        uint niter = (ns + nteams - 1u) / nteams;
+        for (uint it = 0; it < niter; it++) {
+            uint t = t0 + it * nteams + team;
+            if (t >= t1) break;
+            uint id = idb[t];
+            __global const float *kr = kbase + (ulong)id * ctx_stride;
+            float p[HM_QSA_HG8];
+            for (uint h = 0; h < HM_QSA_HG8; h++) p[h] = 0.0f;
+            for (uint d0 = sl << 2; d0 < hd; d0 += sgs << 2) {
+                float4 kvv = *(__global const float4 *)(kr + d0);
+                for (uint h = 0; h < HM_QSA_HG8; h++) {
+                    float4 qv = *(__global const float4 *)(qh + (ulong)h * (ulong)hd + d0);
+                    p[h] += qv.x * kvv.x + qv.y * kvv.y + qv.z * kvv.z + qv.w * kvv.w;
+                }
+            }
+            for (uint h = 0; h < HM_QSA_HG8; h++) {
+                float v = sub_group_reduce_add(p[h]);
+                if (sl == 0u) lgl[h][t - t0] = v * scale;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Phases 2-3: all heads at once, a 32-work-item team per head.
+        uint hh = tid >> 5;
+        uint jj = tid & 31u;
+        float mx = -3.402823466e+38f;
+        for (uint t = jj; t < ns; t += 32u) mx = max(mx, lgl[hh][t]);
+        lb2[hh][jj] = mx;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = 16u; s > 0u; s >>= 1u) {
+            if (jj < s) lb2[hh][jj] = max(lb2[hh][jj], lb2[hh][jj + s]);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float mxv = lb2[hh][0];
+        // Read the max everywhere before team slot 0 is reused for the sum.
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float part = 0.0f;
+        for (uint t = jj; t < ns; t += 32u) {
+            float e = exp(lgl[hh][t] - mxv);
+            lgl[hh][t] = e;
+            part += e;
+        }
+        lb2[hh][jj] = part;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = 16u; s > 0u; s >>= 1u) {
+            if (jj < s) lb2[hh][jj] += lb2[hh][jj + s];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float mh = mxv;
+        float lh = lb2[hh][0];
+        // Phase 4 is per head again: every work-item needs every head's max
+        // and sum.
+        if (jj == 0u) {
+            lms[hh] = mh;
+            lls[hh] = lh;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float invh[HM_QSA_HG8];
+        for (uint h = 0; h < HM_QSA_HG8; h++) invh[h] = 1.0f / lls[h];
+
+        // Phase 4: weighted sum of V rows over the pass (d contiguous across
+        // work-items; one V row read serves all heads), then the online merge.
+        for (uint d = tid; d < hd; d += HM_QSA_ATTN_WG) {
+            float acc[HM_QSA_HG8];
+            for (uint h = 0; h < HM_QSA_HG8; h++) acc[h] = 0.0f;
+            // Software-pipelined: the V values of HM_QSA_PF cells are in
+            // flight before any of them is accumulated.
+            for (uint t = 0; t < ns; t += HM_QSA_PF) {
+                uint te = min(ns, t + HM_QSA_PF);
+                float vv[HM_QSA_PF];
+                for (uint c = 0; c < HM_QSA_PF; c++) {
+                    if (t + c < te) {
+                        uint id = idb[t0 + t + c];
+                        vv[c] = vbase[(ulong)id * ctx_stride + d];
+                    }
+                }
+                for (uint c = 0; c < HM_QSA_PF; c++) {
+                    if (t + c >= te) break;
+                    float v = vv[c];
+                    for (uint h = 0; h < HM_QSA_HG8; h++) acc[h] += (lgl[h][t + c] * invh[h]) * v;
+                }
+            }
+            for (uint h = 0; h < HM_QSA_HG8; h++) {
+                if (pass == 0u) {
+                    mm[h] = lms[h];
+                    lm[h] = lls[h];
+                    am[h] = acc[h];
+                } else {
+                    float mn = max(mm[h], lms[h]);
+                    float c0 = lm[h] * exp(mm[h] - mn);
+                    float c1 = lls[h] * exp(lms[h] - mn);
+                    am[h] = (c0 * am[h] + c1 * acc[h]) / (c0 + c1);
+                    mm[h] = mn;
+                    lm[h] = c0 + c1;
+                }
+            }
+        }
+    }
+    for (uint d = tid; d < hd; d += HM_QSA_ATTN_WG) {
+        for (uint h = 0; h < HM_QSA_HG8; h++) {
+            __global const float *gate = qfull_b + (ulong)(h0 + h) * 2u * (ulong)hd + hd;
+            attn_b[(ulong)(h0 + h) * (ulong)hd + d] = round_bf16_f32(am[h] * sigmoid_f(gate[d]));
+        }
+    }
+}
+
+// Batched indexer block scores for a prefill chunk: thread = (token b, a
+// strip of HM_QSA_IS_BPT consecutive block slots), grid = [ceil(nb /
+// (64 * HM_QSA_IS_BPT)), m]. Each block's per-lane partials and the 64-lane
+// reduction tree of hm_qsa_idx_score are evaluated in-thread in the same
+// operation order (same statement forms), so the scores are bit-identical.
+// Slot j == n_bid(b) scores the dead key, as in the per-token kernel.
+#define HM_QSA_IS_BPT 4
+
+__kernel void hm_qsa_idx_score_mt(__global float *scores,
+                                  __global const float *q_idx,
+                                  __global const float *pooled,
+                                  __global const float *dead,
+                                  uint idim, uint ikh, uint pos0, uint rblock,
+                                  uint score_stride, uint q_stride) {
+    uint b = get_group_id(1);
+    uint j0 = (get_group_id(0) * HM_WG + get_local_id(0)) * HM_QSA_IS_BPT;
+    uint n_bid = (pos0 + b + 1u) / rblock;
+    __global const float *qb = q_idx + (ulong)b * q_stride;
+    __global float *out = scores + (ulong)b * score_stride;
+    for (uint jj = 0; jj < HM_QSA_IS_BPT; jj++) {
+        uint j = j0 + jj;
+        if (j > n_bid) break;
+        __global const float *key = (j < n_bid) ? pooled + (ulong)j * idim : dead;
+        float total = 0.0f;
+        for (uint h = 0; h < ikh; h++) {
+            __global const float *qr = qb + (ulong)h * idim;
+            float t[HM_WG / 2];
+            for (uint l = 0; l < HM_WG / 2; l++) {
+                // lane l partial over dims (l, l + 64); lane l + 32 over (l + 32, l + 96)
+                float pl = 0.0f;
+                pl += qr[l] * key[l];
+                pl += qr[l + 64u] * key[l + 64u];
+                float ph = 0.0f;
+                ph += qr[l + 32u] * key[l + 32u];
+                ph += qr[l + 96u] * key[l + 96u];
+                t[l] = pl + ph;
+            }
+            for (uint s = HM_WG / 4; s > 0; s >>= 1) {
+                for (uint l = 0; l < s; l++) t[l] = t[l] + t[l + s];
+            }
+            if (t[0] > 0.0f) total += t[0];
+        }
+        out[j] = total;
     }
 }
 
@@ -3246,6 +4115,82 @@ __kernel void hm_qsa_norm_rope_m(
     }
 }
 
+// Batched hm_qsa_norm_rope_m for a prefill chunk: grid = [nkv + nh + ikh + 1, m],
+// group (g, b) runs job g for the token at position pos0 + b. K rows live in
+// the cache (pos * nkv * hd), Q / IQ rows in the per-token slot workspace
+// (`stride` floats apart). Job nkv + nh + ikh is the dead key (pos 0 only) or
+// the indexer block pool (when the token completes a block), as per-token.
+__kernel void hm_qsa_norm_rope_mt(
+    __global float *k_cache, __global const float *gk,
+    __global float *dst_q, __global const float *src_q, __global const float *gq,
+    __global float *dst_i, __global const float *gi,
+    __global float *dead, __global const float *src_d, __global const float *gd,
+    __global const double *inv_freq,
+    uint nkv, uint nh, uint ikh, uint hd, uint idim, uint n_rot, uint pos0, float eps,
+    __global float *pooled, __global const float *raw_cache, uint rblock, uint stride) {
+    uint g = get_group_id(0);
+    uint b = get_group_id(1);
+    uint pos = pos0 + b;
+    uint n_kv = pos + 1u;
+    uint lid = get_local_id(0);
+    __local double lb[HM_WG];
+    __local float rowbuf[256];
+    if (g < nkv) {
+        __global float *kslot = k_cache + (ulong)pos * nkv * hd;
+        hm_norm_rope_job(kslot + (ulong)g * hd, kslot + (ulong)g * hd, gk, inv_freq,
+                         hd, hd, n_rot, pos, eps, lid, lb, rowbuf);
+    } else if (g < nkv + nh) {
+        uint h = g - nkv;
+        hm_norm_rope_job(dst_q + (ulong)b * stride + (ulong)h * hd,
+                         src_q + (ulong)b * stride + (ulong)h * 2u * hd, gq, inv_freq,
+                         hd, 2u * hd, n_rot, pos, eps, lid, lb, rowbuf);
+    } else if (g < nkv + nh + ikh) {
+        uint h = g - nkv - nh;
+        hm_norm_rope_job(dst_i + (ulong)b * stride + (ulong)h * idim,
+                         dst_i + (ulong)b * stride + (ulong)h * idim, gi, inv_freq,
+                         idim, idim, n_rot, pos, eps, lid, lb, rowbuf);
+    } else if (pos == 0u) {
+        hm_norm_rope_job(dead, src_d, gd, inv_freq, idim, idim, n_rot, 0u, eps, lid, lb, rowbuf);
+    } else if (n_kv % rblock == 0u) {
+        // mean of rblock raw keys -> weighted RMSNorm -> RoPE(block_pos)
+        uint block = n_kv / rblock - 1u;
+        uint block_pos = block * rblock;
+        __global const float *base = raw_cache + (ulong)block * rblock * idim;
+        double ss = 0.0;
+        for (uint d = lid; d < idim; d += HM_WG) {
+            float m = 0.0f;
+            for (uint i = 0; i < rblock; i++) m += base[i * idim + d];
+            m /= (float)rblock;
+            rowbuf[d] = m;
+            double v = (double)m;
+            ss += v * v;
+        }
+        lb[lid] = ss;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = HM_WG / 2; s > 0; s >>= 1) {
+            if (lid < s) lb[lid] += lb[lid + s];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float inv = (float)(1.0 / sqrt(lb[0] / (double)idim + (double)eps));
+        for (uint d = lid; d < idim; d += HM_WG)
+            rowbuf[d] = rowbuf[d] * inv * gd[d];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint hrot = n_rot >> 1;
+        for (uint i = lid; i < hrot; i += HM_WG) {
+            double ang = (double)block_pos * inv_freq[i];
+            float c = (float)cos(ang);
+            float s = (float)sin(ang);
+            float a = rowbuf[i];
+            float bq = rowbuf[i + hrot];
+            rowbuf[i] = a * c - bq * s;
+            rowbuf[i + hrot] = a * s + bq * c;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        __global float *out = pooled + (ulong)block * idim;
+        for (uint d = lid; d < idim; d += HM_WG) out[d] = rowbuf[d];
+    }
+}
+
 // GDN delta-rule step v3 (generic s_dim): 256-thread workgroup per v-head
 // (128 columns x 2 i-halves), q/k L2 normalisation inline.
 __kernel void hm_gdn_step3_gen(__global float *y, __global float *state,
@@ -3503,6 +4448,180 @@ __kernel void hm_gdn_step3_mt(__global float *y, __global float *state,
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
+}
+
+// Multi-token GDN recurrence in three launches, bit-identical to
+// hm_gdn_step3_mt (same terms, same summation order, same double trees) but
+// with no work-group barrier on the token path: the ~17 barriers per token of
+// hm_gdn_step3_mt cost far more than its arithmetic.
+//  hm_gdn_qk_norm_mt   q, k RMS norms, parallel over tokens (in place in h)
+//  hm_gdn_step5_mt     the recurrence: state rows in registers; the only
+//                      communication is a 16-item SLM exchange inside one
+//                      sub-group (no dependency between sub-groups)
+//  hm_gdn_out_norm_mt  output RMS norm + gate, parallel over tokens
+// The 128-item double trees are evaluated in the step3 order: lanes 0-7 own
+// elements w + 8k, which keeps the s = 64..8 steps inside a lane, and the
+// s = 4, 2, 1 steps are repeated by every lane from the exchanged partials.
+#define HM_GDN_SG 16
+
+__attribute__((intel_reqd_sub_group_size(HM_GDN_SG)))
+__kernel void hm_gdn_qk_norm_mt(__global float *h, float eps, uint qk_dim, uint hk,
+                                float q_scale, uint M, uint stride) {
+    uint tok = get_group_id(0);
+    uint kh = get_sub_group_id();
+    if (kh >= hk) return;
+    uint w = get_sub_group_local_id();
+    // Lanes 0-7 own q elements w + 8k, lanes 8-15 the k elements.
+    uint hf = w >> 3;
+    uint ww = w & 7u;
+    __global float *row = h + (ulong)tok * stride + (ulong)hf * qk_dim + (ulong)kh * 128u;
+    __local double lex[32][2][8];
+    float v[16];
+    double e[16];
+    #pragma unroll
+    for (uint k = 0; k < 16u; k++) {
+        v[k] = row[ww + 8u * k];
+        e[k] = (double)v[k] * (double)v[k];
+    }
+    #pragma unroll
+    for (uint k = 0; k < 8u; k++) e[k] = e[k] + e[k + 8u];
+    #pragma unroll
+    for (uint k = 0; k < 4u; k++) e[k] = e[k] + e[k + 4u];
+    lex[kh][hf][ww] = (e[0] + e[2]) + (e[1] + e[3]);
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    double t[8];
+    #pragma unroll
+    for (uint k = 0; k < 8u; k++) t[k] = lex[kh][hf][k];
+    double sum = ((t[0] + t[4]) + (t[2] + t[6])) + ((t[1] + t[5]) + (t[3] + t[7]));
+    float inv = (float)(1.0 / sqrt(sum + (double)eps));
+    float scale = (hf == 0u) ? q_scale : 1.0f;
+    #pragma unroll
+    for (uint k = 0; k < 16u; k++) row[ww + 8u * k] = v[k] * inv * scale;
+}
+
+__attribute__((intel_reqd_sub_group_size(HM_GDN_SG)))
+__kernel void hm_gdn_out_norm_mt(__global float *y, __global const float *z,
+                                 __global const float *ssm_norm, float eps, uint s_dim,
+                                 uint hv, uint M, uint stride) {
+    uint tok = get_group_id(0);
+    uint sg = get_sub_group_id();
+    uint w = get_sub_group_local_id();
+    // Lanes 0-7 take head g*32 + sg, lanes 8-15 head g*32 + 16 + sg.
+    uint hf = w >> 3;
+    uint ww = w & 7u;
+    uint head = get_group_id(1) * 32u + sg + hf * 16u;
+    bool act = head < hv;
+    __global float *row = y + (ulong)tok * stride + (ulong)head * s_dim;
+    __local double lex[16][2][8];
+    float o[16];
+    double e[16];
+    #pragma unroll
+    for (uint k = 0; k < 16u; k++) {
+        o[k] = act ? row[ww + 8u * k] : 0.0f;
+        e[k] = (double)o[k] * (double)o[k];
+    }
+    #pragma unroll
+    for (uint k = 0; k < 8u; k++) e[k] = e[k] + e[k + 8u];
+    #pragma unroll
+    for (uint k = 0; k < 4u; k++) e[k] = e[k] + e[k + 4u];
+    lex[sg][hf][ww] = (e[0] + e[2]) + (e[1] + e[3]);
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    double t[8];
+    #pragma unroll
+    for (uint k = 0; k < 8u; k++) t[k] = lex[sg][hf][k];
+    double sum = ((t[0] + t[4]) + (t[2] + t[6])) + ((t[1] + t[5]) + (t[3] + t[7]));
+    float inv = (float)(1.0 / sqrt(sum / (double)s_dim + (double)eps));
+    if (!act) return;
+    #pragma unroll
+    for (uint k = 0; k < 16u; k++) {
+        uint j = ww + 8u * k;
+        float zz = sigmoid_f(z[(ulong)tok * stride + (ulong)head * s_dim + j]);
+        row[j] = round_bf16_f32(o[k] * inv * ssm_norm[j] * zz);
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(HM_GDN_SG)))
+__kernel void hm_gdn_step5_mt(__global float *y, __global float *state, __global const float *h,
+                              __global const float *dec, __global const float *beta,
+                              uint s_dim, uint hk, uint hv, uint M, uint stride) {
+    uint head = get_group_id(0);
+    if (head >= hv) return;
+    uint sg = get_sub_group_id();
+    uint w = get_sub_group_local_id();
+    uint c = w >> 2;     // state column (4 per sub-group)
+    uint r = w & 3u;     // row group 32r .. 32r+31 (hm_gdn_step3_mt's teams)
+    uint col = sg * 4u + c;
+    uint kh = head % hk;
+    uint qk_dim = hk * s_dim;
+    __global float *colp = state + ((ulong)head * 128u) * 128u + col;
+    __local float sc0[32][16];
+    __local float sc1[32][16];
+    float s[32];
+    #pragma unroll
+    for (uint ii = 0; ii < 32u; ii++) s[ii] = colp[(ulong)(r * 32u + ii) * 128u];
+    for (uint tok = 0; tok < M; tok++) {
+        // The resident sub-groups move through the tokens in lockstep, so a
+        // load latency that is not covered is paid once per token by the whole
+        // GPU: warm the caches with the next token's rows (results unused; the
+        // volatile loads cannot be dropped) and issue every operand of the
+        // current token before the first arithmetic.
+        if (tok + 1u < M) {
+            __global const volatile float *hn = h + (ulong)(tok + 1u) * stride + (ulong)kh * 128u;
+            // One line per lane (the four row-group lanes cover the rows).
+            uint wl = (w & 3u) * 16u;
+            float warm = hn[wl];
+            warm += hn[wl + 64u];
+            warm += hn[qk_dim + wl];
+            warm += hn[qk_dim + wl + 64u];
+            warm += *(const __global volatile float *)(dec + (ulong)(tok + 1u) * stride + head);
+            warm += *(const __global volatile float *)(beta + (ulong)(tok + 1u) * stride + head);
+            if (warm == 1.0e37f) y[0] = warm;
+        }
+        __global const float *ht = h + (ulong)tok * stride;
+        __global const float *krow = ht + qk_dim + (ulong)kh * 128u + r * 32u;
+        __global const float *qrow = ht + (ulong)kh * 128u + r * 32u;
+        float dec_h = dec[(ulong)tok * stride + head];
+        float beta_h = beta[(ulong)tok * stride + head];
+        float vj = ht[2u * (ulong)qk_dim + (ulong)head * s_dim + col];
+        float4 kn4[8];
+        float sv[32];
+        float sk = 0.0f;
+        #pragma unroll
+        for (uint g = 0; g < 8u; g++) kn4[g] = *(__global const float4 *)(krow + g * 4u);
+        #pragma unroll
+        for (uint g = 0; g < 8u; g++) {
+            #pragma unroll
+            for (uint q = 0; q < 4u; q++) {
+                float v = s[g * 4u + q] * dec_h;
+                sv[g * 4u + q] = v;
+                sk += v * kn4[g][q];
+            }
+        }
+        sc0[sg][w] = sk;
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        float4 p = *(__local float4 *)&sc0[sg][c * 4u];
+        float skj = (p.x + p.y) + (p.z + p.w);
+        float d = (vj - skj) * beta_h;
+        float o = 0.0f;
+        #pragma unroll
+        for (uint g = 0; g < 8u; g++) {
+            float4 q4 = *(__global const float4 *)(qrow + g * 4u);
+            #pragma unroll
+            for (uint q = 0; q < 4u; q++) {
+                uint ii = g * 4u + q;
+                float nv = sv[ii] + kn4[g][q] * d;
+                s[ii] = nv;
+                o += nv * q4[q];
+            }
+        }
+        sc1[sg][w] = o;
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        float4 p2 = *(__local float4 *)&sc1[sg][c * 4u];
+        float oj = (p2.x + p2.y) + (p2.z + p2.w);
+        y[(ulong)tok * stride + (ulong)head * s_dim + col] = oj;
+    }
+    #pragma unroll
+    for (uint ii = 0; ii < 32u; ii++) colp[(ulong)(r * 32u + ii) * 128u] = s[ii];
 }
 
 // MoE combine v2: shared*g_gate + sum_{i<topk} w[i]*downs[i] (+ CPU partial
@@ -4804,6 +5923,9 @@ __kernel void hm_qsa_attn_v2_q8(__global float *attn, __global float *logits_buf
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     float mxv = lb[0];
+    // Every work-item must read the max before work-item 0 reuses lb[0]
+    // for its phase-3 partial (a slow reader would take that sum as the max).
+    barrier(CLK_LOCAL_MEM_FENCE);
     float part = 0.0f;
     for (uint t = tid; t < n_sel; t += HM_QSA_ATTN_WG) {
         float e = exp(lg[t] - mxv);

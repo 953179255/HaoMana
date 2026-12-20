@@ -138,13 +138,15 @@ pub fn default_mtp_dir(trunk: &Path) -> PathBuf {
 }
 
 pub(crate) fn env_drafts() -> usize {
-    // Default 1 draft (2-token verify window, same shape as AILA width=2):
-    // measured faster than 2 drafts because the second draft is accepted only
-    // ~40-44% while the 3-token verify window costs ~1.3x more.
+    // Default 2 drafts (3-token verify window): with the split-cell QSA
+    // attention and the staging pump the 3-row window costs only ~1.1x the
+    // 2-row one while the second draft is accepted often enough to win
+    // (7.8K context, 160 tokens: 2 drafts 35 ms/tok vs 1 draft 37 ms/tok;
+    // 530-token prompt: tie at 30 ms/tok).
     std::env::var("HAOMANA_MTP_DRAFTS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(1)
+        .unwrap_or(2)
         .clamp(1, MTP_MAX_ROWS - 1)
 }
 
@@ -1011,6 +1013,10 @@ impl GpuModel {
             self.perf.tok_cpu_ns.set(0);
         }
         let vprof = std::env::var_os("HAOMANA_VERIFY_PROF").is_some();
+        let vts_on = std::env::var_os("HAOMANA_VERIFY_TS").is_some();
+        if vts_on {
+            PREFILL_TS.with(|c| c.set(0));
+        }
         let tv0 = Instant::now();
         self.ple_prefetch_chunk(s, pos0, chunk);
         self.ensure_device_state(s)?;
@@ -1075,6 +1081,7 @@ impl GpuModel {
         let state_len = (cfg.ple_conv_kernel.max(1) - 1).max(1) * cfg.ple_dilation;
         let snap_slots = self.mtp.as_ref().map(|mt| mt.snap_active.get()).unwrap_or(0);
         let mut pending_write = false;
+        let (mut v_att, mut v_pre, mut v_moe) = (0f64, 0f64, 0f64);
         let t_layers = Instant::now();
         for layer in 0..cfg.n_layer {
             if let Some(d) = &self.dflash {
@@ -1117,6 +1124,7 @@ impl GpuModel {
                     }
                 }
             }
+            let t_l = Instant::now();
             self.gr_read_mt(layer, false, pending_write, &wsbs)?;
             pending_write = false;
             if cfg.recurrent_layers[layer] {
@@ -1124,12 +1132,16 @@ impl GpuModel {
             } else {
                 self.qsa_layer_mt(layer, pos0, &wsbs)?;
             }
+            v_att += t_l.elapsed().as_secs_f64() * 1e3;
+            let t_m = Instant::now();
             pending_write = true;
             self.gr_read_mt(layer, true, pending_write, &wsbs)?;
             self.moe_pre_mt(layer, m)?;
             // Hide the pinned staging copy of admitted experts in this
             // layer's dense + router GPU window, as the prefill path does.
             self.stage_pump_copy(PUMP_MAX)?;
+            v_pre += t_m.elapsed().as_secs_f64() * 1e3;
+            let t_mo = Instant::now();
             if std::env::var_os("HAOMANA_MOE_LEGACY").is_some() {
                 for b in 0..m {
                     self.batch_route_slot.set(b);
@@ -1138,6 +1150,7 @@ impl GpuModel {
             } else {
                 self.moe_layer_mt(layer, &wsbs, &admits, false)?;
             }
+            v_moe += t_mo.elapsed().as_secs_f64() * 1e3;
             pending_write = true;
         }
         self.verify_capture.set(false);
@@ -1175,7 +1188,7 @@ impl GpuModel {
         self.stage_wait()?;
         if vprof {
             eprintln!(
-                "[verify-prof] m={m} prelude={:.2} layers={:.2} wr={:.2} head+argmax={:.2} sync={:.2} total={:.2}",
+                "[verify-prof] m={m} prelude={:.2} layers={:.2} wr={:.2} head+argmax={:.2} sync={:.2} total={:.2} | att={v_att:.2} pre={v_pre:.2} moe={v_moe:.2}",
                 t_layers.duration_since(tv0).as_secs_f64() * 1e3,
                 d_layers,
                 d_wr,
@@ -1216,6 +1229,46 @@ impl GpuModel {
         if moe_prof_on {
             moe_prof_print();
         }
+        if vts_on {
+            PREFILL_TS.with(|c| c.set(usize::MAX));
+            let n = cfg.n_layer * PTS_PER_LAYER;
+            let ts = unsafe { std::slice::from_raw_parts(self.pinned_seq as *const u64, n) };
+            let sub = |l: usize, a: usize, bb: usize| {
+                (ts[l * PTS_PER_LAYER + bb].wrapping_sub(ts[l * PTS_PER_LAYER + a])) as f64 * 0.0515 / 1000.0
+            };
+            let (mut s_gn, mut s_proj, mut s_att, mut s_rest, mut s_up, mut s_job, mut s_gu, mut s_act, mut s_dn, mut s_comb) =
+                (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+            for l in 0..cfg.n_layer {
+                s_gn += sub(l, 16, 17);
+                s_proj += sub(l, 17, 13);
+                if cfg.recurrent_layers[l] {
+                    s_att += sub(l, 13, 14);
+                    s_rest += sub(l, 14, 6);
+                } else {
+                    s_att += sub(l, 13, 15);
+                    s_rest += sub(l, 15, 6);
+                }
+                s_up += sub(l, 6, 7);
+                s_job += sub(l, 7, 8);
+                s_gu += sub(l, 8, 9);
+                s_act += sub(l, 9, 10);
+                s_dn += sub(l, 10, 11);
+                s_comb += sub(l, 11, 12);
+            }
+            eprintln!(
+                "[verify-ts] m={m} grnorm={:.2} proj={:.2} att={:.2} rest={:.2} upload={:.2} job={:.2} gu={:.2} act+dwait={:.2} down={:.2} comb={:.2} ms",
+                s_gn, s_proj, s_att, s_rest, s_up, s_job, s_gu, s_act, s_dn, s_comb
+            );
+            for l in 0..cfg.n_layer.min(4) {
+                eprintln!(
+                    "[verify-ts-l] L{l} gn={:.2} proj={:.2} att={:.2} rest={:.2} up={:.2} job={:.2} gu={:.2} act={:.2} dn={:.2}",
+                    sub(l, 16, 17), sub(l, 17, 13),
+                    if cfg.recurrent_layers[l] { sub(l, 13, 14) } else { sub(l, 13, 15) },
+                    if cfg.recurrent_layers[l] { sub(l, 14, 6) } else { sub(l, 15, 6) },
+                    sub(l, 6, 7), sub(l, 7, 8), sub(l, 8, 9), sub(l, 9, 10), sub(l, 10, 11)
+                );
+            }
+        }
         Ok(ids)
     }
 
@@ -1255,6 +1308,17 @@ impl GpuModel {
         if pin_slot >= m.emb_slots {
             return Err(format!("mtp pin slot {pin_slot} >= {}", m.emb_slots));
         }
+        let t_cell0 = Instant::now();
+        let mut t_prev = t_cell0;
+        let timing = std::env::var_os("HAOMANA_MTP_TIMING").is_some();
+        let mut mark = |name: &str, t_prev: &mut Instant| {
+            if timing {
+                let _ = self.be.sync_inner();
+                let now = Instant::now();
+                eprintln!("[mtp-cell] cell={cell} full={full} {name}={:.2}ms", now.duration_since(*t_prev).as_secs_f64() * 1e3);
+                *t_prev = now;
+            }
+        };
         let psrc = m.pinned_emb + (pin_slot as u64) * (n as u64 * 4);
         {
             let buf = unsafe { std::slice::from_raw_parts_mut(psrc as *mut f32, n) };
@@ -1367,6 +1431,7 @@ impl GpuModel {
             )
             .map_err(|e| format!("mtp hm_qsa_norm_rope_m: {e}"))?;
         self.bar()?;
+        mark("emb+norm+proj", &mut t_prev);
         if !full {
             return Ok(None);
         }
@@ -1376,33 +1441,87 @@ impl GpuModel {
         let vbase = m.v_cache + (first_cell * slot_f) as u64 * 4;
         let scale = 1.0f32 / (hd as f32).sqrt();
         let group = nh / nkv;
-        let attn_args = [
-            KernelArg::Ptr(m.ws.qsa_attn),
-            KernelArg::Ptr(m.ws.qsa_logits),
-            KernelArg::Ptr(m.ws.qsa_qn),
-            KernelArg::Ptr(m.ws.qsa_qfull),
-            KernelArg::Ptr(kbase),
-            KernelArg::Ptr(vbase),
-            KernelArg::Ptr(m.ws.qsa_logits),
-            KernelArg::U32(0),
-            KernelArg::U32(n_valid as u32),
-            KernelArg::U32(n_valid as u32),
-            KernelArg::U32(nkv as u32),
-            KernelArg::U32(hd as u32),
-            KernelArg::U32(group as u32),
-            KernelArg::U32(m.max_ctx as u32),
-            KernelArg::F32(scale),
-        ];
-        if std::env::var_os("HAOMANA_QSA_ATTN_OLD").is_some() {
+        // Dense causal attention over the draft K/V cells: split-cell
+        // (flash-decoding style) over contiguous ids so the long draft cache
+        // is read by many work-groups in parallel instead of one per head.
+        let split_dec = std::env::var_os("HAOMANA_QSA_ATTN_OLD").is_none()
+            && !matches!(
+                std::env::var("HAOMANA_QSA_DEC_SPLIT").as_deref(),
+                Ok("0") | Ok("false")
+            );
+        if split_dec && n_valid > 256 {
+            let ns_min = n_valid.div_ceil(288).max(1);
+            let nsplits = n_valid.div_ceil(256).clamp(ns_min, QSA_DEC_MAXSPLIT);
+            let pstride = hd + 4;
             self.be
-                .launch("hm_qsa_attn", &attn_args, [nh as u32, 1, 1])
-                .map_err(|e| format!("mtp hm_qsa_attn: {e}"))?;
+                .launch_wg(
+                    "hm_qsa_attn_dec",
+                    &[
+                        KernelArg::Ptr(self.qsa_dec_part),
+                        KernelArg::Ptr(m.ws.qsa_logits),
+                        KernelArg::Ptr(m.ws.qsa_qn),
+                        KernelArg::Ptr(kbase),
+                        KernelArg::Ptr(vbase),
+                        KernelArg::U32((n_valid - 1) as u32),
+                        KernelArg::U32(nkv as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(group as u32),
+                        KernelArg::U32(n_valid as u32),
+                        KernelArg::U32(nsplits as u32),
+                        KernelArg::F32(scale),
+                        KernelArg::U32(pstride as u32),
+                        KernelArg::U32(0),
+                    ],
+                    [nh as u32, nsplits as u32, 1],
+                    256,
+                )
+                .map_err(|e| format!("mtp hm_qsa_attn_dec: {e}"))?;
+            self.bar()?;
+            self.be
+                .launch_wg(
+                    "hm_qsa_attn_dec_merge",
+                    &[
+                        KernelArg::Ptr(m.ws.qsa_attn),
+                        KernelArg::Ptr(self.qsa_dec_part),
+                        KernelArg::Ptr(m.ws.qsa_qfull),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(nsplits as u32),
+                        KernelArg::U32(pstride as u32),
+                    ],
+                    [nh as u32, 1, 1],
+                    256,
+                )
+                .map_err(|e| format!("mtp hm_qsa_attn_dec_merge: {e}"))?;
         } else {
-            self.be
-                .launch_wg("hm_qsa_attn_v2", &attn_args, [nh as u32, 1, 1], 256)
-                .map_err(|e| format!("mtp hm_qsa_attn_v2: {e}"))?;
+            let attn_args = [
+                KernelArg::Ptr(m.ws.qsa_attn),
+                KernelArg::Ptr(m.ws.qsa_logits),
+                KernelArg::Ptr(m.ws.qsa_qn),
+                KernelArg::Ptr(m.ws.qsa_qfull),
+                KernelArg::Ptr(kbase),
+                KernelArg::Ptr(vbase),
+                KernelArg::Ptr(m.ws.qsa_logits),
+                KernelArg::U32(0),
+                KernelArg::U32(n_valid as u32),
+                KernelArg::U32(n_valid as u32),
+                KernelArg::U32(nkv as u32),
+                KernelArg::U32(hd as u32),
+                KernelArg::U32(group as u32),
+                KernelArg::U32(m.max_ctx as u32),
+                KernelArg::F32(scale),
+            ];
+            if std::env::var_os("HAOMANA_QSA_ATTN_OLD").is_some() {
+                self.be
+                    .launch("hm_qsa_attn", &attn_args, [nh as u32, 1, 1])
+                    .map_err(|e| format!("mtp hm_qsa_attn: {e}"))?;
+            } else {
+                self.be
+                    .launch_wg("hm_qsa_attn_v2", &attn_args, [nh as u32, 1, 1], 256)
+                    .map_err(|e| format!("mtp hm_qsa_attn_v2: {e}"))?;
+            }
         }
         self.bar()?;
+        mark("attn", &mut t_prev);
         self.enqueue_gemv_flags(&m.o_proj, m.ws.qsa_attn, m.ws.block_out, 1)?;
         self.bar()?;
         // MLP hyper-connection read with the attention write folded in.
@@ -1550,6 +1669,7 @@ impl GpuModel {
             .copy_d2h_async(m.pinned_ids as *mut u8, m.arg_ids, 4)
             .map_err(|e| format!("mtp copy argmax: {e}"))?;
         self.be.sync_inner().map_err(|e| e.to_string())?;
+        mark("moe+head", &mut t_prev);
         let tok = unsafe { *(m.pinned_ids as *const u32) } as i32;
         Ok(Some(tok))
     }

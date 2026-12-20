@@ -812,6 +812,189 @@ extern "C" void hm_xmx_launch_moe_down(
                         w_off, row_bytes, flags});
 }
 
+// -------------------------------------------- SLM double-buffered quantized MoE GEMM
+// One expert job per BM token rows (16, 32, 64 or 128, picked on the host to
+// fit the layer's row counts): each work-group owns one (M tile, 256-column
+// tile, matrix half) and steps K in 16-wide chunks through two SLM banks
+// (A: BM x 16 bf16, B: 256 x 16 bf16), so staging the next chunk overlaps the
+// DPAS of the current one and each weight block is decoded once per BM rows.
+// A raw GGUF block holds 32 K values, so every other step decodes 8 columns
+// per thread into registers and both steps store one 16-K half of them. The
+// k-accumulation order (16 K per DPAS, ascending) is the per-token path's, so
+// results are bitwise equal to the 16-row jobs.
+template <int BM, int TYPE>  // 3 = IQ4_XS gate/up, 4 = Q4_K down
+static inline void moe_tq_body(const uint64_t* x_ptrs, const uint64_t* y0_ptrs,
+                               const uint64_t* y1_ptrs, const uint64_t* base_arr,
+                               const uint64_t* up_bases, const uint32_t* job_m,
+                               int K, int tiles_per_mat, int grid_m, int row_bytes,
+                               int flags, sycl::nd_item<1> it) {
+    constexpr int BN = 256, BK = 16;
+    constexpr int ABytes = BM * BK * 2;
+    constexpr int StageBytes = ABytes + BN * BK * 2;
+    // Rows x columns per thread, built from 8 x 16 DPAS tiles: thread t owns
+    // row block (t / CG) and column block (t % CG) of the BM x 256 tile.
+    constexpr int RB = (BM >= 64) ? 4 : 1;                // 8-row blocks per thread
+    constexpr int CB = (BM == 32 || BM == 128) ? 2 : 1;   // 16-column blocks
+    constexpr int CG = 16 / CB;                           // column blocks per row block
+    static_assert((BM / (RB * 8)) * CG == 32, "thread grid must cover the tile");
+    esimd::slm_init<2 * StageBytes>();
+    const int gid = (int)it.get_group(0);
+    const int tid = (int)it.get_local_id(0);
+    // Read `flags` for both types so the down kernels keep the (unused)
+    // up/y1/flags arguments in their payload: Level Zero sets arguments by
+    // position and the compiler drops unused ones.
+    const int split = flags & 1;
+    const int nt_total = tiles_per_mat * (split ? 2 : 1);
+    const int jid = gid / (grid_m * nt_total);
+    const int rem = gid % (grid_m * nt_total);
+    const int mt = rem / nt_total;
+    const int nt = rem % nt_total;
+    // job_m holds (rows, pointer-table offset in rows) per job
+    const int M = (int)job_m[2 * jid];
+    const int toff = (int)job_m[2 * jid + 1];
+    const int m0 = mt * BM;
+    if (m0 >= M) return;
+    const int mend = (M - m0 < BM) ? M : m0 + BM;
+    const int mat = split ? (nt / tiles_per_mat) : 0;
+    const int ct = split ? (nt % tiles_per_mat) : nt;
+    const uint64_t base = (mat && up_bases != nullptr) ? up_bases[jid] : base_arr[jid];
+    const int n0 = ct * BN;
+    const uint64_t* xp = x_ptrs + toff + m0;
+    const uint64_t* yp = ((mat && up_bases != nullptr) ? y1_ptrs : y0_ptrs) + toff + m0;
+    const uint8_t* wb = (const uint8_t*)base + (size_t)(n0 + tid * 8) * (size_t)row_bytes;
+    esimd::simd<float, 16> kv;
+    if constexpr (TYPE == 3) {
+        kv[0] = -127.0f; kv[1] = -104.0f; kv[2] = -83.0f; kv[3] = -65.0f;
+        kv[4] = -49.0f;  kv[5] = -35.0f;  kv[6] = -22.0f; kv[7] = -10.0f;
+        kv[8] = 1.0f;    kv[9] = 13.0f;   kv[10] = 25.0f; kv[11] = 38.0f;
+        kv[12] = 53.0f;  kv[13] = 69.0f;  kv[14] = 89.0f; kv[15] = 113.0f;
+    } else {
+        kv = 0.0f;
+    }
+    // B tile: 16 blocks of [8 k-pairs][16 cols] x 32 B (the DPAS src1 layout:
+    // for each k-pair the 16 columns contiguous). A thread pair fills one
+    // block: 8 columns each, repacked from the decoded column words.
+    const int bbase = (tid / 2) * 512 + (tid % 2) * 32;
+    esimd::simd<uint32_t, 16> wc[8];
+    auto stage = [&](int bank, int k0) SYCL_ESIMD_FUNCTION {
+        const int base = bank * StageBytes;
+#pragma unroll
+        for (int r = 0; r < (BM < 32 ? 1 : BM / 32); ++r) {
+            const int row = r * 32 + tid;
+            if (row >= BM) continue;
+            esimd::simd<bf16, BK> av(0.0f);
+            if (m0 + row < mend) {
+                const float* ap = (const float*)xp[row];
+                av = esimd::convert<bf16>(esimd::block_load<float, BK>(ap + k0));
+            }
+            esimd::slm_block_store<bf16, BK>(base + row * BK * 2, av);
+        }
+        const bool lo = (k0 & 31) == 0;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if (lo) {
+                esimd::simd<bf16, 32> dv;
+                if constexpr (TYPE == 3)
+                    dv = decode_iq4_32(wb + (size_t)c * (size_t)row_bytes, k0, kv);
+                else
+                    dv = decode_q4k_32(wb + (size_t)c * (size_t)row_bytes, k0);
+                wc[c] = dv.template bit_cast_view<uint32_t>().read();
+            }
+        }
+#pragma unroll
+        for (int kp = 0; kp < 8; ++kp) {
+            esimd::simd<uint32_t, 8> pk;
+#pragma unroll
+            for (int c = 0; c < 8; ++c)
+                pk[c] = lo ? wc[c][kp] : wc[c][kp + 8];
+            esimd::slm_block_store<uint32_t, 8>(base + ABytes + bbase + kp * 64, pk);
+        }
+    };
+    const int tm = (tid / CG) * (RB * 8);
+    const int tn = (tid % CG) * (CB * 16);
+    esimd::simd<float, 128> acc[RB][CB];
+#pragma unroll
+    for (int i = 0; i < RB; ++i) {
+#pragma unroll
+        for (int j = 0; j < CB; ++j) acc[i][j] = 0.0f;
+    }
+    stage(0, 0);
+    esimd::barrier();
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const int base = ((k0 / BK) & 1) * StageBytes;
+        if (k0 + BK < K) stage(base == 0 ? 1 : 0, k0 + BK);
+        esimd::simd<bf16, 256> b[CB];
+#pragma unroll
+        for (int j = 0; j < CB; ++j) {
+            const int addr = base + ABytes + (tn / 16 + j) * 512;
+            b[j].template select<128, 1>(0) = esimd::slm_block_load<bf16, 128>(addr);
+            b[j].template select<128, 1>(128) = esimd::slm_block_load<bf16, 128>(addr + 256);
+        }
+#pragma unroll
+        for (int i = 0; i < RB; ++i) {
+            auto a = esimd::slm_block_load<bf16, 128>(base + (tm + i * 8) * BK * 2);
+#pragma unroll
+            for (int j = 0; j < CB; ++j) {
+                acc[i][j] = esimd::xmx::dpas<8, 8, float, float, bf16, bf16>(acc[i][j], b[j], a);
+            }
+        }
+        if (k0 + BK < K) esimd::barrier();
+    }
+#pragma unroll
+    for (int i = 0; i < RB; ++i) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = tm + i * 8 + r;
+            if (m0 + row >= mend) continue;
+#pragma unroll
+            for (int j = 0; j < CB; ++j) {
+                esimd::simd<float, 16> v = acc[i][j].template select<16, 1>(r * 16);
+                esimd::block_store<float, 16>((float*)yp[row] + n0 + tn + j * 16, v);
+            }
+        }
+    }
+}
+
+#define HM_MOE_TQ_KERNEL(NAME, BM, TYPE)                                                 \
+    struct NAME {                                                                        \
+        const uint64_t* x_ptrs;                                                          \
+        const uint64_t* y0_ptrs;                                                         \
+        const uint64_t* y1_ptrs;                                                         \
+        const uint64_t* base_arr;                                                        \
+        const uint64_t* up_bases;                                                        \
+        const uint32_t* job_m;                                                           \
+        int K, tiles_per_mat, grid_m, row_bytes, flags;                                  \
+        auto get(sycl::ext::oneapi::experimental::properties_tag) const {               \
+            return sycl::ext::oneapi::experimental::properties{                         \
+                sycl::ext::intel::experimental::grf_size<256>};                         \
+        }                                                                                \
+        void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {                  \
+            moe_tq_body<BM, TYPE>(x_ptrs, y0_ptrs, y1_ptrs, base_arr, up_bases, job_m,  \
+                                  K, tiles_per_mat, grid_m, row_bytes, flags, it);      \
+        }                                                                                \
+    };                                                                                   \
+    extern "C" void hm_xmx_launch_##NAME(                                                \
+        sycl::queue* q, const uint64_t* x_ptrs, const uint64_t* y0_ptrs,                 \
+        const uint64_t* y1_ptrs, const uint64_t* base_arr, const uint64_t* up_bases,     \
+        const uint32_t* job_m, int K, int tiles_per_mat, int grid_m, int row_bytes,      \
+        int flags, int n_jobs) {                                                         \
+        q->parallel_for(                                                                 \
+            sycl::nd_range<1>(sycl::range<1>((size_t)n_jobs * (size_t)grid_m *           \
+                                            (size_t)tiles_per_mat * 2),                   \
+                              sycl::range<1>(32)),                                       \
+            NAME{x_ptrs, y0_ptrs, y1_ptrs, base_arr, up_bases, job_m, K, tiles_per_mat,  \
+                 grid_m, row_bytes, flags});                                             \
+    }
+
+HM_MOE_TQ_KERNEL(HmMoeT16GuIq4Xmx, 16, 3)
+HM_MOE_TQ_KERNEL(HmMoeT32GuIq4Xmx, 32, 3)
+HM_MOE_TQ_KERNEL(HmMoeT64GuIq4Xmx, 64, 3)
+HM_MOE_TQ_KERNEL(HmMoeT128GuIq4Xmx, 128, 3)
+HM_MOE_TQ_KERNEL(HmMoeT16DownQ4KXmx, 16, 4)
+HM_MOE_TQ_KERNEL(HmMoeT32DownQ4KXmx, 32, 4)
+HM_MOE_TQ_KERNEL(HmMoeT64DownQ4KXmx, 64, 4)
+HM_MOE_TQ_KERNEL(HmMoeT128DownQ4KXmx, 128, 4)
+
 // 32-row x 256-col Q8_0 tile for medium/small-N projections (N <= 2048):
 // doubles the work-group count of the 64-row tile at M=64 (e.g. ssm_out
 // N=2048: 16 instead of 8 WGs on an 18-core GPU).

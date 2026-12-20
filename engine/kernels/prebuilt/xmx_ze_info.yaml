@@ -168,6 +168,702 @@ kernels:
       - arg_type:        packed_local_ids
         offset:          0
         size:            6
+  - name:            _ZTSN5hmxmx16HmMoeT16GuIq4XmxE
+    execution_env:
+      barrier_count:   1
+      grf_count:       128
+      has_dpas:        true
+      has_no_stateless_write: true
+      indirect_stateless_count: 98
+      offset_to_skip_per_thread_data_load: 128
+      simd_size:       1
+      slm_size:        17408
+      subgroup_independent_forward_progress: true
+      work_group_walk_order_dimensions: [ 0, 0, 0 ]
+    payload_arguments:
+      - arg_type:        arg_bypointer
+        offset:          8
+        size:            8
+        arg_index:       0
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          16
+        size:            8
+        arg_index:       1
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          24
+        size:            8
+        arg_index:       2
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          32
+        size:            8
+        arg_index:       3
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          40
+        size:            8
+        arg_index:       4
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          48
+        size:            8
+        arg_index:       5
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_byvalue
+        offset:          56
+        size:            4
+        arg_index:       6
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          60
+        size:            4
+        arg_index:       7
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          64
+        size:            4
+        arg_index:       8
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          68
+        size:            4
+        arg_index:       9
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          72
+        size:            4
+        arg_index:       10
+        source_offset:   0
+      - arg_type:        private_base_stateless
+        offset:          0
+        size:            8
+    per_thread_payload_arguments:
+      - arg_type:        packed_local_ids
+        offset:          0
+        size:            6
+  - name:            _ZTSN5hmxmx16HmMoeT32GuIq4XmxE
+    execution_env:
+      barrier_count:   1
+      grf_count:       128
+      has_dpas:        true
+      has_no_stateless_write: true
+      indirect_stateless_count: 106
+      offset_to_skip_per_thread_data_load: 128
+      simd_size:       1
+      slm_size:        18432
+      subgroup_independent_forward_progress: true
+      work_group_walk_order_dimensions: [ 0, 0, 0 ]
+    payload_arguments:
+      - arg_type:        arg_bypointer
+        offset:          8
+        size:            8
+        arg_index:       0
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          16
+        size:            8
+        arg_index:       1
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          24
+        size:            8
+        arg_index:       2
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          32
+        size:            8
+        arg_index:       3
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          40
+        size:            8
+        arg_index:       4
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          48
+        size:            8
+        arg_index:       5
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_byvalue
+        offset:          56
+        size:            4
+        arg_index:       6
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          60
+        size:            4
+        arg_index:       7
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          64
+        size:            4
+        arg_index:       8
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          68
+        size:            4
+        arg_index:       9
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          72
+        size:            4
+        arg_index:       10
+        source_offset:   0
+      - arg_type:        private_base_stateless
+        offset:          0
+        size:            8
+    per_thread_payload_arguments:
+      - arg_type:        packed_local_ids
+        offset:          0
+        size:            6
+  - name:            _ZTSN5hmxmx16HmMoeT64GuIq4XmxE
+    execution_env:
+      barrier_count:   1
+      grf_count:       128
+      has_dpas:        true
+      has_no_stateless_write: true
+      indirect_stateless_count: 124
+      offset_to_skip_per_thread_data_load: 128
+      simd_size:       1
+      slm_size:        20480
+      subgroup_independent_forward_progress: true
+      work_group_walk_order_dimensions: [ 0, 0, 0 ]
+    payload_arguments:
+      - arg_type:        arg_bypointer
+        offset:          8
+        size:            8
+        arg_index:       0
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          16
+        size:            8
+        arg_index:       1
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          24
+        size:            8
+        arg_index:       2
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          32
+        size:            8
+        arg_index:       3
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          40
+        size:            8
+        arg_index:       4
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          48
+        size:            8
+        arg_index:       5
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_byvalue
+        offset:          56
+        size:            4
+        arg_index:       6
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          60
+        size:            4
+        arg_index:       7
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          64
+        size:            4
+        arg_index:       8
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          68
+        size:            4
+        arg_index:       9
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          72
+        size:            4
+        arg_index:       10
+        source_offset:   0
+      - arg_type:        private_base_stateless
+        offset:          0
+        size:            8
+    per_thread_payload_arguments:
+      - arg_type:        packed_local_ids
+        offset:          0
+        size:            6
+  - name:            _ZTSN5hmxmx17HmMoeT128GuIq4XmxE
+    execution_env:
+      barrier_count:   1
+      grf_count:       128
+      has_dpas:        true
+      has_no_stateless_write: true
+      indirect_stateless_count: 160
+      offset_to_skip_per_thread_data_load: 128
+      simd_size:       1
+      slm_size:        24576
+      subgroup_independent_forward_progress: true
+      work_group_walk_order_dimensions: [ 0, 0, 0 ]
+    payload_arguments:
+      - arg_type:        arg_bypointer
+        offset:          8
+        size:            8
+        arg_index:       0
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          16
+        size:            8
+        arg_index:       1
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          24
+        size:            8
+        arg_index:       2
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          32
+        size:            8
+        arg_index:       3
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          40
+        size:            8
+        arg_index:       4
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          48
+        size:            8
+        arg_index:       5
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_byvalue
+        offset:          56
+        size:            4
+        arg_index:       6
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          60
+        size:            4
+        arg_index:       7
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          64
+        size:            4
+        arg_index:       8
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          68
+        size:            4
+        arg_index:       9
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          72
+        size:            4
+        arg_index:       10
+        source_offset:   0
+      - arg_type:        private_base_stateless
+        offset:          0
+        size:            8
+    per_thread_payload_arguments:
+      - arg_type:        packed_local_ids
+        offset:          0
+        size:            6
+  - name:            _ZTSN5hmxmx18HmMoeT16DownQ4KXmxE
+    execution_env:
+      barrier_count:   1
+      grf_count:       128
+      has_dpas:        true
+      has_no_stateless_write: true
+      indirect_stateless_count: 130
+      offset_to_skip_per_thread_data_load: 128
+      simd_size:       1
+      slm_size:        17408
+      subgroup_independent_forward_progress: true
+      work_group_walk_order_dimensions: [ 0, 0, 0 ]
+    payload_arguments:
+      - arg_type:        arg_bypointer
+        offset:          8
+        size:            8
+        arg_index:       0
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          16
+        size:            8
+        arg_index:       1
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          24
+        size:            8
+        arg_index:       2
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          32
+        size:            8
+        arg_index:       3
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          40
+        size:            8
+        arg_index:       4
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          48
+        size:            8
+        arg_index:       5
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_byvalue
+        offset:          56
+        size:            4
+        arg_index:       6
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          60
+        size:            4
+        arg_index:       7
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          64
+        size:            4
+        arg_index:       8
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          68
+        size:            4
+        arg_index:       9
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          72
+        size:            4
+        arg_index:       10
+        source_offset:   0
+      - arg_type:        private_base_stateless
+        offset:          0
+        size:            8
+    per_thread_payload_arguments:
+      - arg_type:        packed_local_ids
+        offset:          0
+        size:            6
+  - name:            _ZTSN5hmxmx18HmMoeT32DownQ4KXmxE
+    execution_env:
+      barrier_count:   1
+      grf_count:       128
+      has_dpas:        true
+      has_no_stateless_write: true
+      indirect_stateless_count: 138
+      offset_to_skip_per_thread_data_load: 128
+      simd_size:       1
+      slm_size:        18432
+      subgroup_independent_forward_progress: true
+      work_group_walk_order_dimensions: [ 0, 0, 0 ]
+    payload_arguments:
+      - arg_type:        arg_bypointer
+        offset:          8
+        size:            8
+        arg_index:       0
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          16
+        size:            8
+        arg_index:       1
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          24
+        size:            8
+        arg_index:       2
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          32
+        size:            8
+        arg_index:       3
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          40
+        size:            8
+        arg_index:       4
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          48
+        size:            8
+        arg_index:       5
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_byvalue
+        offset:          56
+        size:            4
+        arg_index:       6
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          60
+        size:            4
+        arg_index:       7
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          64
+        size:            4
+        arg_index:       8
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          68
+        size:            4
+        arg_index:       9
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          72
+        size:            4
+        arg_index:       10
+        source_offset:   0
+      - arg_type:        private_base_stateless
+        offset:          0
+        size:            8
+    per_thread_payload_arguments:
+      - arg_type:        packed_local_ids
+        offset:          0
+        size:            6
+  - name:            _ZTSN5hmxmx18HmMoeT64DownQ4KXmxE
+    execution_env:
+      barrier_count:   1
+      grf_count:       128
+      has_dpas:        true
+      has_no_stateless_write: true
+      indirect_stateless_count: 156
+      offset_to_skip_per_thread_data_load: 128
+      simd_size:       1
+      slm_size:        20480
+      subgroup_independent_forward_progress: true
+      work_group_walk_order_dimensions: [ 0, 0, 0 ]
+    payload_arguments:
+      - arg_type:        arg_bypointer
+        offset:          8
+        size:            8
+        arg_index:       0
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          16
+        size:            8
+        arg_index:       1
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          24
+        size:            8
+        arg_index:       2
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          32
+        size:            8
+        arg_index:       3
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          40
+        size:            8
+        arg_index:       4
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          48
+        size:            8
+        arg_index:       5
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_byvalue
+        offset:          56
+        size:            4
+        arg_index:       6
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          60
+        size:            4
+        arg_index:       7
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          64
+        size:            4
+        arg_index:       8
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          68
+        size:            4
+        arg_index:       9
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          72
+        size:            4
+        arg_index:       10
+        source_offset:   0
+      - arg_type:        private_base_stateless
+        offset:          0
+        size:            8
+    per_thread_payload_arguments:
+      - arg_type:        packed_local_ids
+        offset:          0
+        size:            6
+  - name:            _ZTSN5hmxmx19HmMoeT128DownQ4KXmxE
+    execution_env:
+      barrier_count:   1
+      grf_count:       128
+      has_dpas:        true
+      has_no_stateless_write: true
+      indirect_stateless_count: 192
+      offset_to_skip_per_thread_data_load: 128
+      simd_size:       1
+      slm_size:        24576
+      subgroup_independent_forward_progress: true
+      work_group_walk_order_dimensions: [ 0, 0, 0 ]
+    payload_arguments:
+      - arg_type:        arg_bypointer
+        offset:          8
+        size:            8
+        arg_index:       0
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          16
+        size:            8
+        arg_index:       1
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          24
+        size:            8
+        arg_index:       2
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          32
+        size:            8
+        arg_index:       3
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          40
+        size:            8
+        arg_index:       4
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_bypointer
+        offset:          48
+        size:            8
+        arg_index:       5
+        addrmode:        stateless
+        addrspace:       global
+        access_type:     readwrite
+      - arg_type:        arg_byvalue
+        offset:          56
+        size:            4
+        arg_index:       6
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          60
+        size:            4
+        arg_index:       7
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          64
+        size:            4
+        arg_index:       8
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          68
+        size:            4
+        arg_index:       9
+        source_offset:   0
+      - arg_type:        arg_byvalue
+        offset:          72
+        size:            4
+        arg_index:       10
+        source_offset:   0
+      - arg_type:        private_base_stateless
+        offset:          0
+        size:            8
+    per_thread_payload_arguments:
+      - arg_type:        packed_local_ids
+        offset:          0
+        size:            6
   - name:            _ZTSN5hmxmx13HmTile32Q8XmxE
     execution_env:
       barrier_count:   1

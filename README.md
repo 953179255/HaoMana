@@ -5,15 +5,17 @@
 方案见 `docs/Rust引擎方案-方案A与方案B.md`（含 §11 开工任务书）；prefill 目标 ≥900–1000 tok/s（16K/30K），
 decode 目标待 P0 实验与基线重测钉死。
 
-现有可用的引擎是 [Aila](https://github.com/Blackwood416/Aila)（C++/SYCL/Level Zero）的定制分支，
-本仓库**不含引擎源码**，只含它的改动补丁、产品层脚本与全部交接文档。
+本仓库包含 **Rust 自研引擎源码**（`engine/`：引擎、GPU 内核、Level Zero 绑定与服务端），
+以及产品层脚本与全部交接文档。旧引擎 [Aila](https://github.com/Blackwood416/Aila)（C++/SYCL/Level Zero）
+的改动以补丁形式保存在 `patches/`，不含 Aila 上游源码。第三方许可说明见 `THIRD_PARTY_NOTICES.md`。
 
 ## 目录
 
 ```
+engine/      Rust 自研引擎（haomana-engine / kernels / kernels-l0 / gguf / server）、GPU 内核源码与预编译内核
 scripts/     OpenAI 兼容服务 + 四套验收脚本 + 基准脚手架 bench.py / bench_strata.py（纯 Python 标准库，无第三方依赖）
 docs/        交接文档、实测数据、决策记录、产品线方案
-patches/     对 Aila 引擎的改动补丁（引擎源码不在本仓库）
+patches/     对 Aila 引擎的改动补丁（Aila 上游源码不在本仓库）
 ```
 
 `patches/20261214-engine-full-delta.patch` 是**从上游 `origin/main` 到本机引擎工作区的全量 delta**
@@ -76,7 +78,7 @@ python scripts/bench_strata.py 8082 96 400
 
 ## 不在本仓库里的东西
 
-- **引擎源码**（Aila 及其 Aurex 内核库）—— 只放改动补丁，避免把上游代码混进来
+- **Aila 上游引擎源码**（Aila 及其 Aurex 内核库）—— 只放改动补丁，避免把上游代码混进来（Rust 自研引擎源码已在 `engine/`）
 - **模型权重**（约 20 GB）—— 体积与授权都不适合进仓库
 - **日志 / 基准结果**（`logs/`、`results/`）—— 运行产物
 - **`.workbuddy/`** —— 本地协作状态，与代码无关
