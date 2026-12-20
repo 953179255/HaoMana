@@ -19,7 +19,7 @@ patches/*OUTDATED*
 # Rust build output
 engine/target/
 
-# 本地 Agent 笔记（可能含个人路径/账号信息）
+# 本地 Agent 笔记（仅本机，不入库）
 .workbuddy-ai/
 
 # 运行期 trace 产物
