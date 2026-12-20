@@ -1,112 +1,276 @@
 # HaoMana
 
-在 Intel Arc B570（Battlefield Xe2，10 GB）上跑 Qwen4-35B-A3B 的推理引擎与产品化配套。
-当前阶段：**产品层（P0–P3）已跑通；自研引擎本体定稿走方案 A（服务端与引擎逻辑用 Rust，内核不用 Rust）**。
-方案见 `docs/Rust引擎方案-方案A与方案B.md`（含 §11 开工任务书）；prefill 目标 ≥900–1000 tok/s（16K/30K），
-decode 目标待 P0 实验与基线重测钉死。
+在 **Intel Arc B570（Xe2，10 GB 显存）** 上运行 **Qwen4-35B-A3B** 的自研推理引擎：Rust 引擎 + OpenCL C / DPC++ ESIMD 内核，对外提供 OpenAI 兼容接口。
 
-本仓库包含 **Rust 自研引擎源码**（`engine/`：引擎、GPU 内核、Level Zero 绑定与服务端），
-以及产品层脚本与全部交接文档。旧引擎 [Aila](https://github.com/Blackwood416/Aila)（C++/SYCL/Level Zero）
-的改动以补丁形式保存在 `patches/`，不含 Aila 上游源码。第三方许可说明见 `THIRD_PARTY_NOTICES.md`。
+![License](https://img.shields.io/badge/license-MIT-green)
+![Engine](https://img.shields.io/badge/engine-Rust%20%2B%20OpenCL%20C%20%2F%20SYCL-orange)
+![GPU](https://img.shields.io/badge/GPU-Intel%20Arc%20B570%20%C2%B7%20bmg__g21-blue)
+![API](https://img.shields.io/badge/API-OpenAI%20compatible-6f42c1)
 
-## 目录
+> 当前阶段（2026-12-20）：**Rust 自研引擎（方案 A）已跑通并成为主线**——7.8K 上下文预填充约 9 秒（~860 tok/s）、稳态解码 31–33 ms/token，服务端与三套验收全 PASS。旧引擎 [Aila](https://github.com/Blackwood416/Aila) 的改动以补丁形式存档在 `patches/`，不再作为主线。
 
-```
-engine/      Rust 自研引擎（haomana-engine / kernels / kernels-l0 / gguf / server）、GPU 内核源码与预编译内核
-scripts/     OpenAI 兼容服务 + 四套验收脚本 + 基准脚手架 bench.py / bench_strata.py（纯 Python 标准库，无第三方依赖）
-docs/        交接文档、实测数据、决策记录、产品线方案
-patches/     对 Aila 引擎的改动补丁（Aila 上游源码不在本仓库）
-```
+---
 
-`patches/20261214-engine-full-delta.patch` 是**从上游 `origin/main` 到本机引擎工作区的全量 delta**
-（33 个文件、3554 增 / 123 删）。拿到 Aila 上游代码后，在该树里 `git apply` 这一个文件，就能重建出
-这台机器上跑的引擎状态——包括那些从没提交过的改动。其余 `20261213-*` / `20261214-engine-resident-loop`
-是阶段性切片，按主题读比按顺序叠更合适。
+## ✨ 项目概览
 
-## 现状（全部为本机实测，非估算）
+- **全栈自研**：HTTP 服务、推理引擎、GGUF 解析与分词器均为 Rust；GPU 内核用 OpenCL C 与 DPC++ ESIMD（XMX/DPAS）编写，构建期离线编译为 `bmg_g21` 原生二进制并内嵌进可执行文件，**运行时不依赖 oneAPI**，只走驱动自带的 Level Zero。
+- **性能对标**：同机同题 7.8K 提示，预填充 **9.0–9.2 s**（Aila 10.1 s）；无 MTP 解码 **31–33 ms/token**（Aila 32.69 ms/token），已处在同一量级。
+- **为 10 GB 显存设计**：稠密权重常驻 + 专家显存缓存（LFU + 热专家预载 + 暂存泵）+ 每 token 工作区相位复用（138 KiB/token），显存预算自动按 DXGI 探测并留出 WDDM 安全余量。
+- **OpenAI 兼容服务**：`/health`、`/v1/models`、`/v1/chat/completions`（SSE 流式、`reasoning_content`、思考默认关闭），worker 常驻模型并支持跨请求前缀复用、崩溃自动重启。
 
-| 项 | 数值 | 说明 |
+## 📊 实测性能
+
+B570（10 GB）、`trunk40-UD-IQ4_XS.gguf`、release 构建、`HAOMANA_VRAM_BUDGET_MB` 默认（DXGI 上限 7000 MiB）：
+
+| 场景 | 结果 | 备注 |
 |---|---:|---|
-| 预填充 | 778 tok/s | 7860 token prompt；**不是上限**（Strata 同机可达 905–1114） |
-| 解码 | 40 tok/s（待重测钉死基线） | 旧版"物理上限"结论已撤回；Strata 同口径整段平均 45–48（其 UI 瞬时值 60–70 不作判据） |
-| 热态首字延迟 | **0.55–0.64 s** | 模型常驻后 |
-| 模型加载 | 约 30 s | 每个进程只付一次 |
-| 多轮 | 20 轮不崩 | 40 条历史时 TTFT 仍 0.59 s（前缀复用生效） |
-| 取消 | 0.7 s 停止 | 客户端断连后引擎在下一个 token 边界停下 |
-| 崩溃收尾 | 1.28 s 报错 | 之后下一次请求自动重拉引擎 |
+| 预填充 7837 token | **9.0–9.2 s**（约 850–870 tok/s） | 默认分块 4096 |
+| 预填充 3887 token | 4.2–4.8 s | |
+| 预填充 530 token | 1.9–2.0 s | |
+| 7.8K 上下文解码（160 token） | **31–33 ms/token**（约 30–32 tok/s） | 无 MTP |
+| 7.8K 上下文 MTP 解码（160 token） | 35 ms/token | `HAOMANA_MTP=1`，drafts=2 |
+| 530 token 解码 | 29 ms/token（普通）/ 30–32（MTP） | |
+| 单 token 提示解码（59 token） | 34 ms/token（约 29 tok/s） | 专家缓存命中 80.2% |
 
-## 跑起来需要什么
+同机 Aila 对照（`bench.py --filler 400 --ctx 8192`，7860 token 提示）：预填充 777.7 tok/s（10.1 s），无 MTP 解码 32.69 ms/token，MTP 解码 21.48 ms/token。HaoMana 使用 IQ4_XS GGUF、Aila 使用 BNB-NF4，量化与模板不同，**仅作量级参考**。
 
-1. 引擎可执行文件：`Aila.exe`（由 Aila 源码构建，见 `patches/`），默认找 `../aila/Aila/build-dbg/Aila.exe`
-2. 模型目录：`Qwen4-35B-A3B-BNB-NF4`（约 20 GB），默认 `models/...`
-3. Intel oneAPI 运行时（`%ONEAPI_ROOT%\...`）在 PATH 上
+> 所有数字均来自本机实测，原始记录与逐轮变化见 [`engine/README.md`](engine/README.md) 与 [`docs/项目进度与参考项目台账.md`](docs/项目进度与参考项目台账.md)。
 
-三处路径都可用参数覆盖：
+## 🧱 架构
 
-```bat
-python scripts/api_server.py --exe <Aila.exe> --model <模型目录> --ctx 8192
+```
+客户端 ──HTTP/SSE──▶ haomana-server (Rust · axum)
+                       │  oneshot / worker 子进程（JSONL 协议、Job Object、崩溃检测）
+                       ▼
+                    haomana-native（原生 worker：分词、模板、采样、前缀复用、MTP）
+                       │
+                       ▼
+                    haomana-engine（GPU 引擎：权重常驻、QSA KV、GDN 状态、专家缓存、分块预填充）
+                       │  Level Zero（ze_loader.dll）
+                       ▼
+                    Intel Arc B570（Xe2）
+                      ├─ haomana.cl        OpenCL C：量化 GEMV×6、GR/GDN/MoE/PLE、QSA/indexer/attention
+                      └─ xmx_gemm.cpp      DPC++ ESIMD：SLM 瓦片稠密 GEMM、分组 MoE、BF16 grouped GEMM
 ```
 
-## 用法
+**核心设计**
 
-```bat
-:: 起服务（推荐：后台预加载，加载期间 /health 就可用，model_resident=false）
-python scripts/api_server.py --port 8800 --backend worker --preload
-
-:: 四套验收
-python scripts/smoke_api.py --port 8801          :: 接口 + 真流式（逐帧测 SSE 到达）
-python scripts/test_session.py --rounds 20       :: 多轮 + 取消
-python scripts/test_crash_recovery.py            :: 杀引擎，验收尾与重启
-
-:: 自检（不启 HTTP，直接量首字与 flush）
-python scripts/api_server.py --backend worker --selftest --selftest-rounds 2
-
-:: 基准（上面那些数字就是它跑出来的；日志落 logs/，结果追加到 results/results.jsonl）
-python scripts/bench.py --tag base --filler 400 --ctx 8192 --gen 64 --echo 1200 --engine-args --mtp
-
-:: Strata 对照（874 锚点就是这么量的：同一道题打到 Strata 的 OpenAI 端口，默认 8082；
-:: 参数依次是 端口 生成 token 数 填充行数）
-python scripts/bench_strata.py 8082 96 400
-```
-
-`bench.py` 的完整跑法（注意力计时、DFlash2、环境臂对照）见
-`docs/项目进度与参考项目台账.md` §4「常用命令」。
-`bench_strata.py` 只量墙钟首字与预填充速率（`prefill_tok_s_wall`），用于和 Aila 侧对读——
-它不跑引擎，需要先把 Strata 服务起在该端口上。
-
-接口是 OpenAI 兼容：`GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（`stream` 支持 SSE）。
-
-## 不在本仓库里的东西
-
-- **Aila 上游引擎源码**（Aila 及其 Aurex 内核库）—— 只放改动补丁，避免把上游代码混进来（Rust 自研引擎源码已在 `engine/`）
-- **模型权重**（约 20 GB）—— 体积与授权都不适合进仓库
-- **日志 / 基准结果**（`logs/`、`results/`）—— 运行产物
-- **`.workbuddy/`** —— 本地协作状态，与代码无关
-- `patches/20261213-repo-full-uncommitted-snapshot.patch` —— 改动前对整个引擎仓库的备份快照，
-  属于上游代码快照，不适合入库，仅留在本机做安全垫
-
-## 文档
-
-| 文件 | 内容 |
+| 模块 | 做法 |
 |---|---|
-| `docs/Rust引擎方案-方案A与方案B.md` | **自研引擎（Rust）方案（定稿方案 A）**：服务端与引擎用 Rust，内核用 DPC++/ESIMD 离线编译为 SPIR-V 经 Level Zero 加载；含证据校正、共用底座、P0 判据、§11 开工任务书；方案 B 留档备选 |
-| `docs/产品线方案.md` | 三层架构、MVP 范围、P0–P3 全部实测与验收判据 |
-| `docs/项目进度与参考项目台账.md` | 交接台账：参考项目血缘与可取项、决策记录 D-1~D-5、待办、常见坑 |
-| `docs/V1-预填充注意力计时与草稿接受率.md` | 预填充分解实测、DFlash2 无损性调查全过程 |
+| 权重与状态 | 稠密权重 1.92 GiB 一次上传常驻；GDN 递推状态、PLE 状态环、QSA KV/raw 缓存全部常驻显存 |
+| 专家（MoE） | 40 层 × 256 专家，显存 LFU 缓存 + 共享溢出池；加载后按热度预载；未命中经 pinned 暂存与暂存泵异步补入 |
+| 预填充 | 默认分块 4096、每 token 工作区 138 KiB（纯相位复用）；大块走按层流式 MoE（pinned 生产 + 独立拷贝队列 + 双 VRAM 层缓冲），稠密矩阵走 `xmx_dequant + xmx_gg_bf16` |
+| 解码 | 设备常驻状态 + 融合命令流；QSA 解码注意力分片（flash-decoding 式）；GDN 多 token 递推零工作组屏障 |
+| 投机解码 | 内置 MTP 草稿层 + verify 窗口 + 状态回滚，默认 2 草稿（3 行验证窗），按需开启 |
+| 量化格式 | GGUF：BF16 / Q8_0 / Q4_K / Q5_K / Q6_K / IQ4_XS / IQ4_NL 等，内核解包，不落盘反量化副本 |
 
-## 已知限制
+## 📁 目录结构
 
-1. **Aila 当前 decode 40 tok/s 不是硬件物理上限**（旧结论已撤回），但 decode 还能抬多少**尚未证实**：
-   Strata 同口径整段平均 45–48（UI 瞬时值 60–70 不作判据），且其 `--pcie-frac 0` 实为把多数专家交给
-   CPU 池算。decode 目标以方案 §5.5 的 P0 实验结论为准；prefill 目标 ≥900–1000 tok/s（16K/30K）。
-2. **`temperature=0` 也不是 bit 级可复现**：冷专家走 CPU 池，多线程归约顺序随调度变化，
-   在近平分处翻转 token。
-3. **请求串行**：单卡单引擎，并发客户端排队。
-4. **预填充阶段不可取消**：abort 只在解码的 token 边界生效。
-5. **强杀服务端会留下引擎子进程**（Aila 会派 `--ffi-worker` 子进程并继承句柄），
-   它会继续占显存；服务端启动时检测到会告警，但不会自动杀。
+```
+HaoMana/
+├─ engine/                     Rust 自研引擎（主线）
+│  ├─ crates/
+│  │  ├─ haomana-server/       OpenAI 兼容 HTTP 服务（SSE、自检、worker 管理、崩溃重启）
+│  │  ├─ haomana-engine/       引擎本体：CPU 参考前向、GPU 引擎、MTP、原生 worker、检查与基准示例
+│  │  ├─ haomana-gguf/         GGUF 解析 + mmap + 分词器（GPT-2 字节级 BPE）+ 量化解包
+│  │  ├─ haomana-kernels/      内核 trait + CPU 参考算子（数值对拍用）
+│  │  └─ haomana-kernels-l0/   Level Zero FFI、AOT 模块加载、多内核注册与 launch/barrier
+│  ├─ kernels/                 GPU 内核源码（OpenCL C / DPC++ ESIMD）+ 预编译 bmg_g21 二进制
+│  ├─ scripts/cpu_smoke.py     纯 CPU 协议验收（mock 引擎，不需要 GPU 与模型）
+│  ├─ tools/route_sim.py       MoE 路由 trace 离线模拟器
+│  ├─ build.bat                构建包装（自动设置 MSVC + Windows SDK 环境）
+│  └─ README.md                引擎逐轮变更记录、完整环境变量表
+├─ scripts/                    HTTP 层验收脚本、基准脚手架与早期 Python 门面 api_server.py（纯标准库）
+├─ docs/                       方案、台账、交接、诊断与借鉴笔记
+├─ patches/                    旧 Aila 引擎改动补丁（历史存档，不含上游源码）
+├─ LICENSE / THIRD_PARTY_NOTICES.md
+```
 
-## 路径说明
+## 🚀 快速开始
 
-文档与脚本里的路径（如 `../aila/...`、`models/...`）都是相对仓库根目录或上级目录的相对路径；
-换机器时需要按实际布局调整 `--exe` / `--model` 或对应环境变量（`HAOMANA_MODEL`、`AILA_BENCH_MODEL`、`ONEAPI_ROOT`、`HAOMANA_SDK`）。
+### 1. 环境要求
+
+| 项 | 要求 |
+|---|---|
+| 系统 | Windows 10/11 x64（依赖 DXGI、Job Object、pinned 内存） |
+| GPU | Intel Arc B570（Xe2，`bmg_g21`，10 GB 显存）；预编译内核绑定 `bmg_g21` |
+| 驱动 | 安装 Intel 显卡驱动即可，Level Zero 运行时（`ze_loader.dll`）随驱动提供 |
+| 内存 / 磁盘 | 建议 32 GB 内存；模型文件约 30 GB 量级 |
+| 构建 | Rust stable + MSVC Build Tools + Windows SDK（`build.bat` 会处理环境变量） |
+| 仅重编内核时 | oneAPI 2026.2（`ocloc`、`icx-cl`）；**日常构建与运行不需要** |
+| 验收脚本 | Python 3（仅标准库） |
+
+### 2. 准备模型
+
+模型权重不入库，按下面的布局放到任意目录（示例为 `../strata/models/qwen4-35b-a3b/`，可按实际位置调整）：
+
+```
+qwen4-35b-a3b/
+├─ trunk40-UD-IQ4_XS.gguf                        主干（40 层，IQ4_XS）
+├─ Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf  PLE 词表分片（文件名含 00002-of，自动识别）
+└─ mtp-rt/                                       MTP 草稿层（可选；启用 MTP 时读取）
+```
+
+> worker 会自动在主干同目录查找 PLE 分片；MTP 草稿目录默认是 `<模型目录>/mtp-rt`，也可用 `HAOMANA_MTP_DIR` 指定。
+
+### 3. 构建
+
+```bat
+cd engine
+build.bat build --release --bins --examples
+build.bat test --workspace --release
+
+rem 仅在修改内核源码后需要（oneAPI 2026.2 + MSVC）：
+rem   kernels\build_kernels.bat    OpenCL C    -> prebuilt\haomana_bmg.bin
+rem   kernels\build_xmx.bat        DPC++ ESIMD -> prebuilt\haomana_xmx_bmg.bin
+```
+
+`build.bat` 自动探测 MSVC 与 Windows SDK（可用 `HAOMANA_SDK` 覆盖）；在 Git Bash 里请走 `build.bat`，不要直接 `cargo build`（Git 自带的 `link.exe` 会抢先）。
+
+### 4. 运行
+
+**单机 GPU 生成（不经 HTTP，适合验证内核与计时）**
+
+```bat
+cd engine
+target\release\examples\gpu_gen.exe ^
+  --model ..\strata\models\qwen4-35b-a3b\trunk40-UD-IQ4_XS.gguf ^
+  --ple   ..\strata\models\qwen4-35b-a3b\Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf ^
+  --tokens "9419" --max-new 8 --greedy
+```
+
+**起 OpenAI 兼容服务（推荐：后台预加载，加载期间 `/health` 已可用）**
+
+```bat
+cd engine
+set HAOMANA_GPU=1
+rem 可选：开启 MTP 投机解码（默认关闭）
+set HAOMANA_MTP=1
+target\release\haomana-server.exe --port 8800 --backend worker --preload ^
+  --exe target\release\haomana-native.exe ^
+  --model ..\strata\models\qwen4-35b-a3b\trunk40-UD-IQ4_XS.gguf ^
+  --ctx 8192 --model-name qwen4-35b-a3b
+```
+
+```bash
+# 健康检查：model_resident 表示模型是否已常驻
+curl http://127.0.0.1:8800/health
+
+# 流式对话
+curl http://127.0.0.1:8800/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"你好"}],"stream":true}'
+```
+
+> 单卡单引擎，请求串行排队；思考模式默认关闭，可在请求里用 `chat_template_kwargs.enable_thinking: true` 打开，思考内容走 `reasoning_content` 字段。
+
+### 5. 验收
+
+**内核与单测（`engine/` 目录下）**
+
+```bat
+build.bat test -p haomana-engine --lib --release
+
+rem 内核数值对拍（全部 exit 0 为通过）
+target\release\examples\gpu_kernels_check.exe
+target\release\examples\mt_check.exe
+target\release\examples\qsa_attn_check.exe
+target\release\examples\batch_check.exe
+target\release\examples\gpu_batch_check.exe
+target\release\examples\slm_gemm_check.exe
+target\release\examples\split_check.exe
+target\release\examples\gg_bf16_check.exe
+target\release\examples\gdn_step_check.exe
+target\release\examples\moe_tq_check.exe
+target\release\examples\qsa_score_check.exe
+
+rem 纯 CPU 协议验收（不需要 GPU / 模型）
+python scripts\cpu_smoke.py --port 8899
+```
+
+**服务三套验收（仓库根目录下，直接驱动 Rust 服务 + GPU 引擎）**
+
+```bat
+set HAOMANA_SERVER_BIN=engine\target\release\haomana-server.exe
+set HAOMANA_EXE=engine\target\release\haomana-native.exe
+set HAOMANA_MODEL=..\strata\models\qwen4-35b-a3b\trunk40-UD-IQ4_XS.gguf
+set HAOMANA_GPU=1
+set HAOMANA_ENGINE_IMAGE=haomana-native.exe
+set PYTHONIOENCODING=utf-8
+
+rem 接口 + 真流式（逐帧测 SSE 到达）
+python scripts\smoke_api.py --port 8811
+rem 杀引擎，验收尾与自动重启
+python scripts\test_crash_recovery.py --port 8813
+rem 多轮 + 取消
+python scripts\test_session.py --rounds 20 --port 8814
+```
+
+## ⚙️ 常用环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `HAOMANA_GPU` | 关 | `1` 启用 GPU 后端（worker） |
+| `HAOMANA_MODEL` | — | worker 的模型路径（服务端用 `--model` 传入） |
+| `HAOMANA_EXE` | `../aila/Aila/build-dbg/Aila.exe` | 服务端拉起的子进程（用 Rust 引擎时指向 `haomana-native.exe`） |
+| `HAOMANA_MTP` / `HAOMANA_MTP_DIR` | 关 | 开启 MTP 投机解码 / 指定草稿目录（默认 `<模型目录>/mtp-rt`） |
+| `HAOMANA_MTP_DRAFTS` | 2 | 每轮草稿数（1–3） |
+| `HAOMANA_PREFILL_BATCH` | 4096 | 预填充分块大小（1–4096，`=1` 回退逐 token） |
+| `HAOMANA_VRAM_BUDGET_MB` | 自动（DXGI，上限 7000） | 显存预算；显存用太满会触发 WDDM 换出导致变慢 |
+| `HAOMANA_QKV_CTX` | `min(ctx, 2048)` | QSA KV/raw 初始容量，超出时惰性增长 |
+| `HAOMANA_PRELOAD_HOT` | 开 | 加载后按热度预载专家（`=0` 关闭） |
+| `HAOMANA_STAGE_PUMP` | 开 | 暂存泵：把专家拷贝藏进下一层计算窗口（`=0` 关闭） |
+| `HAOMANA_QSA_ATTN_OLD` | 关 | `=1` 回退旧 64 线程 QSA attention 内核 |
+
+其余开关（诊断计时、KV 量化、DFlash、XMX 变体等）见 [`engine/README.md`](engine/README.md) 的环境变量汇总。
+
+## 📚 文档导航
+
+| 文档 | 内容 |
+|---|---|
+| [`engine/README.md`](engine/README.md) | 引擎逐轮变更日志（内核集、每轮实测、负结果、完整环境变量表） |
+| [`docs/Rust引擎方案-方案A与方案B.md`](docs/Rust引擎方案-方案A与方案B.md) | 自研引擎定稿方案（方案 A）与开工任务书，方案 B 留档 |
+| [`docs/GPU引擎性能优化实施方案-P0-P3.md`](docs/GPU引擎性能优化实施方案-P0-P3.md) | GPU 引擎 P0–P3 优化清单、验收判据与模块地图 |
+| [`docs/项目进度与参考项目台账.md`](docs/项目进度与参考项目台账.md) | 主线台账：决策记录、实施进度 1–34、参考项目血缘、常用命令、常见坑 |
+| [`docs/产品线方案.md`](docs/产品线方案.md) | 产品层三层架构、MVP 范围与验收 |
+| [`docs/诊断-与Aila-Strata差距分析-2026-12-17.md`](docs/诊断-与Aila-Strata差距分析-2026-12-17.md) | 与 Aila / Strata 的差距诊断 |
+| [`docs/V1-预填充注意力计时与草稿接受率.md`](docs/V1-预填充注意力计时与草稿接受率.md) | 预填充分解实测、DFlash2 无损性调查 |
+| [`docs/借鉴-engine-tuning-kit-可迁移思路-2026-12-20.md`](docs/借鉴-engine-tuning-kit-可迁移思路-2026-12-20.md) | 外部调优方法论借鉴：投机盈亏模型、4-bit KV、会话水合、快筛工装 |
+| `docs/交接-*.md` | 各阶段交接与专项记录（MoE/CPU 专家、P0–P2 实施、工作区压缩验收） |
+
+## 🧭 已知限制与下一步
+
+**已知限制**
+
+1. **MTP 目前不划算**：7.8K 上下文 35 ms/token，慢于普通解码的 31–33 ms/token（Aila MTP 为 21.48）。瓶颈是验证窗 MoE 与每 token 权重解码吞吐，默认关闭。
+2. **长上下文（>2051）**：QSA 进入 indexer 选择分支后每层有一次主机同步；top-k 是离散选择，近并列块可能因 bf16 舍入在 CPU/GPU 间翻转（实测仅边界 1 个块受影响）。
+3. **`temperature=0` 非 bit 级可复现**：未命中专家走 CPU 多线程归约，顺序随调度变化，在近平分处可能翻转 token。
+4. **请求串行**：单卡单引擎，并发客户端排队；预填充阶段不可取消，abort 在解码 token 边界生效。
+5. **WDDM 显存墙**：显存占用越过约 7.5 GiB 后驱动会把稠密权重换出到共享内存（head 段从 4 ms 级恶化到 26 ms 级）；预算由代码与 `HAOMANA_VRAM_BUDGET_MB` 控制。
+6. **强杀服务端可能残留引擎子进程**（仍占显存），启动时会告警但不自动清理；验收后可 `taskkill /F /IM haomana-server.exe /IM haomana-native.exe`。
+7. **仅验证 Windows + B570**：预编译内核绑定 `bmg_g21`，其他 Xe2 型号与 Linux 未测试。
+
+**下一步方向**（详见借鉴笔记）
+
+- 压低 MTP 验证窗开销（目标 TE ≤ 1.3），让投机解码真正快于普通解码；
+- 4-bit KV（rk4v4）离线原型与质量门，进一步释放显存给专家缓存与上下文；
+- 会话水合（整序列状态镜像），消除 7.8K 上下文约 9 s 的冷启动预填充；
+- kernel 快筛工装与同会话 ABBA 测量纪律，减少无效优化轮次；
+- MoE grouped 内核与长上下文 QSA 仍是与 Aila 差距的主要来源。
+
+## 🗂️ 不在本仓库里的内容
+
+- **模型权重**（约 30 GB 量级）—— 体积与授权都不适合入库
+- **日志 / 基准结果**（`logs/`、`results/`）与运行期 trace（`engine/trace_*.bin`）—— 运行产物
+- **Rust 构建产物**（`engine/target/`）
+- **Aila 上游源码** —— `patches/` 只保存对上游的改动补丁
+- **本地协作与 Agent 笔记**（`.workbuddy/`、`.workbuddy-ai/`）
+
+## 📄 许可与致谢
+
+- 本项目自有代码（Rust 引擎、OpenCL/XMX 内核、服务端与脚本）采用 **MIT License**，见 [`LICENSE`](LICENSE)。
+- `engine/kernels/src/xmx_gemm.cpp` 中的 BF16 grouped GEMM 移植自 [Aila](https://github.com/Blackwood416/Aila) 的 Aurex 内核库（MIT，Copyright (c) 2026 Blackwood416）；`patches/` 中的补丁针对 Aila 引擎树。第三方许可全文见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+
+---
+
+**路径说明**：文档与脚本中的路径（如 `../strata/models/...`、`engine\target\...`）均为相对仓库根目录或上级目录的相对路径；换机器时按实际布局调整 `--model` / `--exe` 或对应环境变量（`HAOMANA_MODEL`、`HAOMANA_EXE`、`HAOMANA_SDK`、`ONEAPI_ROOT`）。
