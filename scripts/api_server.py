@@ -51,6 +51,7 @@ ROOT = HERE.parent
 
 DEFAULT_EXE = Path("../aila/Aila/build-dbg/Aila.exe")
 DEFAULT_MODEL = Path(os.environ.get("HAOMANA_MODEL", "models/Qwen4-35B-A3B-BNB-NF4"))
+ONEAPI_ROOT = Path(os.environ.get("ONEAPI_ROOT", "."))
 
 # Mirrors ../aila/runchat-b570-safe.bat / bench.py's SAFE_ENV.
 SAFE_ENV = {
@@ -82,8 +83,8 @@ def engine_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     if extra:
         env.update(extra)
     env["PATH"] = os.pathsep.join((
-        r"%ONEAPI_ROOT%\2026.2\bin",
-        r"%ONEAPI_ROOT%\compiler\latest\bin",
+        str(ONEAPI_ROOT / "2026.2" / "bin"),
+        str(ONEAPI_ROOT / "compiler" / "latest" / "bin"),
         str(DEFAULT_EXE.parent),
         env.get("PATH", ""),
     ))

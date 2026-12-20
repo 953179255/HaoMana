@@ -108,5 +108,5 @@ python scripts/bench_strata.py 8082 96 400
 
 ## 路径说明
 
-文档与脚本里出现 `../aila`、`models` 等绝对路径，都是作者本机的实际布局，
-换机器时需要改 `--exe` / `--model` 或对应环境变量（`HAOMANA_MODEL`、`AILA_BENCH_MODEL`）。
+文档与脚本里的路径（如 `../aila/...`、`models/...`）都是相对仓库根目录或上级目录的相对路径；
+换机器时需要按实际布局调整 `--exe` / `--model` 或对应环境变量（`HAOMANA_MODEL`、`AILA_BENCH_MODEL`、`ONEAPI_ROOT`、`HAOMANA_SDK`）。

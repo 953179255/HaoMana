@@ -50,8 +50,8 @@ build.bat test --workspace --release
 kernels\build_kernels.bat
 ```
 
-`build.bat` 写死了本机的 MSVC 14.50.35717 与 `<Windows Kits>\10\10.0.26100.0`；
-换机器时改那三个变量即可。Bash 里 Git 自带的 `link.exe` 会抢先，构建请走 `build.bat`。
+`build.bat` 默认用 `%ProgramFiles(x86)%` 下的 MSVC 14.50.35717 与 `%HAOMANA_SDK%`（未设置时自动探测 `<盘>:\Windows Kits\10`，再回退 `%ProgramFiles(x86)%\Windows Kits\10`）；
+换机器时改脚本顶部几个变量或设 `HAOMANA_SDK` 即可。Bash 里 Git 自带的 `link.exe` 会抢先，构建请走 `build.bat`。
 
 ## 运行
 

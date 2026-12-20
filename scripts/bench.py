@@ -26,6 +26,7 @@ RESULT_FILE = ROOT / 'results' / 'results.jsonl'
 DEFAULT_EXE = Path('../aila/Aila/build-dbg/Aila.exe')
 MODEL = Path(os.environ.get('AILA_BENCH_MODEL', 'models/Qwen4-35B-A3B-BNB-NF4'))
 DRAFT = Path(os.environ.get('AILA_BENCH_DRAFT', 'models/Qwen4-35B-A3B-Dflash2'))
+ONEAPI_ROOT = Path(os.environ.get('ONEAPI_ROOT', '.'))
 
 # Same base configuration as ../aila/runchat-b570-safe.bat
 SAFE_ENV = {
@@ -62,8 +63,8 @@ def make_env(sets, unsets, no_safe):
         env.pop(key, None)
     env.update(sets)
     env['PATH'] = os.pathsep.join((
-        r'%ONEAPI_ROOT%\2026.2\bin',
-        r'%ONEAPI_ROOT%\compiler\latest\bin',
+        str(ONEAPI_ROOT / '2026.2' / 'bin'),
+        str(ONEAPI_ROOT / 'compiler' / 'latest' / 'bin'),
         str(DEFAULT_EXE.parent),
         env['PATH'],
     ))

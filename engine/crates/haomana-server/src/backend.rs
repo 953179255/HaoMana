@@ -74,9 +74,14 @@ pub fn engine_env(exe: &Path, extra: &[(String, String)]) -> Vec<(String, String
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    let path = format!(
-        "%ONEAPI_ROOT%/2026.2\bin;%ONEAPI_ROOT%/compiler\latest\bin;{parent};{cur_path}"
-    );
+    let oneapi = std::env::var("ONEAPI_ROOT").unwrap_or_default();
+    let path = if oneapi.is_empty() {
+        format!("{parent};{cur_path}")
+    } else {
+        format!(
+            "{oneapi}\\2026.2\\bin;{oneapi}\\compiler\\latest\\bin;{parent};{cur_path}"
+        )
+    };
     vars.push(("PATH".to_string(), path));
     vars
 }
@@ -668,7 +673,11 @@ mod tests {
         assert_eq!(map.get("AILA_LOG_LEVEL").map(String::as_str), Some("warning"));
         assert!(map
             .get("PATH")
-            .map(|p| p.starts_with("%ONEAPI_ROOT%/2026.2\bin;"))
+            .map(|p| {
+                std::env::var("ONEAPI_ROOT")
+                    .map(|r| p.starts_with(&format!("{r}\\2026.2\\bin;")))
+                    .unwrap_or(true)
+            })
             .unwrap_or(false));
     }
 }
