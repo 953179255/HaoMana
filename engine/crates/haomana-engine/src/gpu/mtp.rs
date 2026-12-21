@@ -1635,7 +1635,11 @@ impl GpuModel {
             );
         if split_dec && n_valid > 256 {
             let ns_min = n_valid.div_ceil(288).max(1);
-            let nsplits = n_valid.div_ceil(256).clamp(ns_min, QSA_DEC_MAXSPLIT);
+            // QSA_DEC_MAXSPLIT bounds the partials buffer; for very long
+            // draft caches (n_valid > 288*maxsplit) fall back to the
+            // non-split path instead of clamping below ns_min (which panics).
+            if ns_min <= QSA_DEC_MAXSPLIT {
+                let nsplits = n_valid.div_ceil(256).clamp(ns_min, QSA_DEC_MAXSPLIT);
             let pstride = hd + 4;
             self.be
                 .launch_wg(
@@ -1676,6 +1680,33 @@ impl GpuModel {
                     256,
                 )
                 .map_err(|e| format!("mtp hm_qsa_attn_dec_merge: {e}"))?;
+            } else {
+                // too many cells for the split buffer: use the single-WG path
+                self.be
+                    .launch_wg(
+                        "hm_qsa_attn_v2",
+                        &[
+                            KernelArg::Ptr(m.ws.qsa_attn),
+                            KernelArg::Ptr(m.ws.qsa_logits),
+                            KernelArg::Ptr(m.ws.qsa_qn),
+                            KernelArg::Ptr(m.ws.qsa_qfull),
+                            KernelArg::Ptr(kbase),
+                            KernelArg::Ptr(vbase),
+                            KernelArg::Ptr(m.ws.qsa_logits),
+                            KernelArg::U32(0),
+                            KernelArg::U32(n_valid as u32),
+                            KernelArg::U32(n_valid as u32),
+                            KernelArg::U32(nkv as u32),
+                            KernelArg::U32(hd as u32),
+                            KernelArg::U32(group as u32),
+                            KernelArg::U32(m.max_ctx as u32),
+                            KernelArg::F32(scale),
+                        ],
+                        [nh as u32, 1, 1],
+                        256,
+                    )
+                    .map_err(|e| format!("mtp hm_qsa_attn_v2: {e}"))?;
+            }
         } else {
             let attn_args = [
                 KernelArg::Ptr(m.ws.qsa_attn),

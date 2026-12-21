@@ -36,8 +36,13 @@ const QSA_MAX_CTX_LIMIT: usize = 131072;
 /// Cap on the sparse-prefill indexer score buffer (device and pinned each):
 /// [qsa_score_sb][qsa_score_row] f32.
 const QSA_SCORE_BUF_BYTES: usize = 32 * 1024 * 1024;
+/// Chunk size (slots) for the shared expert-cache overflow pool allocations.
+/// Long-context KV growth releases the pool in exact byte multiples; a 16-slot
+/// (26 MB) granularity rounded up 1-row pool slices into ~60 MB of slack, so
+/// the pool is allocated in single-slot chunks.
+const CACHE_POOL_CHUNK: usize = 1;
 /// Upper bound on the split-cell decode attention slices per head.
-const QSA_DEC_MAXSPLIT: usize = 32;
+const QSA_DEC_MAXSPLIT: usize = 512;
 /// Fine-grained device timestamp tracing (HAOMANA_FINE=1): records marks for
 /// layer 0 into pinned_seq[1024..] while active (usize::MAX = off).
 const FINE_BASE: usize = 1024;
@@ -3140,18 +3145,26 @@ impl GpuModel {
         // the f32 KV credit can exceed the default 25% pool; enlarge the pool
         // percentage accordingly (still leaving >=1 slot per layer).
         if cache_lfu && kv_reclaim > 0 {
-            let reclaim_cap = kv_reclaim.min(800 * 1024 * 1024);
+            // The MTP draft K/V cache is lazy too and grows out of the same
+            // pool: include its full growth in the pool sizing credit.
+            let mtp_kv_credit = if mtp_extra > 0 && dflash_extra == 0 {
+                max_ctx.saturating_sub(max_ctx.min(2048)) * 2 * nkv * hd * 4
+            } else {
+                0
+            };
+            let reclaim_total = kv_reclaim + mtp_kv_credit;
+            let reclaim_cap = if max_ctx <= 16384 { kv_reclaim.min(256 * 1024 * 1024) } else { 0 };
             let avail_est = budget
                 .saturating_sub(dense_bytes as u64 + extra)
                 .saturating_add(kv_saved as u64)
                 .saturating_add(reclaim_cap as u64);
             let want_est = (avail_est / slot_bytes as u64) as usize;
             if want_est > 0 && slot_bytes > 0 {
-                let need_pct = (kv_reclaim * 100).div_ceil(want_est * slot_bytes) + 1;
+                let need_pct = (reclaim_total * 100).div_ceil(want_est * slot_bytes) + 1;
                 let pct = need_pct.min(95);
                 if pct > cache_pool_pct {
                     eprintln!(
-                        "[gpu] expert cache pool enlarged to {pct}% to cover the lazy KV credit ({kv_reclaim} B)"
+                        "[gpu] expert cache pool enlarged to {pct}% to cover the lazy KV credit ({reclaim_total} B)"
                     );
                     cache_pool_pct = pct;
                 }
@@ -3166,7 +3179,17 @@ impl GpuModel {
         // the context grows; cap how much of it is handed out up front so
         // long-context loads do not overcommit the device (6500 budget +
         // desktop + 1.45 GB credit at 32K tripped device-lost during prefill).
-        let reclaim_credit = kv_reclaim.min(800 * 1024 * 1024);
+        // The lazy-KV credit is only safe while it is small relative to the
+        // budget headroom: it is repaid by pool slots freed as the context
+        // grows, but any part not repaid by the time the context reaches
+        // max_ctx stays committed on top of the budget (observed device-lost
+        // at 18K+ with an 800 MB credit). Cap it at 256 MB.
+        // No overcommit at long contexts (>16K): the lazy-KV credit let the
+        // pool allocate slots that are only repaid as the context grows, and
+        // at 18K+ MTP the unrepaid part pushed the process over the WDDM
+        // budget (device-lost during draft decode). Keep the credit for the
+        // common <=16K case only.
+        let reclaim_credit = if max_ctx <= 16384 { kv_reclaim.min(256 * 1024 * 1024) } else { 0 };
         let avail = budget
             .saturating_sub(dense_bytes as u64 + extra)
             .saturating_add(kv_saved as u64)
@@ -3215,7 +3238,7 @@ impl GpuModel {
             let mut remaining = want.saturating_sub(pstart);
             let mut ok = true;
             while remaining > 0 {
-                let cs = remaining.min(16);
+                let cs = remaining.min(CACHE_POOL_CHUNK);
                 match be.alloc_device(cs * slot_bytes) {
                     Ok(cp) => {
                         chunks.push(cp);
@@ -4733,6 +4756,12 @@ impl GpuModel {
         let growth_bytes = per_tok
             .saturating_mul(new_cap.saturating_sub(old_cap))
             .saturating_mul(qsa_layers);
+        if std::env::var_os("HAOMANA_KV_DEBUG").is_some() {
+            eprintln!(
+                "[kv-debug] need={need} old={old_cap} new={new_cap} per_tok={per_tok} layers={qsa_layers} growth={growth_bytes} pool={}..{}",
+                self.cache_pool_start, self.cache_pool_end.get()
+            );
+        }
         self.release_cache_pool_bytes(growth_bytes)?;
         let mut grown = 0usize;
         for layer in 0..n_layer {
@@ -5856,7 +5885,7 @@ impl GpuModel {
         } else {
             let idx = slot - self.cache_pool_start;
             let chunks = self.dev_pool_chunks.borrow();
-            chunks[idx / 16] + ((idx % 16) * sb) as u64
+            chunks[idx / CACHE_POOL_CHUNK] + ((idx % CACHE_POOL_CHUNK) * sb) as u64
         }
     }
 
@@ -5875,7 +5904,7 @@ impl GpuModel {
         let mut map = self.cache_map.borrow_mut();
         while need_slots > 0 && !chunks.is_empty() {
             let n = chunks.len();
-            let chunk_start = start + (n - 1) * 16;
+            let chunk_start = start + (n - 1) * CACHE_POOL_CHUNK;
             let chunk_end = self.cache_pool_end.get();
             for slot in chunk_start..chunk_end {
                 if let Some(key) = slot_key[slot].take() {
