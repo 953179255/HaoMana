@@ -24,3 +24,9 @@ engine/target/
 
 # 运行期 trace 产物
 engine/trace_*.bin
+
+# 本机启动覆盖（模型路径等私有配置）
+start-console.local.bat
+
+# 设计稿渲染截图（本地生成，不入库）
+docs/ui-mockup/shots/
