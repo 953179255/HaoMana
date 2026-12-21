@@ -88,6 +88,8 @@ pub(crate) struct MtpDev {
     // logits for the verify window (MTP_MAX_ROWS rows) and draft head
     pub(super) verify_logits: u64,
     pub(super) arg_ids: u64,
+    /// Split-argmax partials: [MTP_MAX_ROWS][32] (f32 val + u32 idx).
+    pub(super) arg_part: u64,
     // main residual at the current MTP cursor (device copy)
     pub(super) spec_r: u64,
     // prefill carry: residual of the last prompt token of the previous chunk
@@ -138,15 +140,15 @@ pub fn default_mtp_dir(trunk: &Path) -> PathBuf {
 }
 
 pub(crate) fn env_drafts() -> usize {
-    // Default 2 drafts (3-token verify window): with the split-cell QSA
-    // attention and the staging pump the 3-row window costs only ~1.1x the
-    // 2-row one while the second draft is accepted often enough to win
-    // (7.8K context, 160 tokens: 2 drafts 35 ms/tok vs 1 draft 37 ms/tok;
-    // 530-token prompt: tie at 30 ms/tok).
+    // Default 1 draft (2-token verify window). P0 re-scan (2026-12-21, post
+    // IQ4_XS LUT fix, 6500 MiB): sky530 512 tok drafts=1 19.85 ms/tok vs
+    // drafts=2 21.54 (plain 17.6); the second draft costs +17.7 ms/round for
+    // +0.667 tok (26.6 ms/tok marginal). f400 7.8K: drafts=1 40.9 vs
+    // drafts=2 41.3 ms/tok (tie). `HAOMANA_MTP_DRAFTS=2/3` restores more.
     std::env::var("HAOMANA_MTP_DRAFTS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(2)
+        .unwrap_or(1)
         .clamp(1, MTP_MAX_ROWS - 1)
 }
 
@@ -180,7 +182,10 @@ struct DenseEntry {
 
 struct DenseFile {
     map: HashMap<String, DenseEntry>,
-    bin: Vec<u8>,
+    /// Read per tensor on demand instead of loading dense.bin (~375 MiB) into
+    /// a private buffer: keeps the load-time private footprint small.
+    file: std::sync::Mutex<std::fs::File>,
+    len: usize,
 }
 
 impl DenseFile {
@@ -206,16 +211,22 @@ impl DenseFile {
                 DenseEntry { kind: f[1].to_string(), rows, cols, off, bytes },
             );
         }
-        let bin = std::fs::read(dir.join("dense.bin")).map_err(|e| format!("read dense.bin: {e}"))?;
-        Ok(DenseFile { map, bin })
+        let file = std::fs::File::open(dir.join("dense.bin")).map_err(|e| format!("open dense.bin: {e}"))?;
+        let len = file.metadata().map_err(|e| format!("stat dense.bin: {e}"))?.len() as usize;
+        Ok(DenseFile { map, file: std::sync::Mutex::new(file), len })
     }
 
-    fn slice(&self, name: &str) -> Result<(&DenseEntry, &[u8]), String> {
+    fn slice(&self, name: &str) -> Result<(&DenseEntry, Vec<u8>), String> {
         let e = self.map.get(name).ok_or_else(|| format!("dense.bin missing tensor {name}"))?;
-        if e.off + e.bytes > self.bin.len() {
+        if e.off + e.bytes > self.len {
             return Err(format!("dense.bin short for {name}"));
         }
-        Ok((e, &self.bin[e.off..e.off + e.bytes]))
+        let mut buf = vec![0u8; e.bytes];
+        let mut f = self.file.lock().map_err(|_| "dense.bin lock poisoned".to_string())?;
+        use std::io::{Read, Seek, SeekFrom};
+        f.seek(SeekFrom::Start(e.off as u64)).map_err(|e| format!("seek dense.bin {name}: {e}"))?;
+        f.read_exact(&mut buf).map_err(|e| format!("read dense.bin {name}: {e}"))?;
+        Ok((e, buf))
     }
 
     fn upload_q8(
@@ -426,18 +437,30 @@ pub(super) fn load_mtp(
     if blob_f != blob_bytes {
         return Err(format!("MTP experts blob_bytes {blob_f} != computed {blob_bytes}"));
     }
-    let exp_raw = std::fs::read(dir.join("experts.bin")).map_err(|e| format!("read experts.bin: {e}"))?;
-    if exp_raw.len() != n_expert * blob_bytes {
-        return Err(format!(
-            "experts.bin size {} != {}",
-            exp_raw.len(),
-            n_expert * blob_bytes
-        ));
+    // Stream experts.bin in 64 MiB chunks instead of reading the whole ~855 MiB
+    // blob into a private buffer (cuts the load-time private footprint).
+    let exp_bytes = n_expert * blob_bytes;
+    let exp_file = std::fs::File::open(dir.join("experts.bin")).map_err(|e| format!("open experts.bin: {e}"))?;
+    let exp_len = exp_file.metadata().map_err(|e| format!("stat experts.bin: {e}"))?.len() as usize;
+    if exp_len != exp_bytes {
+        return Err(format!("experts.bin size {} != {}", exp_len, exp_bytes));
     }
-    let experts = ar.raw(exp_raw.len(), "experts")?;
-    be.copy_h2d(experts, exp_raw.as_ptr(), exp_raw.len())
-        .map_err(|e| format!("h2d mtp experts: {e}"))?;
-    drop(exp_raw);
+    let experts = ar.raw(exp_bytes, "experts")?;
+    {
+        use std::io::Read;
+        let mut exp_file = exp_file;
+        let mut buf = vec![0u8; 64 * 1024 * 1024];
+        let mut off = 0usize;
+        while off < exp_bytes {
+            let n = (exp_bytes - off).min(buf.len());
+            exp_file
+                .read_exact(&mut buf[..n])
+                .map_err(|e| format!("read experts.bin at {off}: {e}"))?;
+            be.copy_h2d(experts + off as u64, buf.as_ptr(), n)
+                .map_err(|e| format!("h2d mtp experts at {off}: {e}"))?;
+            off += n;
+        }
+    }
 
     // Activation workspace.
     let emb = ar.f(n, "emb")?;
@@ -469,6 +492,7 @@ pub(super) fn load_mtp(
     let v_cache = ar.raw(max_ctx * nkv * hd * 4, "v_cache")?;
     let verify_logits = ar.raw(MTP_MAX_ROWS * vocab * 4, "verify_logits")?;
     let arg_ids = ar.raw(MTP_MAX_ROWS * 4, "arg_ids")?;
+    let arg_part = ar.raw(MTP_MAX_ROWS * 32 * 8, "arg_part")?;
     let spec_r = ar.f(hc_dim, "spec_r")?;
     let deferred_r = ar.f(hc_dim, "deferred_r")?;
 
@@ -643,6 +667,7 @@ pub(super) fn load_mtp(
         v_cache,
         verify_logits,
         arg_ids,
+        arg_part,
         spec_r,
         deferred_r,
         carry_cell: Cell::new(usize::MAX),
@@ -712,7 +737,7 @@ impl MtpDev {
             self.k_cache, self.v_cache, self.spec_r, self.deferred_r,
         ];
         for p in ws_ptrs {
-            if p != 0 && p != self.verify_logits && p != self.arg_ids {
+            if p != 0 && p != self.verify_logits && p != self.arg_ids && p != self.arg_part {
                 ptrs.push(p);
             }
         }
@@ -979,6 +1004,73 @@ impl GpuModel {
     /// Device snapshots of the GDN/PLE state are taken according to
     /// `snap_active` (number of prefix slots). Session host fields are not
     /// modified; per-row residuals stay in the workspace slots.
+    /// Row-wise greedy argmax of `rows` vocab rows into `ids`. The split path
+    /// spreads each row over up to 32 work-groups: a single-WG scan is
+    /// DRAM-latency bound (248320 serial loads: ~1.5 ms at 64 threads, 0.44 ms
+    /// at 256), while split+merge lands in ~0.05 ms. `HAOMANA_ARGMAX_SPLIT=0`
+    /// falls back to the one-WG kernel (256 threads).
+    fn mtp_argmax_rows(
+        &self,
+        logits: u64,
+        ids: u64,
+        part: u64,
+        vocab: usize,
+        rows: usize,
+    ) -> Result<(), String> {
+        let split_on = std::env::var("HAOMANA_ARGMAX_SPLIT").ok().as_deref() != Some("0");
+        if !split_on {
+            return self
+                .be
+                .launch_wg(
+                    "hm_argmax_rows",
+                    &[
+                        KernelArg::Ptr(logits),
+                        KernelArg::Ptr(ids),
+                        KernelArg::U32(vocab as u32),
+                        KernelArg::U32(rows as u32),
+                        KernelArg::U32(vocab as u32),
+                    ],
+                    [rows as u32, 1, 1],
+                    256,
+                )
+                .map_err(|e| format!("hm_argmax_rows: {e}"));
+        }
+        let nsplits = (64 / rows.max(1)).clamp(4, 32);
+        let pidx = part + (MTP_MAX_ROWS * 32 * 4) as u64;
+        self.be
+            .launch_wg(
+                "hm_argmax_split",
+                &[
+                    KernelArg::Ptr(logits),
+                    KernelArg::Ptr(part),
+                    KernelArg::Ptr(pidx),
+                    KernelArg::U32(vocab as u32),
+                    KernelArg::U32(rows as u32),
+                    KernelArg::U32(vocab as u32),
+                    KernelArg::U32(nsplits as u32),
+                ],
+                [(rows * nsplits) as u32, 1, 1],
+                256,
+            )
+            .map_err(|e| format!("hm_argmax_split: {e}"))?;
+        self.bar()?;
+        self.be
+            .launch_wg(
+                "hm_argmax_merge",
+                &[
+                    KernelArg::Ptr(part),
+                    KernelArg::Ptr(pidx),
+                    KernelArg::Ptr(ids),
+                    KernelArg::U32(rows as u32),
+                    KernelArg::U32(nsplits as u32),
+                ],
+                [rows as u32, 1, 1],
+                64,
+            )
+            .map_err(|e| format!("hm_argmax_merge: {e}"))?;
+        Ok(())
+    }
+
     pub(super) fn verify_chunk(&self, s: &mut Session, chunk: &[i32]) -> Result<Vec<u32>, String> {
         let cfg = &self.model.cfg;
         let pos0 = s.pos;
@@ -1002,6 +1094,7 @@ impl GpuModel {
         if moe_prof_on {
             moe_prof_reset();
         }
+        miss_prof_reset();
         let tok_start = Instant::now();
         let (launch0, barrier0) = self.be.launch_counters();
         if stats_on {
@@ -1191,19 +1284,7 @@ impl GpuModel {
         let t_head = Instant::now();
         self.head_rows_mt(&wsbs, m)?;
         let mt = self.mtp.as_ref().ok_or_else(|| "MTP draft layer not loaded".to_string())?;
-        self.be
-            .launch(
-                "hm_argmax_rows",
-                &[
-                    KernelArg::Ptr(mt.verify_logits),
-                    KernelArg::Ptr(mt.arg_ids),
-                    KernelArg::U32(cfg.vocab_size as u32),
-                    KernelArg::U32(m as u32),
-                    KernelArg::U32(cfg.vocab_size as u32),
-                ],
-                [m as u32, 1, 1],
-            )
-            .map_err(|e| format!("hm_argmax_rows: {e}"))?;
+        self.mtp_argmax_rows(mt.verify_logits, mt.arg_ids, mt.arg_part, cfg.vocab_size, m)?;
         self.bar()?;
         self.be
             .copy_d2h_async(mt.pinned_ids as *mut u8, mt.arg_ids, m * 4)
@@ -1239,8 +1320,9 @@ impl GpuModel {
             }
         }
         if vprof {
+            let lc = self.be.launch_counters().0.saturating_sub(launch0);
             eprintln!(
-                "[verify-prof] m={m} prelude={:.2} layers={:.2} wr={:.2} head+argmax={:.2} sync={:.2} total={:.2} | att={v_att:.2} pre={v_pre:.2} moe={v_moe:.2}",
+                "[verify-prof] m={m} launches={lc} prelude={:.2} layers={:.2} wr={:.2} head+argmax={:.2} sync={:.2} total={:.2} | att={v_att:.2} pre={v_pre:.2} moe={v_moe:.2}",
                 t_layers.duration_since(tv0).as_secs_f64() * 1e3,
                 d_layers,
                 d_wr,
@@ -1281,6 +1363,7 @@ impl GpuModel {
         if moe_prof_on {
             moe_prof_print();
         }
+        miss_prof_print(pos0, m);
         if vts_on {
             PREFILL_TS.with(|c| c.set(usize::MAX));
             let n = cfg.n_layer * PTS_PER_LAYER;
@@ -1578,6 +1661,7 @@ impl GpuModel {
         self.bar()?;
         // MLP hyper-connection read with the attention write folded in.
         self.gr_read_core(&m.ws, m.mlp_hc_norm, &m.batch_mlp_hc, &m.mlp_hc_up, true)?;
+        mark("o+hc", &mut t_prev);
         let mixed2 = m.ws.mixed;
         // Router + shared expert gate/up.
         self.enqueue_gemv(&m.router, mixed2, m.ws.router)?;
@@ -1622,6 +1706,7 @@ impl GpuModel {
             .copy_h2d_async(m.ws.weights, m.pinned_weights as *const u8, topk * 4)
             .map_err(|e| format!("mtp copy weights: {e}"))?;
         self.bar()?;
+        mark("router+route", &mut t_prev);
         let total_gu = topk * 2 * ff;
         self.be
             .launch_wg(
@@ -1641,6 +1726,7 @@ impl GpuModel {
             )
             .map_err(|e| format!("hm_mtp_moe_q8_gu: {e}"))?;
         self.bar()?;
+        mark("moe.gu", &mut t_prev);
         self.be
             .launch(
                 "hm_moe_act_all",
@@ -1660,6 +1746,7 @@ impl GpuModel {
             )
             .map_err(|e| format!("mtp hm_moe_act_all: {e}"))?;
         self.bar()?;
+        mark("moe.act", &mut t_prev);
         let total_dn = (topk + 1) * n;
         self.be
             .launch_wg(
@@ -1681,6 +1768,7 @@ impl GpuModel {
             )
             .map_err(|e| format!("hm_mtp_moe_q8_down: {e}"))?;
         self.bar()?;
+        mark("moe.down", &mut t_prev);
         self.be
             .launch(
                 "hm_moe_combine_v2",
@@ -1701,22 +1789,19 @@ impl GpuModel {
         self.gr_write_dev(&m.ws)?;
         // Final hyper-connection mixer -> draft head -> greedy token.
         self.gr_read_core(&m.ws, m.mixer_hc_norm, &m.batch_mixer, &m.mixer_hc_up, false)?;
+        mark("combine+hc", &mut t_prev);
         self.enqueue_head(m.ws.mixed, m.verify_logits)?;
         self.bar()?;
-        self.be
-            .launch(
-                "hm_argmax_rows",
-                &[
-                    KernelArg::Ptr(m.verify_logits),
-                    KernelArg::Ptr(m.arg_ids),
-                    KernelArg::U32(m.vocab as u32),
-                    KernelArg::U32(1),
-                    KernelArg::U32(m.vocab as u32),
-                ],
-                [1, 1, 1],
-            )
-            .map_err(|e| format!("mtp hm_argmax_rows: {e}"))?;
+        if timing {
+            let _ = self.be.sync_inner();
+            mark("head", &mut t_prev);
+        }
+        self.mtp_argmax_rows(m.verify_logits, m.arg_ids, m.arg_part, m.vocab, 1)?;
         self.bar()?;
+        if timing {
+            let _ = self.be.sync_inner();
+            mark("argmax", &mut t_prev);
+        }
         self.be
             .copy_d2h_async(m.pinned_ids as *mut u8, m.arg_ids, 4)
             .map_err(|e| format!("mtp copy argmax: {e}"))?;

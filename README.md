@@ -241,13 +241,21 @@ python scripts\test_session.py --rounds 20 --port 8814
 | `HAOMANA_MODEL` | — | worker 的模型路径（服务端用 `--model` 传入） |
 | `HAOMANA_EXE` | `../aila/Aila/build-dbg/Aila.exe` | 服务端拉起的子进程（用 Rust 引擎时指向 `haomana-native.exe`） |
 | `HAOMANA_MTP` / `HAOMANA_MTP_DIR` | 关 | 开启 MTP 投机解码 / 指定草稿目录（默认 `<模型目录>/mtp-rt`） |
-| `HAOMANA_MTP_DRAFTS` | 2 | 每轮草稿数（1–3） |
+| `HAOMANA_MTP_DRAFTS` | 1 | 每轮草稿数（1–3）；2026-12-21 P0 重扫后默认由 2 改为 1 |
 | `HAOMANA_PREFILL_BATCH` | 4096 | 预填充分块大小（1–4096，`=1` 回退逐 token） |
 | `HAOMANA_VRAM_BUDGET_MB` | 自动（DXGI，上限 7000） | 显存预算；显存用太满会触发 WDDM 换出导致变慢 |
 | `HAOMANA_QKV_CTX` | `min(ctx, 2048)` | QSA KV/raw 初始容量，超出时惰性增长 |
 | `HAOMANA_PRELOAD_HOT` | 开 | 加载后按热度预载专家（`=0` 关闭） |
-| `HAOMANA_STAGE_PUMP` | 开 | 暂存泵：把专家拷贝藏进下一层计算窗口（`=0` 关闭） |
+| `HAOMANA_STAGE_PUMP` | 开 | 暂存泵：把专家拷贝藏进下一层计算窗口，DMA 由后台线程异步提交（`=0` 关闭） |
+| `HAOMANA_MOE_TQ_BM` | 自动 | 预填充 MoE tiled 内核的 M 分块（16/32/64/128；默认按平均 rows/expert 自动选，≥48 用 128） |
 | `HAOMANA_QSA_ATTN_OLD` | 关 | `=1` 回退旧 64 线程 QSA attention 内核 |
+| `HAOMANA_PREFAULT_MB` | 2048 | 加载时预触的热表前 N MiB 专家页（降低常驻工作集）；`all` 预触全部 ~16 GiB 专家页（旧行为），`0` 不预触 |
+| `HAOMANA_PREFILL_RECENCY` | 开 | 预填充结束时按近期加权（holdout 自选 uniform/hl16/hl8）选专家填缓存；`=0` 回退按整块频率 |
+| `HAOMANA_KV_QUANT` | f32 | `int8` / `k8v4` 量化 QSA KV 缓存（长上下文省显存，质量待验） |
+| `HAOMANA_GEMV_FUSE` | 开 | verify 窗融合 GDN 四投影 / HC down+inject（`=0` 关闭） |
+| `HAOMANA_VERIFY_MOE_MT` | 开 | verify 窗多 token MoE 单次发射（`=0` 回退逐 token） |
+| `HAOMANA_ARGMAX_SPLIT` | 开 | verify/draft 词表 argmax 分块并行（`=0` 回退单工作组） |
+| `HAOMANA_MISS_PROF` / `HAOMANA_MEM_PROF` | 关 | `=1` 打印每轮按行 miss 分布 / 进程内存（WS、commit）诊断 |
 
 其余开关（诊断计时、KV 量化、DFlash、XMX 变体等）见 [`engine/README.md`](engine/README.md) 的环境变量汇总。
 

@@ -124,6 +124,9 @@ pub const KERNEL_NAMES: &[&str] = &[
     "hm_mtp_moe_q8_gu",
     "hm_mtp_moe_q8_down",
     "hm_argmax_rows",
+    "hm_moe_combine_v2_mt",
+    "hm_argmax_split",
+    "hm_argmax_merge",
     "hm_add_streams",
     // DFlash2 draft device pipeline + multi-row GEMV (M<=8)
     "hm_qsa_kv_quant",
@@ -176,6 +179,10 @@ mod imp {
         ("_ZTSN7hmesimd15DenseGemvBatchTILi3EEE", "esimd_batch_bf16"),
         ("_ZTSN7hmesimd11MoeGuActIq4E", "esimd_moe_gu_act"),
         ("_ZTSN7hmesimd10MoeDownQ4KE", "esimd_moe_down"),
+        ("_ZTSN7hmesimd13MoeGuActIq4MtE", "esimd_moe_gu_act_mt"),
+        ("_ZTSN7hmesimd12MoeDownQ4KMtE", "esimd_moe_down_mt"),
+        ("_ZTSN7hmesimd12DenseGemvMt4E", "esimd_gemv_mt4"),
+        ("_ZTSN7hmesimd12DenseGemvMt2E", "esimd_gemv_mt2"),
     ];
     /// Kernel names inside XMX_BIN (SYCL AOT mangled typeinfo names).
     const XMX_KERNEL_NAMES: &[(&str, &str)] = &[

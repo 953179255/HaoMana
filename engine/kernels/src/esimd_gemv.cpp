@@ -781,6 +781,135 @@ struct DenseGemvMt {
     }
 };
 
+// One tile of a multi-token GEMV: `ks` threads split K per row (rows per
+// work-group = 32/ks), up to 4 tokens per work-group. Shared by the fused
+// multi-projection kernels below. Arithmetic is identical to DenseGemvMt<KIND>.
+template <int KIND>
+static inline void gemv_mt_tile(float* y, const float* x, const uint8_t* w, int N, int K,
+                                uint32_t flags, float aux, int M, int x_stride, int y_stride,
+                                int ks, int blk, int lid, int tok0, int mt) {
+    const int rows_per_wg = 32 / ks;
+    const int row_local = lid / ks;
+    const int split = (ks <= 1) ? 0 : (lid - row_local * ks);
+    const int row = blk * rows_per_wg + row_local;
+    const bool valid = row < N;
+    const int srow = valid ? row : 0;
+    const int row_bytes = row_bytes_for<KIND>(K);
+    const uint8_t* wrow = w + (size_t)srow * (size_t)row_bytes;
+    int b0, cnt;
+    split_range_rt(KIND, K, split, ks, b0, cnt);
+    float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (valid && cnt > 0) {
+        const float* xt = x + (size_t)tok0 * (size_t)x_stride;
+        row_dot_multi<KIND, 4>(wrow, xt, x_stride, b0, cnt, mt, sums);
+    }
+    if (ks <= 1) {
+        if (valid) {
+            for (int t = 0; t < mt; t++)
+                y[(size_t)(tok0 + t) * (size_t)y_stride + (size_t)row] = epilogue(sums[t], flags, aux);
+        }
+        return;
+    }
+    for (int t = 0; t < mt; t++)
+        esimd::slm_scalar_store<float>((uint32_t)((lid * 4 + t) * 4), sums[t]);
+    esimd::barrier();
+    if (split == 0 && valid) {
+        for (int t = 0; t < mt; t++) {
+            float tot = esimd::slm_scalar_load<float>((uint32_t)((lid * 4 + t) * 4));
+            for (int k = 1; k < ks; k++)
+                tot += esimd::slm_scalar_load<float>((uint32_t)(((lid + k) * 4 + t) * 4));
+            y[(size_t)(tok0 + t) * (size_t)y_stride + (size_t)row] = epilogue(tot, flags, aux);
+        }
+    }
+}
+
+// Fused GDN projections for a verify/small window (m <= 8): qkv (Q5_K), gate
+// (Q5_K), alpha (Q8_0), beta (Q8_0) all read the same x in one launch.
+// Work-groups are laid out as [job0 blocks][job1 blocks][job2 blocks][job3 blocks]
+// per 4-token slice; each job has its own K-split `ks` so small-N jobs still
+// fill the GPU.
+struct DenseGemvMt4 {
+    const float* x;
+    float* y0;
+    float* y1;
+    float* y2;
+    float* y3;
+    const uint8_t* w0;
+    const uint8_t* w1;
+    const uint8_t* w2;
+    const uint8_t* w3;
+    int n0, n1, n2, n3;
+    int k0, k1, k2, k3;
+    int ks0, ks1, ks2, ks3;
+    int M, x_stride, y_stride;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<512>();
+        const int lid = (int)it.get_local_id(0);
+        const int gid = (int)it.get_group(0);
+        const int rg0 = (n0 + (32 / ks0) - 1) / (32 / ks0);
+        const int rg1 = (n1 + (32 / ks1) - 1) / (32 / ks1);
+        const int rg2 = (n2 + (32 / ks2) - 1) / (32 / ks2);
+        const int rg3 = (n3 + (32 / ks3) - 1) / (32 / ks3);
+        const int rg = rg0 + rg1 + rg2 + rg3;
+        const int tok0 = (gid / rg) * 4;
+        if (tok0 >= M) return;
+        const int mt = (M - tok0 < 4) ? (M - tok0) : 4;
+        int r = gid % rg;
+        if (r < rg0) {
+            gemv_mt_tile<1>(y0, x, w0, n0, k0, 0u, 0.0f, M, x_stride, y_stride, ks0, r, lid, tok0, mt);
+            return;
+        }
+        r -= rg0;
+        if (r < rg1) {
+            gemv_mt_tile<1>(y1, x, w1, n1, k1, 0u, 0.0f, M, x_stride, y_stride, ks1, r, lid, tok0, mt);
+            return;
+        }
+        r -= rg1;
+        if (r < rg2) {
+            gemv_mt_tile<0>(y2, x, w2, n2, k2, 0u, 0.0f, M, x_stride, y_stride, ks2, r, lid, tok0, mt);
+            return;
+        }
+        r -= rg2;
+        gemv_mt_tile<0>(y3, x, w3, n3, k3, 0u, 0.0f, M, x_stride, y_stride, ks3, r, lid, tok0, mt);
+    }
+};
+
+// Fused pair of Q8_0 projections sharing x (hyper-connection down + inject):
+// each job has its own flags/aux epilogue and K-split `ks`.
+struct DenseGemvMt2 {
+    const float* x;
+    float* y0;
+    float* y1;
+    const uint8_t* w0;
+    const uint8_t* w1;
+    int n0, n1;
+    int k0, k1;
+    int ks0, ks1;
+    uint32_t flags0;
+    float aux0;
+    uint32_t flags1;
+    float aux1;
+    int M, x_stride, y_stride;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<512>();
+        const int lid = (int)it.get_local_id(0);
+        const int gid = (int)it.get_group(0);
+        const int rg0 = (n0 + (32 / ks0) - 1) / (32 / ks0);
+        const int rg1 = (n1 + (32 / ks1) - 1) / (32 / ks1);
+        const int rg = rg0 + rg1;
+        const int tok0 = (gid / rg) * 4;
+        if (tok0 >= M) return;
+        const int mt = (M - tok0 < 4) ? (M - tok0) : 4;
+        int r = gid % rg;
+        if (r < rg0) {
+            gemv_mt_tile<0>(y0, x, w0, n0, k0, flags0, aux0, M, x_stride, y_stride, ks0, r, lid, tok0, mt);
+            return;
+        }
+        r -= rg0;
+        gemv_mt_tile<0>(y1, x, w1, n1, k1, flags1, aux1, M, x_stride, y_stride, ks1, r, lid, tok0, mt);
+    }
+};
+
 // ---------------------------------------------------------------- GrUpMix
 // Fused hyper-connection up-projection + sigmoid mix (replaces OpenCL
 // hm_gr_up_mix for K = 256 dense hc_*_up projections):
@@ -1394,6 +1523,168 @@ struct MoeDownQ4K {
     }
 };
 
+// ------------------------------------------------------------------ multi-token MoE (verify window)
+// Tokens of a speculative verify window share one launch: token b uses the
+// workspace slot at `base + b*stride` (floats), its routed expert bases live in
+// device memory at `bases[b*8 + e]` and its hit count at `hs[b]` (the host
+// uploads both once per layer). Work-groups are laid out in fixed per-token
+// blocks sized for the maximum h = 8; idle blocks return immediately.
+struct MoeGuActIq4Mt {
+    float* acts;
+    const float* x;
+    const uint64_t* bases;
+    const uint32_t* hs;
+    int n, ff, up_off, row_bytes;
+    float* gu;
+    const float* gil;
+    float* g_gate;
+    int sg_off, wg_per_tok, stride, m;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<1024 + 128>();
+        const int lid = (int)it.get_local_id(0);
+        const int gid = (int)it.get_group(0);
+        const int b = gid / wg_per_tok;
+        if (b >= m) return;
+        const int g = gid - b * wg_per_tok;
+        const int h = (int)hs[b];
+        const size_t off = (size_t)b * (size_t)stride;
+        const float* xb_tok = x + off;
+        float* acts_tok = acts + off;
+        float* gu_tok = gu + off;
+        float* gg_tok = g_gate + off;
+        const int total = h * ff;
+        const int half = total >> 1;
+        const int tail_wg = (half + 31) / 32;
+        if (g >= tail_wg) {
+            if (g == tail_wg) {
+                for (int j = lid; j < ff; j += 32) {
+                    const float gv = gu_tok[sg_off + j];
+                    const float uv = gu_tok[sg_off + ff + j];
+                    acts_tok[total + j] = round_bf16_f32(silu_f(gv) * uv);
+                }
+            } else if (g == tail_wg + 1) {
+                float acc = 0.0f;
+                for (int i = lid; i < n; i += 32) acc += xb_tok[i] * gil[i];
+                esimd::slm_scalar_store<float>((uint32_t)(1024 + lid * 4), acc);
+                esimd::barrier();
+                if (lid == 0) {
+                    float tot = 0.0f;
+                    for (int t = 0; t < 32; ++t) tot += esimd::slm_scalar_load<float>((uint32_t)(1024 + t * 4));
+                    gg_tok[0] = 1.0f / (1.0f + esimd::exp(-tot));
+                }
+            }
+            return;
+        }
+        lut_init(lid);
+        esimd::barrier();
+        const int t = g * 32 + lid;
+        if (t >= half) return;
+        const int grow = t * 2;
+        const int e = grow / ff;
+        const int rr = grow - e * ff;
+        const uint64_t base = bases[b * 8 + e];
+        const uint8_t* wg0 = (const uint8_t*)(base + (uint64_t)rr * (uint64_t)row_bytes);
+        const uint8_t* wg1 = wg0 + row_bytes;
+        const uint8_t* wu0 = wg0 + up_off;
+        const uint8_t* wu1 = wg1 + up_off;
+        esimd::simd<float, 32> ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+        const int nb = n >> 8;
+        for (int bi = 0; bi < nb; ++bi) {
+            const size_t bo = (size_t)bi * 136u;
+            esimd::simd<uint8_t, 8> Hg0 = esimd::block_load<uint8_t, 8>(wg0 + bo, kW8);
+            esimd::simd<uint8_t, 8> Hu0 = esimd::block_load<uint8_t, 8>(wu0 + bo, kW8);
+            esimd::simd<uint8_t, 8> Hg1 = esimd::block_load<uint8_t, 8>(wg1 + bo, kW8);
+            esimd::simd<uint8_t, 8> Hu1 = esimd::block_load<uint8_t, 8>(wu1 + bo, kW8);
+            const float dg0 = h2f(get_u16<0>(Hg0));
+            const float du0 = h2f(get_u16<0>(Hu0));
+            const float dg1 = h2f(get_u16<0>(Hg1));
+            const float du1 = h2f(get_u16<0>(Hu1));
+            const uint32_t shg0 = get_u16<2>(Hg0), shu0 = get_u16<2>(Hu0);
+            const uint32_t shg1 = get_u16<2>(Hg1), shu1 = get_u16<2>(Hu1);
+            esimd::simd<uint8_t, 128> qsg0 = esimd::block_load<uint8_t, 128>(wg0 + bo + 8, kW8);
+            esimd::simd<uint8_t, 128> qsu0 = esimd::block_load<uint8_t, 128>(wu0 + bo + 8, kW8);
+            esimd::simd<uint8_t, 128> qsg1 = esimd::block_load<uint8_t, 128>(wg1 + bo + 8, kW8);
+            esimd::simd<uint8_t, 128> qsu1 = esimd::block_load<uint8_t, 128>(wu1 + bo + 8, kW8);
+            const float* xb = xb_tok + (size_t)bi * 256u;
+            iq4_sub2x2<0>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                          dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+            iq4_sub2x2<1>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                          dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+            iq4_sub2x2<2>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                          dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+            iq4_sub2x2<3>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                          dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+            iq4_sub2x2<4>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                          dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+            iq4_sub2x2<5>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                          dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+            iq4_sub2x2<6>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                          dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+            iq4_sub2x2<7>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                          dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+        }
+        acts_tok[grow] = round_bf16_f32(silu_f(reduce32(ag0)) * reduce32(au0));
+        acts_tok[grow + 1] = round_bf16_f32(silu_f(reduce32(ag1)) * reduce32(au1));
+    }
+};
+
+struct MoeDownQ4KMt {
+    float* y;
+    const float* x;
+    const uint64_t* bases;
+    const uint32_t* hs;
+    const uint8_t* shared_w;
+    int down_off, shared_row_bytes, ff, n, row_bytes_down, wg_per_tok, stride, m;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int gid = (int)it.get_group(0);
+        const int b = gid / wg_per_tok;
+        if (b >= m) return;
+        const int g = gid - b * wg_per_tok;
+        const int h = (int)hs[b];
+        const size_t off = (size_t)b * (size_t)stride;
+        const float* xb_tok = x + off;
+        float* y_tok = y + off;
+        const int routed = h * n;
+        const int total = routed + n;
+        const int row0 = (g * 32 + (int)it.get_local_id(0)) * 4;
+        if (row0 >= total) return;
+        if (row0 < routed) {
+            const int e = row0 / n;
+            const int rr = row0 - e * n;
+            const uint64_t bex = bases[b * 8 + e];
+            const uint8_t* base = (const uint8_t*)(bex + (uint64_t)down_off);
+            const size_t rs = (size_t)rr * (size_t)row_bytes_down;
+            const uint8_t* w0 = base + rs;
+            const uint8_t* w1 = w0 + row_bytes_down;
+            const uint8_t* w2 = w1 + row_bytes_down;
+            const uint8_t* w3 = w2 + row_bytes_down;
+            const float* xb = xb_tok + (size_t)e * (size_t)ff;
+            esimd::simd<float, 32> a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            const int nb = ff >> 8;
+            for (int bi = 0; bi < nb; ++bi) {
+                const size_t bo = (size_t)bi * 144u;
+                q4k_block4(w0 + bo, w1 + bo, w2 + bo, w3 + bo, xb + (size_t)bi * 256u,
+                           a0, a1, a2, a3);
+            }
+            y_tok[row0] = reduce32(a0);
+            y_tok[row0 + 1] = reduce32(a1);
+            y_tok[row0 + 2] = reduce32(a2);
+            y_tok[row0 + 3] = reduce32(a3);
+        } else {
+            const int s0 = row0 - routed;
+            const float* xb = xb_tok + (size_t)h * (size_t)ff;
+            const int ng = ff >> 8;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const uint8_t* wrow = shared_w + (size_t)(s0 + r) * (size_t)shared_row_bytes;
+                esimd::simd<float, 32> acc = 0.0f;
+                q8_groups<1>(wrow, xb, 0, ng, 1, &acc);
+                y_tok[row0 + r] = reduce32(acc);
+            }
+        }
+    }
+};
+
 // ---------------------------------------------------------------- launchers
 // Host-side launchers only exist so the SYCL compiler emits the device kernels
 // into the AOT image; the HaoMana Rust host launches them directly via L0.
@@ -1492,6 +1783,57 @@ extern "C" void hm_esimd_launch_moe_down(sycl::queue* q, float* y, const float* 
     q->parallel_for(sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
                     MoeDownQ4K{y, x, 0, 0, 0, 0, 0, 0, 0, 0, shared_w, down_off, shared_row_bytes,
                                ff, n, h, row_bytes_down});
+}
+
+
+extern "C" void hm_esimd_launch_moe_gu_act_mt(sycl::queue* q, float* acts, const float* x,
+                                              const uint64_t* bases, const uint32_t* hs, int n,
+                                              int ff, int up_off, int row_bytes, float* gu,
+                                              const float* gil, float* g_gate, int sg_off,
+                                              int wg_per_tok, int stride, int m) {
+    const size_t wgs = (size_t)m * (size_t)wg_per_tok;
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
+                    MoeGuActIq4Mt{acts, x, bases, hs, n, ff, up_off, row_bytes, gu, gil, g_gate,
+                                  sg_off, wg_per_tok, stride, m});
+}
+
+extern "C" void hm_esimd_launch_moe_down_mt(sycl::queue* q, float* y, const float* x,
+                                            const uint64_t* bases, const uint32_t* hs,
+                                            const uint8_t* shared_w, int down_off,
+                                            int shared_row_bytes, int ff, int n,
+                                            int row_bytes_down, int wg_per_tok, int stride,
+                                            int m) {
+    const size_t wgs = (size_t)m * (size_t)wg_per_tok;
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
+                    MoeDownQ4KMt{y, x, bases, hs, shared_w, down_off, shared_row_bytes, ff, n,
+                                 row_bytes_down, wg_per_tok, stride, m});
+}
+
+
+extern "C" void hm_esimd_launch_gemv_mt4(sycl::queue* q, const float* x, float* y0, float* y1,
+                                         float* y2, float* y3, const uint8_t* w0,
+                                         const uint8_t* w1, const uint8_t* w2,
+                                         const uint8_t* w3, int n0, int n1, int n2, int n3,
+                                         int k0, int k1, int k2, int k3, int ks0, int ks1,
+                                         int ks2, int ks3, int M, int x_stride, int y_stride) {
+    const int rg = (n0 + (32 / ks0) - 1) / (32 / ks0) + (n1 + (32 / ks1) - 1) / (32 / ks1) +
+                   (n2 + (32 / ks2) - 1) / (32 / ks2) + (n3 + (32 / ks3) - 1) / (32 / ks3);
+    const size_t wgs = (size_t)rg * (size_t)((M + 3) / 4);
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
+                    DenseGemvMt4{x, y0, y1, y2, y3, w0, w1, w2, w3, n0, n1, n2, n3, k0, k1, k2, k3,
+                                 ks0, ks1, ks2, ks3, M, x_stride, y_stride});
+}
+
+extern "C" void hm_esimd_launch_gemv_mt2(sycl::queue* q, const float* x, float* y0, float* y1,
+                                         const uint8_t* w0, const uint8_t* w1, int n0, int n1,
+                                         int k0, int k1, int ks0, int ks1, uint32_t flags0,
+                                         float aux0, uint32_t flags1, float aux1, int M,
+                                         int x_stride, int y_stride) {
+    const int rg = (n0 + (32 / ks0) - 1) / (32 / ks0) + (n1 + (32 / ks1) - 1) / (32 / ks1);
+    const size_t wgs = (size_t)rg * (size_t)((M + 3) / 4);
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
+                    DenseGemvMt2{x, y0, y1, w0, w1, n0, n1, k0, k1, ks0, ks1, flags0, aux0, flags1,
+                                 aux1, M, x_stride, y_stride});
 }
 
 }  // namespace hmesimd

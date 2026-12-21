@@ -4772,6 +4772,33 @@ __kernel void hm_moe_combine_v2_args(__global float *y, __global const float *do
     y[j] = round_bf16_f32(v);
 }
 
+// Multi-token verify combine: one launch for all m tokens of a verify window.
+// y/downs/ggate/partial_cpu are the token-0 workspace pointers; token b lives
+// at + b*stride floats. Per-token h, use_cpu and routing weights come from
+// device arrays (h[b], use_cpu[b], weights[b*8 + i]); the shared row of token
+// b is downs[h[b]*n .. ) (per-token h offset, unlike the fixed topk_cfg*n row
+// of hm_moe_combine_uses_mt).
+__kernel void hm_moe_combine_v2_mt(__global float *y, __global const float *downs,
+                                   __global const float *ggate,
+                                   __global const float *partial_cpu,
+                                   __global const uint *hs, __global const uint *use_cpu,
+                                   __global const float *weights,
+                                   uint n, uint m, uint stride) {
+    uint b = get_group_id(0);
+    if (b >= m) return;
+    uint j = get_group_id(1) * get_local_size(0) + get_local_id(0);
+    if (j >= n) return;
+    ulong off = (ulong)b * (ulong)stride;
+    __global const float *db = downs + off;
+    __global const float *gb = ggate + off;
+    uint h = hs[b];
+    float v = db[(ulong)h * n + j] * gb[0];
+    for (uint i = 0; i < h; i++)
+        v += weights[b * 8u + i] * db[(ulong)i * n + j];
+    if (use_cpu[b]) v += partial_cpu[off + j];
+    y[off + j] = round_bf16_f32(v);
+}
+
 __kernel void hm_moe_combine_v2(__global float *y, __global const float *downs,
                                 __global const float *weights, __global const float *ggate,
                                 __global const float *partial_cpu, uint n, uint topk, uint use_cpu) {
@@ -5373,6 +5400,90 @@ __kernel void hm_argmax_rows(__global const float *logits, __global uint *out_id
         if (lid < s) {
             float ov = bv[lid + s];
             uint oi = bi[lid + s];
+            if (ov > bv[lid] || (ov == bv[lid] && oi < bi[lid])) {
+                bv[lid] = ov;
+                bi[lid] = oi;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) out_ids[r] = bi[0];
+}
+
+// Split vocab argmax, phase 1: one work-group per (row, split) chunk writes
+// its partial (value, index) so a single row scan is spread over many
+// work-groups instead of one DRAM-latency-bound loop. Tie-break: smallest
+// index wins, so merging partials in index order preserves hm_argmax_rows.
+__kernel void hm_argmax_split(__global const float *logits, __global float *pval,
+                              __global uint *pidx, uint n, uint rows, uint stride,
+                              uint nsplits) {
+    uint gid = get_group_id(0);
+    uint row = gid / nsplits;
+    uint s = gid - row * nsplits;
+    if (row >= rows) return;
+    uint lid = get_local_id(0);
+    uint wg = get_local_size(0);
+    __local float bv[256];
+    __local uint bi[256];
+    uint chunk = (n + nsplits - 1u) / nsplits;
+    uint lo = s * chunk;
+    uint hi = min(n, lo + chunk);
+    __global const float *x = logits + (ulong)row * (ulong)stride;
+    float bval = -3.402823466e+38f;
+    uint bidx = 0u;
+    for (uint i = lo + lid; i < hi; i += wg) {
+        float v = x[i];
+        if (v > bval || (v == bval && i < bidx)) {
+            bval = v;
+            bidx = i;
+        }
+    }
+    bv[lid] = bval;
+    bi[lid] = bidx;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint st = wg / 2; st > 0; st >>= 1) {
+        if (lid < st) {
+            float ov = bv[lid + st];
+            uint oi = bi[lid + st];
+            if (ov > bv[lid] || (ov == bv[lid] && oi < bi[lid])) {
+                bv[lid] = ov;
+                bi[lid] = oi;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) {
+        pval[row * nsplits + s] = bv[0];
+        pidx[row * nsplits + s] = bi[0];
+    }
+}
+
+// Split vocab argmax, phase 2: merge nsplits (<= 64) partials per row.
+__kernel void hm_argmax_merge(__global const float *pval, __global const uint *pidx,
+                              __global uint *out_ids, uint rows, uint nsplits) {
+    uint r = get_group_id(0);
+    if (r >= rows) return;
+    uint lid = get_local_id(0);
+    uint wg = get_local_size(0);
+    __local float bv[64];
+    __local uint bi[64];
+    float bval = -3.402823466e+38f;
+    uint bidx = 0u;
+    for (uint s = lid; s < nsplits; s += wg) {
+        float v = pval[r * nsplits + s];
+        uint i = pidx[r * nsplits + s];
+        if (v > bval || (v == bval && i < bidx)) {
+            bval = v;
+            bidx = i;
+        }
+    }
+    bv[lid] = bval;
+    bi[lid] = bidx;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint st = wg / 2; st > 0; st >>= 1) {
+        if (lid < st) {
+            float ov = bv[lid + st];
+            uint oi = bi[lid + st];
             if (ov > bv[lid] || (ov == bv[lid] && oi < bi[lid])) {
                 bv[lid] = ov;
                 bi[lid] = oi;
