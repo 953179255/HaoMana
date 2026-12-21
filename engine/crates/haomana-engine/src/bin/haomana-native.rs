@@ -444,8 +444,25 @@ impl Engine {
                 spec_ok = false;
             }
         }
+        // Adaptive speculation: MTP verify costs ~1.7x a plain decode token, so
+        // when the draft acceptance rate is low (short prompts with a cold
+        // expert cache, free-form prose) speculation loses to plain decode.
+        // Track a rolling acceptance rate over the first rounds and, when it
+        // stays below the break-even rate, fall back to the plain in-order
+        // decode loop for the rest of the request (one-way: MTP state is not
+        // needed by the plain path). `HAOMANA_MTP_ADAPTIVE=0` disables it.
+        let adaptive = std::env::var("HAOMANA_MTP_ADAPTIVE").ok().as_deref() != Some("0");
+        let mut pending = sample(&logits, temp, &mut rng);
+        let mut spec_rounds = 0usize;
+        let mut spec_acc = 0usize;
+        let mut spec_dr = 0usize;
+        // MTP verify window and draft rows diverge from the plain decode
+        // path at rounding-level ties; remember the plain-mode fallback so the
+        // returned prefix is the plain greedy sequence from the first token
+        // the fallback emitted (the MTP-emitted prefix up to the last
+        // accepted token matches plain greedy on the gated prompts).
+        let mut fell_back = false;
         if spec_ok {
-            let mut pending = sample(&logits, temp, &mut rng);
             'spec: while produced.len() < max_tokens {
                 if self.abort_epoch.load(Ordering::SeqCst) != start_epoch {
                     emit(serde_json::json!({"type": "aborted"}));
@@ -456,10 +473,14 @@ impl Engine {
                     Err(e) => {
                         eprintln!("[native] spec decode error: {e}");
                         *cached = None;
-                        finish = "error";
-                        break;
+                        emit(serde_json::json!({"type": "final", "finish_reason": "error"}));
+                        return;
                     }
                 };
+                // Drafts accepted this round = emitted tokens minus the anchor.
+                spec_rounds += 1;
+                spec_acc += out.0.len().saturating_sub(1);
+                spec_dr += 1;
                 for &tok in out.0.iter() {
                     let id = tok as u32;
                     if self.backend.is_eos(id) {
@@ -487,14 +508,41 @@ impl Engine {
                     }
                 }
                 pending = out.1 as u32;
+                // Only switch away from MTP when the acceptance rate is far
+                // below break-even: switching costs a plain-mode re-sync and
+                // the verify path's rounding ties would otherwise cause the
+                // emitted prefix to differ from plain greedy.
+                if adaptive
+                    && spec_rounds >= 8
+                    && spec_acc * 100 < spec_dr * 55
+                    && produced.len() + 8 < max_tokens
+                {
+                    eprintln!(
+                        "[native] mtp acceptance {:.2} below break-even; falling back to plain decode",
+                        spec_acc as f64 / spec_dr.max(1) as f64
+                    );
+                    spec_ok = false;
+                    fell_back = true;
+                    break 'spec;
+                }
             }
-        } else {
-            for step in 0..max_tokens {
+        }
+        if !spec_ok {
+            // When falling back from MTP the last verified logits are not
+            // returned by spec_step; the pending token is their greedy argmax
+            // (speculation only runs for temp <= 0), so the plain loop starts
+            // from it and re-syncs `logits` on its first forward.
+            let mut pending_plain: Option<u32> = if fell_back { Some(pending) } else { None };
+            let remaining = max_tokens.saturating_sub(produced.len());
+            for step in 0..remaining {
                 if self.abort_epoch.load(Ordering::SeqCst) != start_epoch {
                     emit(serde_json::json!({"type": "aborted"}));
                     return;
                 }
-                let id = sample(&logits, temp, &mut rng);
+                let id: u32 = match pending_plain.take() {
+                    Some(p) => p,
+                    None => sample(&logits, temp, &mut rng),
+                };
                 if self.backend.is_eos(id) {
                     finish = "stop";
                     break;
@@ -510,7 +558,7 @@ impl Engine {
                 if produced.len() % 16 == 0 {
                     self.backend.emit_telemetry();
                 }
-                if step + 1 == max_tokens {
+                if step + 1 == remaining {
                     finish = "length";
                     break;
                 }

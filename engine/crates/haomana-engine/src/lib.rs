@@ -25,7 +25,16 @@ pub fn init_default_thread_pool() {
         return;
     }
     let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    let threads = if logical >= 8 { logical / 2 } else { logical };
+    // Leave two logical CPUs (one physical core) for the GPU submission and
+    // staging threads: the CPU expert path is DRAM-bandwidth bound and
+    // contention hurts more than the extra threads help (5700X3D: 16 logical
+    // -> 6 threads measured ~2% faster decode than 8 on the h01 cold-cache
+    // case; 4 threads slower, 16 slower).
+    let threads = if logical >= 8 {
+        (logical / 2).saturating_sub(2).max(4)
+    } else {
+        logical
+    };
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(threads.max(1))
         .build_global();
