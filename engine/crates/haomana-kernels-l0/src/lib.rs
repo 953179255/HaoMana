@@ -13,6 +13,9 @@
 
 use haomana_kernels::{DeviceInfo, KernelBackend, KernelError, Result};
 
+#[cfg(windows)]
+pub mod sycl;
+
 /// A scalar kernel argument passed to `zeKernelSetArgumentValue`.
 #[derive(Clone, Copy, Debug)]
 pub enum KernelArg {
@@ -83,6 +86,7 @@ pub const KERNEL_NAMES: &[&str] = &[
     "hm_moe_down_routed_v2",
     "hm_moe_act_all",
     "hm_moe_combine_v2",
+    "hm_moe_combine_v2_args",
     "hm_gr_norm_w",
     "hm_gr_norm_w_mt",
     "hm_gr_up_mix",
@@ -103,6 +107,7 @@ pub const KERNEL_NAMES: &[&str] = &[
     // batched sparse QSA path for chunks past the indexer top-k width
     "hm_qsa_attn_v2_sel_mt",
     "hm_qsa_attn_dec",
+    "hm_qsa_attn_dec_grp8",
     "hm_qsa_attn_dec_merge",
     "hm_qsa_attn_v2_sel_grp",
     "hm_qsa_attn_v2_sel_grp8",
@@ -146,6 +151,32 @@ mod imp {
     const KERNELS_BIN: &[u8] = include_bytes!("../../../kernels/prebuilt/haomana_bmg.bin");
     /// SYCL/ESIMD XMX (DPAS) GEMM module, see kernels/build_xmx.bat.
     const XMX_BIN: &[u8] = include_bytes!("../../../kernels/prebuilt/haomana_xmx_bmg.bin");
+    /// SYCL/ESIMD dense decode GEMV module (Plan B Phase 1), see kernels/build_gemv.bat.
+    const GEMV_BIN: &[u8] = include_bytes!("../../../kernels/prebuilt/haomana_gemv_bmg.bin");
+    /// Kernel names inside GEMV_BIN (SYCL AOT mangled typeinfo names), 32-thread WGs.
+    const GEMV_KERNEL_NAMES: &[(&str, &str)] = &[
+        ("_ZTSN7hmesimd9DenseGemvILi0EEE", "esimd_q8_k1"),
+        ("_ZTSN7hmesimd9DenseGemvILi1EEE", "esimd_q5k_k1"),
+        ("_ZTSN7hmesimd9DenseGemvILi2EEE", "esimd_q6k_k1"),
+        ("_ZTSN7hmesimd9DenseGemvILi3EEE", "esimd_bf16_k1"),
+        ("_ZTSN7hmesimd9DenseGemvILi0EEE", "esimd_q8_k4"),
+        ("_ZTSN7hmesimd9DenseGemvILi1EEE", "esimd_q5k_k4"),
+        ("_ZTSN7hmesimd9DenseGemvILi2EEE", "esimd_q6k_k4"),
+        ("_ZTSN7hmesimd9DenseGemvILi3EEE", "esimd_bf16_k4"),
+        ("_ZTSN7hmesimd11DenseGemvMtILi0EEE", "esimd_mt_q8_k1"),
+        ("_ZTSN7hmesimd11DenseGemvMtILi1EEE", "esimd_mt_q5k_k1"),
+        ("_ZTSN7hmesimd11DenseGemvMtILi2EEE", "esimd_mt_q6k_k1"),
+        ("_ZTSN7hmesimd11DenseGemvMtILi3EEE", "esimd_mt_bf16_k1"),
+        ("_ZTSN7hmesimd11DenseGemvMtILi0EEE", "esimd_mt_q8_k4"),
+        ("_ZTSN7hmesimd14DenseGemvBatchE", "esimd_batch"),
+        ("_ZTSN7hmesimd12DenseGrUpMixE", "esimd_gr_up_mix"),
+        ("_ZTSN7hmesimd15DenseGemvBatchTILi0EEE", "esimd_batch_q8"),
+        ("_ZTSN7hmesimd15DenseGemvBatchTILi1EEE", "esimd_batch_q5k"),
+        ("_ZTSN7hmesimd15DenseGemvBatchTILi2EEE", "esimd_batch_q6k"),
+        ("_ZTSN7hmesimd15DenseGemvBatchTILi3EEE", "esimd_batch_bf16"),
+        ("_ZTSN7hmesimd11MoeGuActIq4E", "esimd_moe_gu_act"),
+        ("_ZTSN7hmesimd10MoeDownQ4KE", "esimd_moe_down"),
+    ];
     /// Kernel names inside XMX_BIN (SYCL AOT mangled typeinfo names).
     const XMX_KERNEL_NAMES: &[(&str, &str)] = &[
         ("_ZTSN5hmxmx11HmGemmQ8XmxE", "xmx_q8"),
@@ -393,6 +424,13 @@ mod imp {
         cmd: *mut c_void,
         /// Immediate command list on the copy-only queue group (falls back to `cmd`).
         copy_cmd: *mut c_void,
+        /// Second immediate compute list created with ZE_COMMAND_QUEUE_FLAG_IN_ORDER
+        /// (opt-in via HAOMANA_INORDER=1): the single-token decode path switches
+        /// `cmd` to it (barriers skipped, the driver orders commands). Prefill and
+        /// MTP verify keep the relaxed list where independent kernels overlap.
+        cmd_ino: *mut c_void,
+        /// True while `cmd` is the in-order list.
+        ino_active: std::sync::atomic::AtomicBool,
         module: *mut c_void,
         kernels: HashMap<&'static str, *mut c_void>,
         _xmx_modules: Vec<*mut c_void>,
@@ -482,6 +520,8 @@ mod imp {
                 let mut ctx: *mut c_void = std::ptr::null_mut();
                 check((f.context_create)(driver, &cdesc, &mut ctx), "zeContextCreate")?;
 
+                // Primary compute immediate command list: default (relaxed)
+                // ordering, so independent kernels can overlap (prefill, MTP verify).
                 let qdesc = ZeCommandQueueDesc {
                     stype: STYPE_COMMAND_QUEUE_DESC,
                     p_next: std::ptr::null(),
@@ -496,6 +536,29 @@ mod imp {
                     (f.cmdlist_create_immediate)(ctx, device, &qdesc, &mut cmd),
                     "zeCommandListCreateImmediate",
                 )?;
+
+                // In-order compute list (default on; HAOMANA_INORDER=0 disables): used by the
+                // single-token decode path, where every command is separated by a
+                // barrier and the driver's in-order execution replaces them
+                // (measured -0.5..-1.2 ms/tok on sky530 decode, token gate PASS).
+                let mut cmd_ino: *mut c_void = std::ptr::null_mut();
+                if std::env::var("HAOMANA_INORDER").map(|v| v != "0").unwrap_or(true) {
+                    let qdesc_ino = ZeCommandQueueDesc {
+                        stype: STYPE_COMMAND_QUEUE_DESC,
+                        p_next: std::ptr::null(),
+                        ordinal: 0,
+                        index: 0,
+                        flags: 2, // ZE_COMMAND_QUEUE_FLAG_IN_ORDER
+                        mode: 0,
+                        priority: 0,
+                    };
+                    let mut c: *mut c_void = std::ptr::null_mut();
+                    if (f.cmdlist_create_immediate)(ctx, device, &qdesc_ino, &mut c) == ZE_SUCCESS
+                        && !c.is_null()
+                    {
+                        cmd_ino = c;
+                    }
+                }
 
                 // Dedicated copy-engine queue (queue group with COPY but not
                 // COMPUTE): staging H2D copies on the compute queue block the
@@ -648,6 +711,62 @@ mod imp {
                     }
                 }
 
+                // Third module: SYCL/ESIMD dense decode GEMV kernels (Plan B
+                // Phase 1, best-effort like the XMX module). 32-thread WGs.
+                {
+                    let mut p = 0usize;
+                    let count = if GEMV_BIN.len() >= 4 {
+                        u32::from_le_bytes(GEMV_BIN[0..4].try_into().unwrap()) as usize
+                    } else {
+                        0
+                    };
+                    p += 4;
+                    for _ in 0..count {
+                        if p + 8 > GEMV_BIN.len() {
+                            break;
+                        }
+                        let len = u64::from_le_bytes(GEMV_BIN[p..p + 8].try_into().unwrap()) as usize;
+                        p += 8;
+                        if p + len > GEMV_BIN.len() {
+                            break;
+                        }
+                        let blob = &GEMV_BIN[p..p + len];
+                        p += len;
+                        let gdesc = ZeModuleDesc {
+                            stype: STYPE_MODULE_DESC,
+                            p_next: std::ptr::null(),
+                            format: MODULE_FORMAT_NATIVE,
+                            input_size: blob.len(),
+                            input_module: blob.as_ptr(),
+                            build_flags: b" ".as_ptr(),
+                            constants: std::ptr::null(),
+                        };
+                        let mut glog: *mut c_void = std::ptr::null_mut();
+                        let mut gmod: *mut c_void = std::ptr::null_mut();
+                        let gr = (f.module_create)(ctx, device, &gdesc, &mut gmod, &mut glog);
+                        if gr == ZE_SUCCESS {
+                            xmx_modules.push(gmod);
+                            for &(rawname, alias) in GEMV_KERNEL_NAMES {
+                                let mut cname = rawname.as_bytes().to_vec();
+                                cname.push(0);
+                                let kdesc = ZeKernelDesc {
+                                    stype: STYPE_KERNEL_DESC,
+                                    p_next: std::ptr::null(),
+                                    flags: 0,
+                                    kernel_name: cname.as_ptr(),
+                                };
+                                let mut kernel: *mut c_void = std::ptr::null_mut();
+                                if (f.kernel_create)(gmod, &kdesc, &mut kernel) == ZE_SUCCESS {
+                                    let _ = (f.kernel_set_group_size)(kernel, 32, 1, 1);
+                                    xmx_kernels.insert(alias, kernel);
+                                }
+                            }
+                        } else if !glog.is_null() {
+                            (f.log_destroy)(glog);
+                        }
+                    }
+                }
+
                 let mut ts_ptr: *mut c_void = std::ptr::null_mut();
                 let hdesc = ZeHostMemAllocDesc {
                     stype: STYPE_HOST_MEM_ALLOC_DESC,
@@ -674,6 +793,8 @@ mod imp {
                     ctx,
                     cmd,
                     copy_cmd,
+                    cmd_ino,
+                    ino_active: std::sync::atomic::AtomicBool::new(false),
                     module,
                     kernels,
                     _xmx_modules: xmx_modules,
@@ -736,16 +857,47 @@ mod imp {
 
         /// Append a barrier so later commands wait for all earlier ones (in particular
         /// across compute and copy engines: raw appends may otherwise overlap).
+        /// Switch the active compute list between the relaxed list and the
+        /// in-order list (no-op when no in-order list exists). While the in-order
+        /// list is active, `append_barrier` is a no-op: the driver enforces the
+        /// command dependencies itself.
+        /// True when the in-order compute list was created (HAOMANA_INORDER=1).
+        pub fn has_inorder(&self) -> bool {
+            !self.cmd_ino.is_null()
+        }
+
+        pub fn set_inorder(&self, on: bool) {
+            if self.cmd_ino.is_null() {
+                return;
+            }
+            self.ino_active.store(on, Ordering::Relaxed);
+        }
+
+        #[inline]
+        fn cur_cmd(&self) -> *mut c_void {
+            if self.cmd_ino.is_null() {
+                return self.cmd;
+            }
+            if self.ino_active.load(Ordering::Relaxed) {
+                self.cmd_ino
+            } else {
+                self.cmd
+            }
+        }
+
         pub fn append_barrier(&self) -> Result<()> {
+            if !self.cmd_ino.is_null() && self.ino_active.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             self.barriers.fetch_add(1, Ordering::Relaxed);
             check(
-                unsafe { (self.f.append_barrier)(self.cmd, std::ptr::null_mut(), 0, std::ptr::null_mut()) },
+                unsafe { (self.f.append_barrier)(self.cur_cmd(), std::ptr::null_mut(), 0, std::ptr::null_mut()) },
                 "zeCommandListAppendBarrier",
             )
         }
 
         pub fn sync_inner(&self) -> Result<()> {
-            check(unsafe { (self.f.host_sync)(self.cmd, u64::MAX) }, "zeCommandListHostSynchronize")
+            check(unsafe { (self.f.host_sync)(self.cur_cmd(), u64::MAX) }, "zeCommandListHostSynchronize")
         }
 
         /// Append a device global-timestamp write into `slot` (host-pinned device-addressable u64).
@@ -753,7 +905,7 @@ mod imp {
             check(
                 unsafe {
                     (self.f.append_timestamp)(
-                        self.cmd,
+                        self.cur_cmd(),
                         slot as *mut u64,
                         std::ptr::null_mut(),
                         0,
@@ -767,6 +919,12 @@ mod imp {
         /// (total kernel launches, total barriers appended) on the immediate command list.
         pub fn launch_counters(&self) -> (u64, u64) {
             (self.launches.load(Ordering::Relaxed), self.barriers.load(Ordering::Relaxed))
+        }
+
+        /// Raw Level Zero handles (context, device, immediate compute command list)
+        /// for native kernel DLLs that attach a SYCL queue to this command stream.
+        pub fn native_handles(&self) -> (u64, u64, u64) {
+            (self.ctx as u64, self.device as u64, self.cur_cmd() as u64)
         }
 
         /// Append a kernel launch with an explicit workgroup size (x dimension only;
@@ -832,7 +990,7 @@ mod imp {
             check(
                 unsafe {
                     (self.f.append_launch)(
-                        self.cmd,
+                        self.cur_cmd(),
                         kernel,
                         &gc,
                         std::ptr::null_mut(),
@@ -848,7 +1006,7 @@ mod imp {
             check(
                 unsafe {
                     (self.f.append_mem_copy)(
-                        self.cmd,
+                        self.cur_cmd(),
                         dst_device as *mut c_void,
                         src_host as *const c_void,
                         bytes,
@@ -865,7 +1023,7 @@ mod imp {
             check(
                 unsafe {
                     (self.f.append_mem_copy)(
-                        self.cmd,
+                        self.cur_cmd(),
                         dst_host as *mut c_void,
                         src_device as *const c_void,
                         bytes,
@@ -883,7 +1041,7 @@ mod imp {
             check(
                 unsafe {
                     (self.f.append_mem_copy)(
-                        self.cmd,
+                        self.cur_cmd(),
                         dst_device as *mut c_void,
                         src_device as *const c_void,
                         bytes,
@@ -976,6 +1134,9 @@ mod imp {
                 }
                 if !self.copy_cmd.is_null() && self.copy_cmd != self.cmd {
                     (self.f.cmdlist_destroy)(self.copy_cmd);
+                }
+                if !self.cmd_ino.is_null() {
+                    (self.f.cmdlist_destroy)(self.cmd_ino);
                 }
                 if !self.cmd.is_null() {
                     (self.f.cmdlist_destroy)(self.cmd);
@@ -1105,5 +1266,8 @@ impl L0Backend {
     }
     pub fn launch_counters(&self) -> (u64, u64) {
         (0, 0)
+    }
+    pub fn native_handles(&self) -> (u64, u64, u64) {
+        (0, 0, 0)
     }
 }

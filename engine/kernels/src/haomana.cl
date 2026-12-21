@@ -1462,6 +1462,132 @@ __kernel void hm_qsa_attn_dec(__global float *part, __global const uint *ids,
     }
 }
 
+// Grouped split-cell decode attention: one work-group per (kv head, cell
+// split) handles all 8 query heads of that kv head, so each K row is read
+// once for 8 heads in phase 1 and each V row once in phase 4 (the per-head
+// kernel reads both 8x). Softmax uses the same 256-leaf reduction tree as
+// hm_qsa_attn_dec so the partials are bitwise identical to the per-head
+// kernel. Partial layout matches hm_qsa_attn_dec: [head][split][hd+4].
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void hm_qsa_attn_dec_grp8(__global float *part, __global const uint *ids,
+                                   __global const float *qn, __global const float *k_cache,
+                                   __global const float *v_cache,
+                                   uint pos0, uint nkv, uint hd, uint group,
+                                   uint id_stride, uint nsplits, float scale, uint pstride,
+                                   uint use_ids) {
+    uint kv = get_group_id(0);
+    uint sp = get_group_id(1);
+    uint tid = get_local_id(0);
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint nwarps = get_local_size(0) >> 5;
+    uint n_kv = pos0 + 1u;
+    uint n_sel = min(n_kv, id_stride);
+    uint t0 = (uint)(((ulong)n_sel * (ulong)sp) / (ulong)nsplits);
+    uint t1 = (uint)(((ulong)n_sel * (ulong)(sp + 1u)) / (ulong)nsplits);
+    uint ns = t1 - t0;
+    uint h0 = kv * group;
+    ulong ctx_stride = (ulong)nkv * (ulong)hd;
+    __global const float *qh = qn + (ulong)h0 * (ulong)hd;
+    __global const float *kbase = k_cache + (ulong)kv * (ulong)hd;
+    __global const float *vbase = v_cache + (ulong)kv * (ulong)hd;
+    __local float lgl[8][HM_QSA_DEC_MAXNS];
+    __local float lred[8][32];
+    __local float lmx[8];
+    if (ns == 0u) {
+        if (tid < 8u) {
+            __global float *pp = part + (ulong)((h0 + tid) * nsplits + sp) * (ulong)pstride;
+            pp[hd] = -3.402823466e+38f;
+            pp[hd + 1u] = 0.0f;
+        }
+        return;
+    }
+    // Phase 1: one warp per cell; K row loaded once for all 8 heads.
+    for (uint t = warp; t < ns; t += nwarps) {
+        uint id = use_ids ? ids[t0 + t] : (t0 + t);
+        __global const float *kr = kbase + (ulong)id * ctx_stride;
+        float p[8];
+        for (uint h = 0; h < 8u; h++) p[h] = 0.0f;
+        for (uint d0 = lane << 2; d0 < hd; d0 += 128u) {
+            float4 kvv = *(__global const float4 *)(kr + d0);
+            for (uint h = 0; h < 8u; h++) {
+                float4 qv = *(__global const float4 *)(qh + (ulong)h * (ulong)hd + d0);
+                p[h] += qv.x * kvv.x + qv.y * kvv.y + qv.z * kvv.z + qv.w * kvv.w;
+            }
+        }
+        for (uint h = 0; h < 8u; h++) {
+            float sg = sub_group_reduce_add(p[h]);
+            if (lane == 0u) lgl[h][t] = sg * scale;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    // Phase 2/3: one warp per head. Max: warp max. Sum: same 256-leaf tree
+    // as hm_qsa_attn_dec (leaf t = sum_{k} exp(lgl[t+256k] - mx) accumulated in
+    // k order; then s=128,64,32 inside the lane's 8 leaves, s=16..1 across
+    // lanes).
+    if (warp < 8u) {
+        uint h = warp;
+        float mx = -3.402823466e+38f;
+        for (uint t = lane; t < ns; t += 32u) mx = max(mx, lgl[h][t]);
+        lred[h][lane] = mx;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = 16u; s > 0u; s >>= 1) {
+            if (lane < s) lred[h][lane] = max(lred[h][lane], lred[h][lane + s]);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float mxv = lred[h][0];
+        if (lane == 0u) lmx[h] = mxv;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float e[8];
+        float prt = 0.0f;
+        for (uint j = 0; j < 8u; j++) {
+            uint t = lane + 32u * j;
+            float v = 0.0f;
+            for (uint tt = t; tt < ns; tt += 256u) {
+                float ex = exp(lgl[h][tt] - mxv);
+                lgl[h][tt] = ex;
+                v += ex;
+            }
+            e[j] = v;
+            prt += v;
+        }
+        // Exactly the 256-thread tree: s=128 -> (0+4),(1+5),(2+6),(3+7);
+        // s=64 -> ((0+4)+(2+6)), ((1+5)+(3+7)); s=32 -> their sum.
+        float a = (e[0] + e[4]) + (e[2] + e[6]);
+        float b = (e[1] + e[5]) + (e[3] + e[7]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        lred[h][lane] = a + b;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = 16u; s > 0u; s >>= 1) {
+            if (lane < s) lred[h][lane] += lred[h][lane + s];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        (void)prt;
+    } else {
+        // Keep non-participating warps at the same barrier count (14).
+        for (uint ib = 0; ib < 14u; ib++) barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    // Phase 4: weighted V sums; each V row load serves all 8 heads.
+    for (uint d = tid; d < hd; d += 256u) {
+        float acc[8];
+        for (uint h = 0; h < 8u; h++) acc[h] = 0.0f;
+        for (uint t = 0; t < ns; t++) {
+            uint id = use_ids ? ids[t0 + t] : (t0 + t);
+            float v = vbase[(ulong)id * ctx_stride + d];
+            for (uint h = 0; h < 8u; h++) acc[h] += lgl[h][t] * v;
+        }
+        for (uint h = 0; h < 8u; h++) {
+            __global float *pp = part + (ulong)((h0 + h) * nsplits + sp) * (ulong)pstride;
+            pp[d] = acc[h];
+        }
+    }
+    if (tid < 8u) {
+        __global float *pp = part + (ulong)((h0 + tid) * nsplits + sp) * (ulong)pstride;
+        pp[hd] = lmx[tid];
+        pp[hd + 1u] = lred[tid][0];
+    }
+}
+
 __kernel void hm_qsa_attn_dec_merge(__global float *attn, __global const float *part,
                                     __global const float *q_full,
                                     uint hd, uint nsplits, uint pstride) {
@@ -4626,6 +4752,26 @@ __kernel void hm_gdn_step5_mt(__global float *y, __global float *state, __global
 
 // MoE combine v2: shared*g_gate + sum_{i<topk} w[i]*downs[i] (+ CPU partial
 // of the non-resident experts already weighted by their routing weights).
+// Decode combine with the 8 routing weights passed as kernel arguments
+// (skips the per-layer weights H2D copy + barrier).
+__kernel void hm_moe_combine_v2_args(__global float *y, __global const float *downs,
+                                     __global const float *ggate,
+                                     __global const float *partial_cpu, uint n, uint topk,
+                                     uint use_cpu,
+                                     float w0, float w1, float w2, float w3,
+                                     float w4, float w5, float w6, float w7) {
+    uint j = get_global_id(0);
+    if (j >= n) return;
+    float w[8];
+    w[0] = w0; w[1] = w1; w[2] = w2; w[3] = w3;
+    w[4] = w4; w[5] = w5; w[6] = w6; w[7] = w7;
+    float v = downs[(ulong)topk * n + j] * ggate[0];
+    for (uint i = 0; i < topk; i++)
+        v += w[i] * downs[(ulong)i * n + j];
+    if (use_cpu) v += partial_cpu[j];
+    y[j] = round_bf16_f32(v);
+}
+
 __kernel void hm_moe_combine_v2(__global float *y, __global const float *downs,
                                 __global const float *weights, __global const float *ggate,
                                 __global const float *partial_cpu, uint n, uint topk, uint use_cpu) {

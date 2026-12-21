@@ -204,6 +204,7 @@ name = "haomana-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "haomana-engine",
  "serde",
  "serde_json",
  "tokio",

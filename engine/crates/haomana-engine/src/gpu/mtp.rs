@@ -1136,22 +1136,49 @@ impl GpuModel {
             let t_m = Instant::now();
             pending_write = true;
             self.gr_read_mt(layer, true, pending_write, &wsbs)?;
-            self.moe_pre_mt(layer, m)?;
+            let moe_legacy = std::env::var_os("HAOMANA_MOE_LEGACY").is_some();
+            let router_overlap = !moe_legacy
+                && std::env::var_os("HAOMANA_ROUTER_OVERLAP").map_or(true, |v| v != "0");
+            if router_overlap {
+                self.moe_pre_router_mt(layer, m)?;
+                self.bar()?;
+            } else {
+                self.moe_pre_mt(layer, m)?;
+            }
             // Hide the pinned staging copy of admitted experts in this
             // layer's dense + router GPU window, as the prefill path does.
             self.stage_pump_copy(PUMP_MAX)?;
             v_pre += t_m.elapsed().as_secs_f64() * 1e3;
             let t_mo = Instant::now();
-            if std::env::var_os("HAOMANA_MOE_LEGACY").is_some() {
+            if moe_legacy {
                 for b in 0..m {
                     self.batch_route_slot.set(b);
-                    self.moe_layer_dev_post(layer, &wsbs[b], &admits[b])?;
+                    self.moe_layer_dev_post(layer, &wsbs[b], &admits[b], false)?;
                 }
             } else {
-                self.moe_layer_mt(layer, &wsbs, &admits, false)?;
+                self.moe_layer_mt(layer, &wsbs, &admits, false, router_overlap)?;
             }
             v_moe += t_mo.elapsed().as_secs_f64() * 1e3;
             pending_write = true;
+            if std::env::var_os("HAOMANA_VERIFY_TRACE").is_some() {
+                for ws in wsbs.iter() {
+                    self.gr_write_dev(ws)?;
+                }
+                pending_write = false;
+                self.bar()?;
+                for b in 0..m {
+                    self.be
+                        .copy_d2h_async(self.pinned_r as *mut u8, wsbs[b].r, hc_dim * 4)
+                        .map_err(|e| format!("vtrace r: {e}"))?;
+                    self.be.sync_inner().map_err(|e| e.to_string())?;
+                    let rr = unsafe { std::slice::from_raw_parts(self.pinned_r as *const f32, hc_dim) };
+                    let norm: f64 = rr.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+                    eprintln!(
+                        "[vtrace] row={b} pos={} L{layer} r0={:.6} r1={:.6} |r|={:.4}",
+                        pos0 + b, rr[0], rr[1], norm
+                    );
+                }
+            }
         }
         self.verify_capture.set(false);
         let d_layers = t_layers.elapsed().as_secs_f64() * 1e3;
@@ -1186,6 +1213,31 @@ impl GpuModel {
         self.flush_staging()?;
         self.be.sync_inner().map_err(|e| e.to_string())?;
         self.stage_wait()?;
+        if std::env::var_os("HAOMANA_VERIFY_TOPLOG").is_some() {
+            let vocab = cfg.vocab_size;
+            let nbytes = m * vocab * 4;
+            if let Ok(host) = self.be.alloc_host_pinned(nbytes) {
+                if self.be.copy_d2h_async(host as *mut u8, mt.verify_logits, nbytes).is_ok() {
+                    let _ = self.be.sync_inner();
+                    let all = unsafe { std::slice::from_raw_parts(host as *const f32, m * vocab) };
+                    for r in 0..m {
+                        let row = &all[r * vocab..(r + 1) * vocab];
+                        let mut top: Vec<(f32, u32)> = Vec::new();
+                        for (i, &v) in row.iter().enumerate() {
+                            if top.len() < 5 {
+                                top.push((v, i as u32));
+                                top.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+                            } else if v > top[4].0 {
+                                top[4] = (v, i as u32);
+                                top.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+                            }
+                        }
+                        eprintln!("[verify-toplog] row={r} pos={} top={:?}", pos0 + r, top);
+                    }
+                    let _ = self.be.free(host);
+                }
+            }
+        }
         if vprof {
             eprintln!(
                 "[verify-prof] m={m} prelude={:.2} layers={:.2} wr={:.2} head+argmax={:.2} sync={:.2} total={:.2} | att={v_att:.2} pre={v_pre:.2} moe={v_moe:.2}",

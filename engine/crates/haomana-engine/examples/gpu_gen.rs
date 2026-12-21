@@ -97,6 +97,11 @@ fn main() {
             "--model" => { i += 1; model_path = args[i].clone(); }
             "--ple" => { i += 1; ple_path = Some(args[i].clone()); }
             "--tokens" => { i += 1; tokens_arg = Some(args[i].clone()); }
+            "--tokens-file" => {
+                i += 1;
+                let s = std::fs::read_to_string(&args[i]).expect("read tokens file");
+                tokens_arg = Some(s);
+            }
             "--prompt" => { i += 1; prompt = Some(args[i].clone()); }
             "--max-new" => { i += 1; max_new = args[i].parse().unwrap(); }
             "--greedy" => greedy = true,
@@ -112,6 +117,18 @@ fn main() {
         }
         i += 1;
     }
+    // Tokenize before loading so the engine can size its prefill arena to the
+    // prompt length (short prompts leave the spare VRAM to the expert cache).
+    let prompt_ids: Vec<i32> = if let Some(t) = tokens_arg {
+        t.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect()
+    } else if let Some(p) = prompt.as_deref() {
+        let g = haomana_gguf::Gguf::open(&model_path).expect("open model for tokenizer");
+        let tok = haomana_gguf::tokenizer::Tokenizer::from_gguf(&g).expect("tokenizer");
+        tok.encode(p).into_iter().map(|v| v as i32).collect()
+    } else {
+        eprintln!("need --tokens or --prompt");
+        std::process::exit(2);
+    };
     let t0 = Instant::now();
     let mtp_dir = if let Some(d) = mtp_dir_arg {
         Some(std::path::PathBuf::from(d))
@@ -123,25 +140,18 @@ fn main() {
     } else {
         haomana_engine::gpu::resolve_dflash_dir(std::path::Path::new(&model_path), false)
     };
-    let model = GpuModel::load_with_spec(
+    let model = GpuModel::load_with_spec_for_prompt(
         &model_path,
         ple_path.as_deref(),
         8192,
         mtp_dir.as_deref(),
         mtp_drafts,
         dflash_dir.as_deref(),
+        prompt_ids.len(),
     )
     .expect("load gpu model");
     eprintln!("[gpu_gen] loaded in {:.2}s", t0.elapsed().as_secs_f32());
     let cfg = model.model.cfg.clone();
-    let prompt_ids: Vec<i32> = if let Some(t) = tokens_arg {
-        t.split(',').filter(|s| !s.trim().is_empty()).map(|s| s.trim().parse().unwrap()).collect()
-    } else if let Some(p) = prompt {
-        model.model.tok.encode(&p).into_iter().map(|v| v as i32).collect()
-    } else {
-        eprintln!("need --tokens or --prompt");
-        std::process::exit(2);
-    };
     println!("[gpu_gen] prompt {} tokens: {:?}", prompt_ids.len(), prompt_ids);
     let mut sess = Session::new(&model.model);
     let mut rng = Rng(seed.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(1));
@@ -287,6 +297,19 @@ fn main() {
             }
             let ts = Instant::now();
             logits = model.forward_token(&mut sess, next_id as i32).expect("forward");
+            if std::env::var_os("HAOMANA_STEP_TOPLOG").is_some() {
+                let mut top: Vec<(f32, u32)> = Vec::new();
+                for (i, &v) in logits.iter().enumerate() {
+                    if top.len() < 5 {
+                        top.push((v, i as u32));
+                        top.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+                    } else if v > top[4].0 {
+                        top[4] = (v, i as u32);
+                        top.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+                    }
+                }
+                eprintln!("[decode-toplog] pos={} top={:?}", sess.pos - 1, top);
+            }
             decode_s += ts.elapsed().as_secs_f64();
             decode_n += 1;
         }
