@@ -396,7 +396,7 @@ async fn api_config_post(State(_app): State<Arc<App>>, body: Bytes) -> Response 
     };
     let mut st = load_settings();
     if let Some(x) = v.get("ctx").and_then(Value::as_u64) {
-        st.ctx = ((x.clamp(2048, 65536) as u32) / 1024) * 1024;
+        st.ctx = ((x.clamp(2048, 131072) as u32) / 1024) * 1024;
     }
     if let Some(x) = v.get("mtp").and_then(Value::as_bool) { st.mtp = x; }
     if let Some(x) = v.get("vram_mb").and_then(Value::as_u64) { st.vram_mb = x.clamp(3500, 9000) as u32; }
@@ -415,7 +415,7 @@ async fn api_reload(State(app): State<Arc<App>>, body: Bytes) -> Response {
     if !body.is_empty() {
         if let Ok(v) = serde_json::from_slice::<Value>(&body) {
             let mut st = load_settings();
-            if let Some(x) = v.get("ctx").and_then(Value::as_u64) { st.ctx = ((x.clamp(2048, 65536) as u32) / 1024) * 1024; }
+            if let Some(x) = v.get("ctx").and_then(Value::as_u64) { st.ctx = ((x.clamp(2048, 131072) as u32) / 1024) * 1024; }
             if let Some(x) = v.get("mtp").and_then(Value::as_bool) { st.mtp = x; }
             if let Some(x) = v.get("vram_mb").and_then(Value::as_u64) { st.vram_mb = x.clamp(3500, 9000) as u32; }
             if let Some(x) = v.get("model").and_then(Value::as_str) { st.model = x.to_string(); }

@@ -82,9 +82,10 @@ pub(crate) struct MtpDev {
     pub(super) hn: u64,
     pub(super) hnq: u64,
     pub(super) h2: u64,
-    // K/V cache [max_ctx][nkv*hd]
-    pub(super) k_cache: u64,
-    pub(super) v_cache: u64,
+    // K/V cache [kv_ctx][nkv*hd] (lazily grown up to max_ctx)
+    pub(super) k_cache: Cell<u64>,
+    pub(super) v_cache: Cell<u64>,
+    pub(super) kv_ctx: Cell<usize>,
     // logits for the verify window (MTP_MAX_ROWS rows) and draft head
     pub(super) verify_logits: u64,
     pub(super) arg_ids: u64,
@@ -488,8 +489,12 @@ pub(super) fn load_mtp(
     let attn = ar.f(nh * hd, "attn")?;
     let qsa_logits = ar.f(nh * max_ctx, "qsa_logits")?;
     let bases = ar.raw(topk * 8, "bases")?;
-    let k_cache = ar.raw(max_ctx * nkv * hd * 4, "k_cache")?;
-    let v_cache = ar.raw(max_ctx * nkv * hd * 4, "v_cache")?;
+    // Lazy MTP K/V: allocate a small initial capacity and grow on demand
+    // (spec_begin/mtp_prefill_after call ensure_mtp_kv), so 128K context does
+    // not reserve 537 MB up front.
+    let mtp_kv_ctx = max_ctx.min(2048);
+    let k_cache = ar.raw(mtp_kv_ctx * nkv * hd * 4, "k_cache")?;
+    let v_cache = ar.raw(mtp_kv_ctx * nkv * hd * 4, "v_cache")?;
     let verify_logits = ar.raw(MTP_MAX_ROWS * vocab * 4, "verify_logits")?;
     let arg_ids = ar.raw(MTP_MAX_ROWS * 4, "arg_ids")?;
     let arg_part = ar.raw(MTP_MAX_ROWS * 32 * 8, "arg_part")?;
@@ -663,8 +668,9 @@ pub(super) fn load_mtp(
         hn,
         hnq,
         h2,
-        k_cache,
-        v_cache,
+        k_cache: Cell::new(k_cache),
+        v_cache: Cell::new(v_cache),
+        kv_ctx: Cell::new(mtp_kv_ctx),
         verify_logits,
         arg_ids,
         arg_part,
@@ -734,7 +740,7 @@ impl MtpDev {
             self.ws.qsa_iq, self.ws.qsa_attn, self.ws.qsa_scores, self.ws.qsa_logits,
             self.ws.qsa_ids, self.ws.bases, self.ws.cpu_partial,
             self.emb, self.en, self.enq, self.e2, self.hn, self.hnq, self.h2,
-            self.k_cache, self.v_cache, self.spec_r, self.deferred_r,
+            self.k_cache.get(), self.v_cache.get(), self.spec_r, self.deferred_r,
         ];
         for p in ws_ptrs {
             if p != 0 && p != self.verify_logits && p != self.arg_ids && p != self.arg_part {
@@ -779,8 +785,50 @@ impl GpuModel {
 
     /// Reset the MTP draft state for a new generation starting after `s`'s
     /// current processed prefix.
+    /// Grow the MTP draft K/V cache to at least `need` tokens (double each
+    /// step up to `max_ctx`), copying the existing rows.
+    pub(super) fn ensure_mtp_kv(&self, need: usize) -> Result<(), String> {
+        let m = self.mtp.as_ref().ok_or_else(|| "MTP draft layer not loaded".to_string())?;
+        let old_cap = m.kv_ctx.get();
+        if need <= old_cap {
+            return Ok(());
+        }
+        if need > m.max_ctx {
+            return Err(format!("MTP: position {} exceeds cache {}", need - 1, m.max_ctx));
+        }
+        let mut new_cap = old_cap.max(1);
+        while new_cap < need {
+            new_cap = (new_cap * 2).min(m.max_ctx);
+            if new_cap >= need {
+                break;
+            }
+        }
+        let per_tok = m.nkv * m.hd * 4;
+        let old_bytes = old_cap * per_tok;
+        let new_bytes = new_cap * per_tok;
+        // Keep the VRAM budget invariant: free expert-cache pool chunks for
+        // the extra K/V space (same policy as the main QSA KV growth).
+        let growth = 2usize.saturating_mul(per_tok).saturating_mul(new_cap - old_cap);
+        self.release_cache_pool_bytes(growth)?;
+        let old_k = m.k_cache.get();
+        let old_v = m.v_cache.get();
+        let nk = self.be.alloc_device(new_bytes).map_err(|e| format!("grow mtp k_cache: {e}"))?;
+        let nv = self.be.alloc_device(new_bytes).map_err(|e| format!("grow mtp v_cache: {e}"))?;
+        self.be.copy_d2d_async(nk, old_k, old_bytes).map_err(|e| e.to_string())?;
+        self.be.copy_d2d_async(nv, old_v, old_bytes).map_err(|e| e.to_string())?;
+        self.be.sync_inner().map_err(|e| e.to_string())?;
+        let _ = self.be.free(old_k);
+        let _ = self.be.free(old_v);
+        m.k_cache.set(nk);
+        m.v_cache.set(nv);
+        m.kv_ctx.set(new_cap);
+        eprintln!("[mtp] KV cache grown {old_cap} -> {new_cap} tokens");
+        Ok(())
+    }
+
     pub fn spec_begin(&self, s: &Session) -> Result<(), String> {
         let m = self.mtp.as_ref().ok_or_else(|| "MTP draft layer not loaded".to_string())?;
+        self.ensure_mtp_kv(s.pos.max(1))?;
         if s.pos == 0 || s.last_r.len() != m.hc_dim {
             return Err(format!(
                 "spec_begin: invalid session state (pos={}, last_r={})",
@@ -1431,6 +1479,7 @@ impl GpuModel {
         if cell >= m.max_ctx {
             return Err(format!("MTP cell {cell} exceeds cache {}", m.max_ctx));
         }
+        self.ensure_mtp_kv(cell + 1)?;
         let first_cell = m.first_cell.get();
         if cell < first_cell {
             return Err(format!("MTP cell {cell} before first valid cell {first_cell}"));
@@ -1519,8 +1568,8 @@ impl GpuModel {
         self.gr_read_core(&m.ws, m.attn_hc_norm, &m.batch_attn_hc, &m.attn_hc_up, false)?;
         let mixed = m.ws.mixed;
         let slot_f = nkv * hd;
-        let kslot = m.k_cache + (cell * slot_f) as u64 * 4;
-        let vslot = m.v_cache + (cell * slot_f) as u64 * 4;
+        let kslot = m.k_cache.get() + (cell * slot_f) as u64 * 4;
+        let vslot = m.v_cache.get() + (cell * slot_f) as u64 * 4;
         self.enqueue_gemv(&m.k_proj, mixed, kslot)?;
         self.enqueue_gemv(&m.v_proj, mixed, vslot)?;
         if full {
@@ -1572,8 +1621,8 @@ impl GpuModel {
         }
         // Dense causal attention over cells [first_cell .. cell].
         let n_valid = cell - first_cell + 1;
-        let kbase = m.k_cache + (first_cell * slot_f) as u64 * 4;
-        let vbase = m.v_cache + (first_cell * slot_f) as u64 * 4;
+        let kbase = m.k_cache.get() + (first_cell * slot_f) as u64 * 4;
+        let vbase = m.v_cache.get() + (first_cell * slot_f) as u64 * 4;
         let scale = 1.0f32 / (hd as f32).sqrt();
         let group = nh / nkv;
         // Dense causal attention over the draft K/V cells: split-cell

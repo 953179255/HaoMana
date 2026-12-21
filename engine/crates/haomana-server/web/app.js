@@ -697,7 +697,7 @@
     if (!on) return 8192;
     if (on.dataset.ctx === 'custom') {
       const v = parseInt($('ctxCustom').value, 10);
-      return (v >= 2048 && v <= 65536) ? v : 8192;
+      return (v >= 2048 && v <= 131072) ? v : 8192;
     }
     return Number(on.dataset.ctx);
   }

@@ -32,7 +32,10 @@ const WG: usize = 64;
 /// Default device KV/indexer cache capacity (tokens) for `GpuModel::load`.
 const QSA_MAX_CTX: usize = 8192;
 const QSA_MIN_CTX: usize = 256;
-const QSA_MAX_CTX_LIMIT: usize = 65536;
+const QSA_MAX_CTX_LIMIT: usize = 131072;
+/// Cap on the sparse-prefill indexer score buffer (device and pinned each):
+/// [qsa_score_sb][qsa_score_row] f32.
+const QSA_SCORE_BUF_BYTES: usize = 32 * 1024 * 1024;
 /// Upper bound on the split-cell decode attention slices per head.
 const QSA_DEC_MAXSPLIT: usize = 32;
 /// Fine-grained device timestamp tracing (HAOMANA_FINE=1): records marks for
@@ -1585,6 +1588,7 @@ pub struct GpuModel {
     pinned_scores_mt: u64,
     pinned_ids_mt: u64,
     qsa_score_row: usize,
+    qsa_score_sb: usize,
     qsa_width_cap: usize,
     // per-window staging for merged cross-token MoE
     pinned_router_mt: u64,
@@ -2028,8 +2032,10 @@ impl GpuModel {
                 let raw_cache = be
                     .alloc_device(kv_ctx * idim * 4)
                     .map_err(|e| format!("alloc qsa raw cache L{layer}: {e}"))?;
+                let rblk = cfg.idx_block.max(1);
+                let pooled_blocks = kv_ctx / rblk + 2;
                 let pooled = be
-                    .alloc_device(max_bid * idim * 4)
+                    .alloc_device(pooled_blocks * idim * 4)
                     .map_err(|e| format!("alloc qsa pooled L{layer}: {e}"))?;
                 let dead = be
                     .alloc_device(idim * 4)
@@ -2751,13 +2757,22 @@ impl GpuModel {
         } else {
             0
         };
+        // The sparse-prefill indexer scores are [tokens][max_bid+2] f32; at
+        // 128K context a full chunk (4096 tokens) would need 537 MB device +
+        // 537 MB pinned. Process the chunk in token sub-batches of at most
+        // QSA_SCORE_BUF_BYTES and size the buffers for that sub-batch.
+        let qsa_score_sb = if qsa_score_row > 0 {
+            (QSA_SCORE_BUF_BYTES / (qsa_score_row * 4)).max(1).min(prefill_batch)
+        } else {
+            1
+        };
         let (qsa_scores_mt, qsa_ids_mt, pinned_scores_mt, pinned_ids_mt) = if qsa_width_cap > 0 {
             (
-                be.alloc_device(prefill_batch * qsa_score_row * 4)
+                be.alloc_device(qsa_score_sb * qsa_score_row * 4)
                     .map_err(|e| format!("alloc qsa_scores_mt: {e}"))?,
                 be.alloc_device(prefill_batch * qsa_width_cap * 4)
                     .map_err(|e| format!("alloc qsa_ids_mt: {e}"))?,
-                be.alloc_host_pinned(prefill_batch * qsa_score_row * 4)
+                be.alloc_host_pinned(qsa_score_sb * qsa_score_row * 4)
                     .map_err(|e| format!("alloc pinned_scores_mt: {e}"))?,
                 be.alloc_host_pinned(prefill_batch * qsa_width_cap * 4)
                     .map_err(|e| format!("alloc pinned_ids_mt: {e}"))?,
@@ -3062,7 +3077,7 @@ impl GpuModel {
             + gg_scratch_bytes
             + prefill_batch * topk * 4
             + if qsa_width_cap > 0 {
-                prefill_batch * (qsa_score_row + qsa_width_cap) * 4
+                qsa_score_sb * qsa_score_row * 4 + prefill_batch * qsa_width_cap * 4
             } else {
                 0
             }) as u64;
@@ -3100,7 +3115,8 @@ impl GpuModel {
                 f32_kv_per_tok
             };
             let raw_per_tok = idim * 4;
-            (q_kv_per_tok + raw_per_tok)
+            let pooled_per_tok = idim * 4 / cfg.idx_block.max(1);
+            (q_kv_per_tok + raw_per_tok + pooled_per_tok)
                 .saturating_mul(max_ctx.saturating_sub(kv_ctx))
                 .saturating_mul(qsa_n)
         };
@@ -3109,7 +3125,7 @@ impl GpuModel {
         // pool (`HAOMANA_CACHE_POOL` percent of slots). The pool is chunked
         // (16 slots per device allocation) so QSA KV growth can release tail
         // chunks back to the driver.
-        let cache_pool_pct: usize = if cache_lfu {
+        let mut cache_pool_pct: usize = if cache_lfu {
             std::env::var("HAOMANA_CACHE_POOL")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
@@ -3118,15 +3134,43 @@ impl GpuModel {
         } else {
             0
         };
+        // The lazy-KV credit is only reclaimable through the pool, so the pool
+        // must cover the full credit: otherwise growing the context to
+        // max_ctx fails with "expert cache pool is exhausted". At 64K-128K
+        // the f32 KV credit can exceed the default 25% pool; enlarge the pool
+        // percentage accordingly (still leaving >=1 slot per layer).
+        if cache_lfu && kv_reclaim > 0 {
+            let reclaim_cap = kv_reclaim.min(800 * 1024 * 1024);
+            let avail_est = budget
+                .saturating_sub(dense_bytes as u64 + extra)
+                .saturating_add(kv_saved as u64)
+                .saturating_add(reclaim_cap as u64);
+            let want_est = (avail_est / slot_bytes as u64) as usize;
+            if want_est > 0 && slot_bytes > 0 {
+                let need_pct = (kv_reclaim * 100).div_ceil(want_est * slot_bytes) + 1;
+                let pct = need_pct.min(95);
+                if pct > cache_pool_pct {
+                    eprintln!(
+                        "[gpu] expert cache pool enlarged to {pct}% to cover the lazy KV credit ({kv_reclaim} B)"
+                    );
+                    cache_pool_pct = pct;
+                }
+            }
+        }
         let kv_reclaim: usize = if cache_pool_pct > 0 {
             kv_reclaim
         } else {
             0
         };
+        // The lazy-KV credit lets the pool grow slots that will be freed as
+        // the context grows; cap how much of it is handed out up front so
+        // long-context loads do not overcommit the device (6500 budget +
+        // desktop + 1.45 GB credit at 32K tripped device-lost during prefill).
+        let reclaim_credit = kv_reclaim.min(800 * 1024 * 1024);
         let avail = budget
             .saturating_sub(dense_bytes as u64 + extra)
             .saturating_add(kv_saved as u64)
-            .saturating_add(kv_reclaim as u64);
+            .saturating_add(reclaim_credit as u64);
         // Finer granularity (16 slots) recovers the slack the old 256-slot
         // rounding discarded (up to ~18% of the cache at the 6500 MiB budget).
         let mut want = ((avail / slot_bytes as u64) as usize / 16) * 16;
@@ -3298,6 +3342,7 @@ impl GpuModel {
             pinned_scores_mt,
             pinned_ids_mt,
             qsa_score_row,
+            qsa_score_sb,
             qsa_width_cap,
             pinned_router_mt,
             pinned_mixed_mt,
@@ -4682,7 +4727,8 @@ impl GpuModel {
             nkv * hd + nkv * (hd / 64) * 2 * 2 + nkv * (hd / 32) * 18
         } else {
             nkv * hd * 2 * 4
-        } + idim * 4;
+        } + idim * 4
+            + idim * 4 / cfg.idx_block.max(1);
         let qsa_layers = self.qsa_devs.borrow().iter().filter(|d| d.is_some()).count();
         let growth_bytes = per_tok
             .saturating_mul(new_cap.saturating_sub(old_cap))
@@ -4729,6 +4775,21 @@ impl GpuModel {
                 nq.v_s = copy_grow(qd.v_s, scale_b, "v_s")?;
             }
             nq.raw_cache = copy_grow(qd.raw_cache, idim * 4, "raw_cache")?;
+            let rblk = cfg.idx_block.max(1);
+            let old_blocks = old_cap / rblk + 2;
+            let new_blocks = new_cap / rblk + 2;
+            let np = self
+                .be
+                .alloc_device(new_blocks * idim * 4)
+                .map_err(|e| format!("grow qsa pooled L{layer}: {e}"))?;
+            if old_blocks > 0 && qd.pooled != 0 {
+                self.be
+                    .copy_d2d_async(np, qd.pooled, old_blocks * idim * 4)
+                    .map_err(|e| format!("grow copy qsa pooled L{layer}: {e}"))?;
+                self.be.sync_inner().map_err(|e| e.to_string())?;
+                let _ = self.be.free(qd.pooled);
+            }
+            nq.pooled = np;
             if let Some(slot) = self.qsa_devs.borrow_mut().get_mut(layer) {
                 *slot = Some(nq);
             }
@@ -10769,52 +10830,62 @@ impl GpuModel {
         let nb_max = (pos0 + m) / rblock;
         let row = self.qsa_score_row;
         let strips = ((nb_max + 1).div_ceil(64 * 4)) as u32;
-        self.be
-            .launch_wg(
-                "hm_qsa_idx_score_mt",
-                &[
-                    KernelArg::Ptr(self.qsa_scores_mt),
-                    KernelArg::Ptr(self.ws_field0(o.qsa_iq)),
-                    KernelArg::Ptr(qd.pooled),
-                    KernelArg::Ptr(qd.dead),
-                    KernelArg::U32(idim as u32),
-                    KernelArg::U32(ikh as u32),
-                    KernelArg::U32(pos0 as u32),
-                    KernelArg::U32(rblock as u32),
-                    KernelArg::U32(row as u32),
-                    KernelArg::U32(stride as u32),
-                ],
-                [strips, m as u32, 1],
-                64,
-            )
-            .map_err(|e| format!("hm_qsa_idx_score_mt: {e}"))?;
-        self.bar()?;
-        let score_bytes = m * row * 4;
-        self.be
-            .copy_d2h_async(self.pinned_scores_mt as *mut u8, self.qsa_scores_mt, score_bytes)
-            .map_err(|e| format!("d2h indexer scores (mt): {e}"))?;
-        self.be.sync_inner().map_err(|e| e.to_string())?;
-        // Tokens still inside the top-k width attend every cell (contiguous
-        // ids); the others select blocks. One nth-element over <= max_bid
-        // blocks per token instead of a full sort over every cell.
-        use rayon::prelude::*;
-        let scores_host =
-            unsafe { std::slice::from_raw_parts(self.pinned_scores_mt as *const f32, m * row) };
-        let ids_addr = self.pinned_ids_mt as usize;
-        (0..m).into_par_iter().for_each_init(Vec::new, |buf, b| {
-            let n_kv = pos0 + b + 1;
-            let out = unsafe {
-                std::slice::from_raw_parts_mut((ids_addr + b * width_cap * 4) as *mut u32, width_cap)
-            };
-            if n_kv <= width_cap {
-                for (t, v) in out.iter_mut().enumerate().take(n_kv) {
-                    *v = t as u32;
+        // The device score buffer holds `qsa_score_sb` tokens at a time (32 MB
+        // cap so 128K-context chunks do not allocate 537 MB); run the indexer
+        // scoring in token sub-batches of that size.
+        let sb_max = self.qsa_score_sb.max(1);
+        let mut b0 = 0usize;
+        while b0 < m {
+            let sb = (m - b0).min(sb_max);
+            self.be
+                .launch_wg(
+                    "hm_qsa_idx_score_mt",
+                    &[
+                        KernelArg::Ptr(self.qsa_scores_mt),
+                        KernelArg::Ptr(self.ws_field0(o.qsa_iq) + (b0 * stride) as u64 * 4),
+                        KernelArg::Ptr(qd.pooled),
+                        KernelArg::Ptr(qd.dead),
+                        KernelArg::U32(idim as u32),
+                        KernelArg::U32(ikh as u32),
+                        KernelArg::U32((pos0 + b0) as u32),
+                        KernelArg::U32(rblock as u32),
+                        KernelArg::U32(row as u32),
+                        KernelArg::U32(stride as u32),
+                    ],
+                    [strips, sb as u32, 1],
+                    64,
+                )
+                .map_err(|e| format!("hm_qsa_idx_score_mt: {e}"))?;
+            self.bar()?;
+            let score_bytes = sb * row * 4;
+            self.be
+                .copy_d2h_async(self.pinned_scores_mt as *mut u8, self.qsa_scores_mt, score_bytes)
+                .map_err(|e| format!("d2h indexer scores (mt): {e}"))?;
+            self.be.sync_inner().map_err(|e| e.to_string())?;
+            // Tokens still inside the top-k width attend every cell (contiguous
+            // ids); the others select blocks. One nth-element over <= max_bid
+            // blocks per token instead of a full sort over every cell.
+            use rayon::prelude::*;
+            let scores_host =
+                unsafe { std::slice::from_raw_parts(self.pinned_scores_mt as *const f32, sb * row) };
+            let ids_addr = self.pinned_ids_mt as usize;
+            (0..sb).into_par_iter().for_each_init(Vec::new, |buf, bb| {
+                let b = b0 + bb;
+                let n_kv = pos0 + b + 1;
+                let out = unsafe {
+                    std::slice::from_raw_parts_mut((ids_addr + b * width_cap * 4) as *mut u32, width_cap)
+                };
+                if n_kv <= width_cap {
+                    for (t, v) in out.iter_mut().enumerate().take(n_kv) {
+                        *v = t as u32;
+                    }
+                } else {
+                    qsa_select_cells(&scores_host[bb * row..], n_kv, rblock, width_cap, buf);
+                    out[..buf.len()].copy_from_slice(buf);
                 }
-            } else {
-                qsa_select_cells(&scores_host[b * row..], n_kv, rblock, width_cap, buf);
-                out[..buf.len()].copy_from_slice(buf);
-            }
-        });
+            });
+            b0 += sb;
+        }
         let id_bytes = m * width_cap * 4;
         self.be
             .copy_h2d_async(self.qsa_ids_mt, self.pinned_ids_mt as *const u8, id_bytes)
