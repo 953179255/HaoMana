@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>HaoMana 控制台</title>
+<link rel="stylesheet" href="app.css" />
+</head>
+<body>
+<div class="page">
+
+  <!-- ================= top bar ================= -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">HM</div>
+      <div><b>HaoMana</b><small id="brandSub">Qwen4-35B-A3B · 本机推理引擎</small></div>
+    </div>
+    <nav class="tabs" id="tabs">
+      <button class="tab active" data-view="monitor">监控</button>
+      <button class="tab" data-view="models">模型</button>
+      <button class="tab" data-view="api">接口</button>
+    </nav>
+    <div class="spacer"></div>
+    <div class="top-status"><span class="dot" id="topDot"></span><span id="topState">连接中…</span> <span class="muted">·</span> <span class="mono" id="topAddr">127.0.0.1:8800</span></div>
+    <button class="icon-btn" id="themeBtn" title="切换深浅色" aria-label="切换深浅色">
+      <svg id="iconSun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+      <svg id="iconMoon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+    </button>
+    <div class="avatar" title="本机服务">HM</div>
+  </header>
+
+  <!-- ================= 监控 ================= -->
+  <section class="view active" id="view-monitor">
+    <!-- status strip -->
+    <div class="card status-strip">
+      <div class="status-main">
+        <div class="status-line">
+          <b>模型状态</b>
+          <span class="pill" id="statePill"><span class="dot" id="stateDot"></span><span id="stateText">加载中</span></span>
+          <span class="pill" id="mtpPill">MTP —</span>
+        </div>
+        <div class="status-desc" id="statusDesc">等待遥测数据…</div>
+        <div class="progress"><i id="progressBar"></i></div>
+      </div>
+      <div class="status-right">
+        <div class="label">当前模型</div>
+        <div style="font-weight:600;font-size:13.5px;margin-top:2px" id="curModel">—</div>
+        <div class="muted" style="font-size:11.5px;margin-top:2px" id="queueInfo">—</div>
+      </div>
+    </div>
+
+    <!-- KPI row -->
+    <div class="grid kpis" style="margin-top:14px">
+      <!-- speed -->
+      <div class="card kpi">
+        <div class="label">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 17a8 8 0 1 1 16 0"/><path d="M12 14l4-4"/></svg>
+          速度 <span class="spacer"></span><span class="muted" style="font-size:11px" title="来自引擎逐 token 事件（_tick / _stats）">实测</span>
+        </div>
+        <div class="bigrow">
+          <div><div class="big"><span id="kDecode">—</span><span class="unit">tok/s</span></div><div class="muted" style="font-size:11.5px;margin-top:2px">解码（当前）</div></div>
+          <div class="secondary" style="margin-left:auto"><div class="big"><span id="kPrefill">—</span><span class="unit">tok/s</span></div><div class="muted" style="font-size:11.5px;margin-top:2px">预填充</div></div>
+        </div>
+        <svg class="spark" id="spark" viewBox="0 0 260 44" preserveAspectRatio="none">
+          <polyline id="sparkLine" fill="none" stroke="var(--chart-1)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points=""/>
+        </svg>
+        <div class="spark-meta"><span>最近 60 秒</span><span id="sparkMeta">—</span></div>
+      </div>
+
+      <!-- GPU -->
+      <div class="card kpi">
+        <div class="label">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="6" width="18" height="12" rx="2"/><circle cx="8" cy="12" r="1.5"/><path d="M14 10h4M14 14h4"/></svg>
+          显卡 <span class="spacer"></span><span class="muted" style="font-size:11px" title="使用率：Level Zero sysman 引擎活动；温度：D3DKMT 适配器性能数据；频率：sysman 频率域">实测</span>
+        </div>
+        <div class="bigrow">
+          <div><div class="big"><span id="kGpuUtil">—</span><span class="unit">%</span></div><div class="muted" style="font-size:11.5px;margin-top:2px">使用率（Compute）</div></div>
+          <div class="secondary" style="margin-left:auto"><div class="big"><span id="kGpuTemp">—</span><span class="unit">°C</span></div><div class="muted" style="font-size:11.5px;margin-top:2px">温度</div></div>
+        </div>
+        <div class="kv"><span>核心频率</span><b id="kGpuMhz">—</b></div>
+        <div class="kv"><span>Arc B570</span><b class="muted">Compute 引擎活动</b></div>
+      </div>
+
+      <!-- VRAM -->
+      <div class="card kpi">
+        <div class="label">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9v6M11 9v6M15 9v6M19 9v6"/></svg>
+          显存 <span class="spacer"></span><span class="muted" style="font-size:11px" title="来自 DXGI QueryVideoMemoryInfo（进程本地段）与引擎槽位表">实测</span>
+        </div>
+        <div class="bigrow">
+          <div><div class="big"><span id="kVramUsed">—</span><span class="unit" id="kVramTotal">/ — GB</span></div><div class="muted" style="font-size:11.5px;margin-top:2px" id="kVramBudget">预算 —</div></div>
+          <div class="secondary" style="margin-left:auto"><div class="big"><span id="kVramCache">—</span><span class="unit">GB</span></div><div class="muted" style="font-size:11.5px;margin-top:2px">专家缓存</div></div>
+        </div>
+        <div class="stackbar" id="vramBar">
+          <i id="vramDense" style="width:0%;background:var(--chart-1)"></i>
+          <i id="vramCache" style="width:0%;background:var(--ok)"></i>
+          <i id="vramOther" style="width:0%;background:var(--warn)"></i>
+        </div>
+        <div class="legend" id="vramLegend">
+          <span><i style="background:var(--chart-1)"></i>稠密 —</span>
+          <span><i style="background:var(--ok)"></i>专家缓存 —</span>
+          <span><i style="background:var(--warn)"></i>其余（KV/工作区）</span>
+        </div>
+      </div>
+
+      <!-- expert cache -->
+      <div class="card kpi">
+        <div class="label">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+          专家缓存 <span class="spacer"></span><span class="muted" style="font-size:11px">实测</span>
+        </div>
+        <div class="bigrow">
+          <div><div class="big"><span id="kHit">—</span><span class="unit">% 命中</span></div><div class="muted" style="font-size:11.5px;margin-top:2px" id="kMiss">未命中 —</div></div>
+          <div class="secondary" style="margin-left:auto"><div class="big"><span id="kResident">—</span><span class="unit" id="kSlots">/ —</span></div><div class="muted" style="font-size:11.5px;margin-top:2px">常驻专家</div></div>
+        </div>
+        <div class="meter"><i id="hitMeter"></i></div>
+        <div class="kv"><span id="poolInfo">池内共享 —</span><b id="missMb">—</b></div>
+      </div>
+
+      <!-- system -->
+      <div class="card kpi">
+        <div class="label">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>
+          系统 <span class="spacer"></span><span class="muted" style="font-size:11px">实测</span>
+        </div>
+        <div class="bigrow">
+          <div><div class="big"><span id="kRam">—</span><span class="unit" id="kRamTotal">/ — GB</span></div><div class="muted" style="font-size:11.5px;margin-top:2px">内存</div></div>
+          <div class="secondary" style="margin-left:auto"><div class="big"><span id="kCpu">—</span><span class="unit">%</span></div><div class="muted" style="font-size:11.5px;margin-top:2px">CPU</div></div>
+        </div>
+        <div class="kv"><span>引擎进程</span><b id="kPid">—</b></div>
+        <div class="kv"><span>服务重启次数</span><b id="kRestarts">—</b></div>
+      </div>
+    </div>
+
+    <!-- chart + context -->
+    <div class="grid two" style="margin-top:14px">
+      <div class="card">
+        <div class="card-head">
+          <h3>吞吐（最近 60 秒）</h3>
+          <div class="seg" id="chartSeg" style="display:inline-flex;background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:2px">
+            <button class="on" data-win="60" style="border:0;background:var(--panel);color:var(--accent);font:inherit;font-size:12px;padding:4px 10px;border-radius:6px;cursor:pointer;font-weight:600">60 秒</button>
+            <button data-win="300" style="border:0;background:transparent;color:var(--text-2);font:inherit;font-size:12px;padding:4px 10px;border-radius:6px;cursor:pointer">5 分钟</button>
+          </div>
+        </div>
+        <svg class="chart" id="chart" viewBox="0 0 660 190" preserveAspectRatio="none"></svg>
+        <div class="chart-legend">
+          <span><i style="background:var(--chart-1)"></i>解码 tok/s</span>
+          <span><i style="background:var(--chart-2)"></i>预填充 tok/s（突发）</span>
+          <span class="muted" style="margin-left:auto" id="chartNow">—</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h3>上下文与投机解码</h3><span class="pill" id="ctxPill">ctx —</span></div>
+        <div class="ring-wrap">
+          <svg class="ring" viewBox="0 0 120 120">
+            <circle class="bg" cx="60" cy="60" r="48"/>
+            <circle class="fg" id="ctxRing" cx="60" cy="60" r="48" stroke-dasharray="301.6" stroke-dashoffset="301.6"/>
+            <text x="60" y="58" text-anchor="middle" id="ctxPct" style="font-size:20px;font-weight:650">—</text>
+            <text x="60" y="74" text-anchor="middle" class="small" id="ctxNum">— / —</text>
+          </svg>
+          <div style="flex:1">
+            <div class="rows">
+              <div class="row"><span>本轮提示长度</span><b id="rPrompt">—</b></div>
+              <div class="row"><span>前缀复用</span><b id="rReused">—</b></div>
+              <div class="row"><span>MTP 投机解码</span><b id="rMtp" class="muted">—</b></div>
+              <div class="row"><span>运行模式</span><b id="rMode" class="muted">—</b></div>
+            </div>
+          </div>
+        </div>
+        <div style="margin-top:14px">
+          <div class="card-head" style="margin-bottom:6px"><h3 style="font-size:12.5px">最近一次请求的消耗</h3><span class="sub">实时统计</span></div>
+          <div class="rows">
+            <div class="row"><span>预填充</span><b id="rPrefill">—</b></div>
+            <div class="row"><span>解码</span><b id="rDecode">—</b></div>
+            <div class="row"><span>专家未命中</span><b id="rMiss">—</b></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- expert residency (plan B) -->
+    <div class="card" style="margin-top:14px">
+      <div class="card-head">
+        <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap">
+          <h3>专家驻留</h3>
+          <span class="sub" id="hexSub">40 层 × 256 专家 · 每格 = 同层连续 16 个专家，色块深浅 = 组内驻留数（最多 16）</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="pill ok" id="hexTotal">显存驻留 — / —</span>
+          <span class="pill" id="hexHit">命中率 —</span>
+        </div>
+      </div>
+      <div class="hex-wrap">
+        <div class="hex-main">
+          <canvas id="expertHex" class="hex-big"></canvas>
+          <div class="hex-axis"><span>L0</span><span>L10</span><span>L20</span><span>L30</span><span>L39</span></div>
+          <div class="legend" style="margin-top:8px">
+            <span><i style="background:var(--ok)"></i>13–16 驻留</span>
+            <span><i style="background:var(--ok);opacity:.62"></i>9–12</span>
+            <span><i style="background:var(--ok);opacity:.36"></i>5–8</span>
+            <span><i style="background:var(--ok);opacity:.18"></i>1–4</span>
+            <span><i style="background:var(--panel-2);border:1px solid var(--line)"></i>0</span>
+            <span class="muted" id="hexTip" style="margin-left:auto">悬停任意六边形查看 层 / 专家范围 / 驻留数</span>
+          </div>
+        </div>
+        <div class="hex-side">
+          <div class="card-head" style="margin:2px 0 8px"><h3 style="font-size:12.5px">驻留概况</h3><span class="sub" id="hexState">—</span></div>
+          <div class="rows">
+            <div class="row"><span>槽位总数</span><b id="sideSlots">—</b></div>
+            <div class="row"><span>已占用槽位</span><b id="sideUsed">—</b></div>
+            <div class="row"><span>驻留专家</span><b id="sideRes">—</b></div>
+            <div class="row"><span>共享池</span><b id="sidePool">—</b></div>
+          </div>
+          <div class="legend" style="margin-top:10px">
+            <span><i style="background:var(--ok)"></i>驻留越多越深</span>
+            <span><i style="background:transparent;border:1px solid var(--line);width:8px;height:8px;border-radius:2px;display:inline-block;margin-right:5px"></i>未驻留</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- recent requests -->
+    <div class="card" style="margin-top:14px">
+      <div class="card-head"><h3>最近请求</h3><span class="sub" id="recentSub">—</span></div>
+      <table class="table">
+        <thead><tr>
+          <th>时间</th><th>状态</th><th class="num">提示词</th><th class="num">已复用</th><th class="num">输出</th>
+          <th class="num">预填充</th><th class="num">解码 tok/s</th><th class="num">时长</th>
+        </tr></thead>
+        <tbody id="recentBody">
+          <tr><td colspan="8" class="muted">暂无请求记录</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="logticker">
+      <span class="mono muted" id="logTime">—</span>
+      <span class="tag" id="logTag">engine</span>
+      <span class="txt" id="logText">—</span>
+    </div>
+  </section>
+
+  <!-- ================= 模型 ================= -->
+  <section class="view" id="view-models">
+    <div class="card">
+      <div class="model-hero">
+        <div class="model-icon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+        </div>
+        <div style="min-width:0">
+          <h2><span id="mHeroName">—</span> <span class="pill" id="mHeroPill" style="vertical-align:middle;margin-left:4px"><span class="dot" id="mHeroDot"></span><span id="mHeroState">—</span></span></h2>
+          <div class="meta mono" id="mHeroMeta">—</div>
+        </div>
+        <div class="actions">
+          <button class="btn" id="reloadBtn">重新加载</button>
+          <button class="btn danger" id="unloadBtn">卸载模型</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid two" style="margin-top:14px">
+      <div class="card">
+        <div class="card-head"><h3>模型文件夹</h3><span class="sub">选择文件夹，列出其中的模型</span></div>
+        <div class="folderbar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span class="folder-path mono" id="folderPath">—</span>
+          <button class="btn sm" id="pickFolderBtn">更换文件夹…</button>
+        </div>
+        <div class="folder-hint">只读取所选文件夹：其中的主干 GGUF、同目录 PLE 分片和 <span class="mono">mtp-rt</span> 草稿自动配对成一个模型条目，不做全盘扫描。</div>
+        <div id="modelList"><div class="muted" style="font-size:12px;padding:8px 0">请选择模型文件夹</div></div>
+        <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
+          <button class="btn sm" id="pickGgufBtn">+ 直接选择 .gguf 文件…</button>
+        </div>
+        <div class="kv" style="margin-top:10px"><span class="muted">只读列表，不会改动磁盘上的模型文件；点“加载”后需要重启引擎以切换模型。</span></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h3>加载参数</h3><span class="sub">保存后需点右上角“重新加载”生效</span></div>
+        <div class="param-grid">
+          <div class="field"><span>显存预算（MiB）</span>
+            <input class="input" type="range" id="vramRange" min="4000" max="8000" step="250" value="6500" />
+            <div class="kv"><span class="muted">4000</span><b id="vramVal">6500</b><span class="muted">8000</span></div>
+          </div>
+          <div class="field"><span>MTP 投机解码</span>
+            <div style="display:flex;align-items:center;gap:10px;height:32px"><span class="switch" id="mtpSwitch"></span><span class="muted" id="mtpHint">关闭（开启后约 −640 缓存槽）</span></div>
+          </div>
+          <div class="field" style="grid-column:1 / -1"><span>上下文长度</span>
+            <div class="ctx-pills" id="ctxPills">
+              <button type="button" data-ctx="4096">4K</button>
+              <button type="button" data-ctx="8192" class="on">8K</button>
+              <button type="button" data-ctx="16384">16K</button>
+              <button type="button" data-ctx="32768">32K</button>
+              <button type="button" data-ctx="custom">自定义…</button>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;margin-top:8px;flex-wrap:wrap">
+              <input id="ctxCustom" class="input mono" placeholder="例如 12288" style="width:140px;display:none" />
+              <span class="muted" id="ctxHint" style="font-size:11.5px">8K · KV 约 0.35 GB</span>
+            </div>
+          </div>
+          <div class="field"><span>模型名称（请求里的 model 字段）</span>
+            <input class="input mono" id="modelNameInput" placeholder="例如 qwen4-35b-a3b" />
+          </div>
+          <div class="field"><span>共享专家池比例</span>
+            <div style="display:flex;align-items:center;gap:10px"><span class="switch on" style="cursor:default"></span><span class="muted">25%（引擎默认）</span></div>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:16px">
+          <span class="saved-hint" id="savedHint" style="display:none">已保存，等待重新加载后生效</span>
+          <button class="btn" style="margin-left:auto" id="resetParamsBtn">重置</button>
+          <button class="btn primary" id="saveParamsBtn">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:14px">
+      <div class="card-head"><h3>模型状态</h3><span class="sub" id="mRunInfo">—</span></div>
+      <div class="rows">
+        <div class="row"><span>常驻显存</span><b id="mMem">—</b></div>
+        <div class="row"><span>专家槽位</span><b id="mSlots">—</b></div>
+        <div class="row"><span>引擎进程</span><b id="mPid">—</b></div>
+        <div class="row"><span>配置文件</span><b class="mono" id="mCfgPath" style="font-weight:500;font-size:11.5px">—</b></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 接口 ================= -->
+  <section class="view" id="view-api">
+    <div class="grid two">
+      <div class="card">
+        <div class="card-head"><h3>服务地址</h3><span class="pill ok" id="apiPill"><span class="dot ok"></span>服务运行中</span></div>
+        <div class="param-grid">
+          <div class="field"><span>监听地址（启动参数决定）</span>
+            <input class="input mono" id="apiHost" disabled />
+          </div>
+          <div class="field"><span>端口（启动参数决定）</span><input class="input mono" id="apiPort" disabled /></div>
+          <div class="field"><span>模型名（请求里的 model 字段）</span><input class="input mono" id="apiModelName" /></div>
+          <div class="field"><span>访问密钥（仅记录，引擎不校验）</span><input class="input mono" id="apiKey" placeholder="可留空" /></div>
+        </div>
+        <div class="kv" style="margin-top:12px"><span>模型名保存后需点右上角“重新加载”生效；监听地址/端口需修改启动参数后重启服务。</span></div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px">
+          <button class="btn" id="genKeyBtn">生成密钥</button>
+          <button class="btn primary" id="apiSaveBtn">保存</button>
+          <span class="saved-hint" id="apiSavedHint" style="display:none">已保存，等待重新加载后生效</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h3>接入地址</h3><span class="sub">复制粘贴到其他软件</span></div>
+        <div class="endpoint">
+          <span class="k">OpenAI Base URL</span>
+          <span class="v mono" id="epBase">—</span>
+          <button class="copybtn" data-copy="epBase"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>复制</button>
+        </div>
+        <div class="endpoint">
+          <span class="k">局域网地址</span>
+          <span class="v mono" id="epLan">—</span>
+          <button class="copybtn" data-copy="epLan"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>复制</button>
+        </div>
+        <div class="endpoint">
+          <span class="k">模型名</span>
+          <span class="v mono" id="epModel">—</span>
+          <button class="copybtn" data-copy="epModel"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>复制</button>
+        </div>
+        <div class="endpoint">
+          <span class="k">健康检查</span>
+          <span class="v mono" id="epHealth">—</span>
+          <button class="copybtn" data-copy="epHealth"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>复制</button>
+        </div>
+        <p class="muted" style="font-size:11.5px;margin:10px 0 0" id="epLanHint">手机 / 其他电脑上的 HaoAi 或 Agent 填 Base URL 即可接入。</p>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:14px">
+      <div class="card-head"><h3>调用示例</h3><div class="seg" id="codeSeg" style="display:inline-flex;background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:2px">
+        <button class="on" data-kind="sdk" style="border:0;background:var(--panel);color:var(--accent);font:inherit;font-size:12px;padding:4px 10px;border-radius:6px;cursor:pointer;font-weight:600">OpenAI SDK</button>
+        <button data-kind="curl" style="border:0;background:transparent;color:var(--text-2);font:inherit;font-size:12px;padding:4px 10px;border-radius:6px;cursor:pointer">curl</button>
+      </div></div>
+      <div class="code mono" id="codeSample">—</div>
+      <div class="kv" style="margin-top:10px"><span>兼容 /v1/chat/completions（SSE 流式、reasoning_content）与 /v1/models；思考模式默认关闭。</span><b class="mono" id="healthLine">—</b></div>
+    </div>
+  </section>
+
+  <div class="footnote">HaoMana 控制台 · 实时数据来自引擎槽位表、L0 sysman、D3DKMT 与 DXGI</div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

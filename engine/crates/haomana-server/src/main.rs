@@ -5,11 +5,12 @@
 //! HTTP, so they run unchanged against this binary.
 
 mod backend;
+mod telemetry;
 mod translate;
 
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{Query, State},
     http::{HeaderValue, Method, StatusCode, Uri},
     response::{
         sse::{Event, Sse},
@@ -18,7 +19,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use backend::{Backend, OneShotBackend, WorkerBackend};
+use backend::{Backend, EngineLaunch, OneShotBackend, WorkerBackend};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -32,12 +33,108 @@ use tokio_stream::wrappers::ReceiverStream;
 const DEFAULT_EXE: &str = "../aila/Aila/build-dbg/Aila.exe";
 const DEFAULT_MODEL: &str = "models/Qwen4-35B-A3B-BNB-NF4";
 
-struct App {
-    backend: Arc<dyn Backend>,
+/// Settings persisted by the console (`/api/config`) next to the server
+/// binary as `haomana-ui.json`; read at startup and on `/api/reload`.
+struct Settings {
+    ctx: u32,
+    mtp: bool,
+    vram_mb: u32,
+    model: String,
+    folder: String,
+    model_name: String,
+    host: String,
+    port: u16,
+    api_key: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            ctx: 0,
+            mtp: false,
+            vram_mb: 6500,
+            model: String::new(),
+            folder: String::new(),
+            model_name: String::new(),
+            host: String::new(),
+            port: 0,
+            api_key: String::new(),
+        }
+    }
+}
+
+fn settings_path() -> PathBuf {
+    if let Ok(p) = std::env::var("HAOMANA_UI_CONFIG") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("haomana-ui.json")))
+        .unwrap_or_else(|| PathBuf::from("haomana-ui.json"))
+}
+
+fn load_settings() -> Settings {
+    let mut st = Settings::default();
+    if let Ok(text) = std::fs::read_to_string(settings_path()) {
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            if let Some(x) = v.get("ctx").and_then(Value::as_u64) { st.ctx = x as u32; }
+            if let Some(x) = v.get("mtp").and_then(Value::as_bool) { st.mtp = x; }
+            if let Some(x) = v.get("vram_mb").and_then(Value::as_u64) { st.vram_mb = x as u32; }
+            if let Some(x) = v.get("model").and_then(Value::as_str) { st.model = x.to_string(); }
+            if let Some(x) = v.get("folder").and_then(Value::as_str) { st.folder = x.to_string(); }
+            if let Some(x) = v.get("model_name").and_then(Value::as_str) { st.model_name = x.to_string(); }
+            if let Some(x) = v.get("host").and_then(Value::as_str) { st.host = x.to_string(); }
+            if let Some(x) = v.get("port").and_then(Value::as_u64) { st.port = x as u16; }
+            if let Some(x) = v.get("api_key").and_then(Value::as_str) { st.api_key = x.to_string(); }
+        }
+    }
+    st
+}
+
+fn save_settings(st: &Settings) -> Result<(), String> {
+    let v = json!({
+        "ctx": st.ctx,
+        "mtp": st.mtp,
+        "vram_mb": st.vram_mb,
+        "model": st.model,
+        "folder": st.folder,
+        "model_name": st.model_name,
+        "host": st.host,
+        "port": st.port,
+        "api_key": st.api_key,
+    });
+    std::fs::write(settings_path(), serde_json::to_string_pretty(&v).unwrap_or_default())
+        .map_err(|e| format!("write settings: {e}"))
+}
+
+/// What the resident engine is actually running right now.
+#[derive(Clone)]
+struct Runtime {
     model_name: String,
     model_path: PathBuf,
-    gpu_lock: tokio::sync::Mutex<()>,
+    ctx: u32,
+    mtp: bool,
+    vram_mb: u32,
+}
+
+struct App {
+    backend: Arc<dyn Backend>,
+    runtime: std::sync::Mutex<Runtime>,
+    host: String,
+    port: u16,
     timeout_s: f64,
+    gpu_lock: tokio::sync::Mutex<()>,
+    preload: bool,
+    last_error: std::sync::Mutex<Option<String>>,
+    web_dir: PathBuf,
+}
+
+impl App {
+    fn rt(&self) -> Runtime {
+        self.runtime.lock().unwrap().clone()
+    }
 }
 
 fn now_secs() -> u64 {
@@ -77,23 +174,337 @@ fn err_json(code: StatusCode, message: &str, kind: &str) -> Response {
 }
 
 async fn health(State(app): State<Arc<App>>) -> Response {
+    let rt = app.rt();
     Json(json!({
         "status": "ok",
         "backend": app.backend.name(),
-        "model": app.model_name,
-        "model_path": app.model_path.to_string_lossy(),
+        "model": rt.model_name,
+        "model_path": rt.model_path.to_string_lossy(),
         "model_resident": app.backend.is_ready(),
         "engine_restarts": app.backend.restarts(),
+        "ctx": rt.ctx,
+        "mtp": rt.mtp,
     }))
     .into_response()
 }
 
 async fn models(State(app): State<Arc<App>>) -> Response {
+    let rt = app.rt();
     Json(json!({
         "object": "list",
-        "data": [{"id": app.model_name, "object": "model", "owned_by": "haomana"}],
+        "data": [{"id": rt.model_name, "object": "model", "owned_by": "haomana"}],
     }))
     .into_response()
+}
+
+/// Launch parameters for the engine worker derived from saved settings.
+fn launch_from_settings(app: &App, st: &Settings) -> (Runtime, EngineLaunch) {
+    let rt = app.rt();
+    let model = if st.model.is_empty() {
+        rt.model_path.clone()
+    } else {
+        PathBuf::from(&st.model)
+    };
+    let ctx = if st.ctx == 0 { rt.ctx } else { st.ctx };
+    let vram_mb = if st.vram_mb == 0 { rt.vram_mb } else { st.vram_mb };
+    let model_name = if !st.model_name.is_empty() {
+        st.model_name.clone()
+    } else if model == rt.model_path {
+        rt.model_name.clone()
+    } else {
+        // derive from file/folder name when switching models
+        model
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| rt.model_name.clone())
+    };
+    let env_extra = vec![
+        ("HAOMANA_VRAM_BUDGET_MB".to_string(), vram_mb.to_string()),
+        ("HAOMANA_MTP".to_string(), if st.mtp { "1".to_string() } else { "0".to_string() }),
+        ("HAOMANA_STATS".to_string(), "1".to_string()),
+    ];
+    let launch = EngineLaunch {
+        model: model.clone(),
+        ctx,
+        mtp: st.mtp,
+        env_extra,
+    };
+    (
+        Runtime {
+            model_name,
+            model_path: model,
+            ctx,
+            mtp: st.mtp,
+            vram_mb,
+        },
+        launch,
+    )
+}
+
+fn read_models_in_folder(folder: &str) -> Value {
+    let dir = PathBuf::from(folder);
+    // Collect *.gguf in the chosen folder only (no recursion).
+    struct Gguf {
+        name: String,
+        path: PathBuf,
+        size: u64,
+    }
+    let mut files: Vec<Gguf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let path = e.path();
+            let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let low = name.to_lowercase();
+            if !low.ends_with(".gguf") || low.contains("mmproj") {
+                continue;
+            }
+            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            files.push(Gguf { name, path, size });
+        }
+    }
+    let find = |needle: &str| -> Option<&Gguf> {
+        files.iter().find(|f| f.name.to_lowercase().contains(needle))
+    };
+    let ple_shard = find("00002-of"); // PLE shard paired with a trunk
+    let mtp_dir = dir.join("mtp-rt");
+    let has_mtp = mtp_dir.is_dir()
+        && std::fs::read_dir(&mtp_dir).map(|mut r| r.next().is_some()).unwrap_or(false);
+
+    // Trunk candidates: not split shards (no "-of-").
+    let mut trunks: Vec<&Gguf> = files
+        .iter()
+        .filter(|f| !f.name.to_lowercase().contains("-of-"))
+        .collect();
+    trunks.sort_by(|a, b| b.size.cmp(&a.size));
+    let mut models: Vec<Value> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for t in trunks {
+        // The trunk pairs with the PLE shard (00002-of) and mtp-rt.
+        let ple = ple_shard;
+        let total = t.size + ple.map(|p| p.size).unwrap_or(0);
+        if seen.insert(t.name.clone()) {
+            models.push(json!({
+                "file": t.path.to_string_lossy(),
+                "name": t.name,
+                "size_bytes": total,
+                "trunk": true,
+                "ple": ple.is_some(),
+                "mtp": has_mtp,
+            }));
+        }
+    }
+    // Split model: 00001-of-00002 + 00002-of-00002 form another model entry.
+    if let Some(first) = find("00001-of") {
+        let total = first.size + ple_shard.map(|p| p.size).unwrap_or(0);
+        if seen.insert(first.name.clone()) {
+            models.push(json!({
+                "file": first.path.to_string_lossy(),
+                "name": first.name,
+                "size_bytes": total,
+                "trunk": true,
+                "ple": ple_shard.is_some(),
+                "mtp": has_mtp,
+            }));
+        }
+    }
+    json!({
+        "folder": folder,
+        "models": models,
+        "mtp_dir": has_mtp,
+    })
+}
+
+async fn api_telemetry(State(app): State<Arc<App>>) -> Response {
+    let host = telemetry::host_sample();
+    let engine_tel = app.backend.telemetry();
+    let pid = app.backend.engine_pid();
+    let st = load_settings();
+    let rt = app.rt();
+    // 0.0.0.0 is a bind address, not something a client can connect to: show
+    // 127.0.0.1 for local use and the real LAN IP for other devices.
+    let local_host = match app.host.as_str() {
+        "0.0.0.0" | "::" | "" => "127.0.0.1".to_string(),
+        other => other.to_string(),
+    };
+    let base = format!("http://{}:{}", local_host, app.port);
+    let lan_ips = telemetry::lan_ips();
+    let lan_ip = lan_ips.first().cloned().unwrap_or_default();
+    let lan_base = if lan_ip.is_empty() { String::new() } else { format!("http://{}:{}", lan_ip, app.port) };
+    let lan_open = app.host == "0.0.0.0" || app.host == "::" || app.host == lan_ip;
+    Json(json!({
+        "ts_ms": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
+        "server": {
+            "host": app.host,
+            "listen_host": app.host,
+            "port": app.port,
+            "base_url": format!("{base}/v1"),
+            "health_url": format!("{base}/health"),
+            "lan_ip": lan_ip,
+            "lan_ips": lan_ips,
+            "lan_open": lan_open,
+            "lan_base_url": if lan_open && !lan_base.is_empty() { format!("{lan_base}/v1") } else { String::new() },
+            "lan_health_url": if lan_open && !lan_base.is_empty() { format!("{lan_base}/health") } else { String::new() },
+            "model": rt.model_name,
+            "model_path": rt.model_path.to_string_lossy(),
+            "ctx": rt.ctx,
+            "mtp": rt.mtp,
+            "vram_mb": rt.vram_mb,
+            "timeout_s": app.timeout_s,
+            "backend": app.backend.name(),
+            "ready": app.backend.is_ready(),
+            "restarts": app.backend.restarts(),
+            "engine_pid": pid,
+            "preload": app.preload,
+            "last_error": *app.last_error.lock().unwrap(),
+            "settings_path": settings_path().to_string_lossy(),
+            "api_key_set": !st.api_key.is_empty(),
+            "folder": st.folder,
+        },
+        "engine": engine_tel.get("engine").cloned().unwrap_or(Value::Null),
+        "active": engine_tel.get("active").cloned().unwrap_or(Value::Null),
+        "recent": engine_tel.get("recent").cloned().unwrap_or(json!([])),
+        "stats": engine_tel.get("stats").cloned().unwrap_or(Value::Null),
+        "logs": engine_tel.get("logs").cloned().unwrap_or(json!([])),
+        "host": host,
+    }))
+    .into_response()
+}
+
+async fn api_config_get(State(app): State<Arc<App>>) -> Response {
+    let st = load_settings();
+    let rt = app.rt();
+    Json(json!({
+        "ctx": if st.ctx == 0 { rt.ctx } else { st.ctx },
+        "mtp": st.mtp,
+        "vram_mb": if st.vram_mb == 0 { rt.vram_mb } else { st.vram_mb },
+        "model": if st.model.is_empty() { rt.model_path.to_string_lossy().to_string() } else { st.model.clone() },
+        "folder": if st.folder.is_empty() {
+            rt.model_path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+        } else { st.folder.clone() },
+        "model_name": if st.model_name.is_empty() { rt.model_name.clone() } else { st.model_name.clone() },
+        "host": app.host,
+        "port": app.port,
+        "api_key": st.api_key,
+    }))
+    .into_response()
+}
+
+async fn api_config_post(State(_app): State<Arc<App>>, body: Bytes) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, &format!("bad json: {e}"), "invalid_request"),
+    };
+    let mut st = load_settings();
+    if let Some(x) = v.get("ctx").and_then(Value::as_u64) {
+        st.ctx = ((x.clamp(2048, 65536) as u32) / 1024) * 1024;
+    }
+    if let Some(x) = v.get("mtp").and_then(Value::as_bool) { st.mtp = x; }
+    if let Some(x) = v.get("vram_mb").and_then(Value::as_u64) { st.vram_mb = x.clamp(3500, 9000) as u32; }
+    if let Some(x) = v.get("model").and_then(Value::as_str) { st.model = x.to_string(); }
+    if let Some(x) = v.get("folder").and_then(Value::as_str) { st.folder = x.to_string(); }
+    if let Some(x) = v.get("model_name").and_then(Value::as_str) { st.model_name = x.to_string(); }
+    if let Some(x) = v.get("api_key").and_then(Value::as_str) { st.api_key = x.to_string(); }
+    if let Err(e) = save_settings(&st) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &e, "settings_error");
+    }
+    Json(json!({"ok": true, "saved": true, "note": "已保存，等待重新加载后生效"})).into_response()
+}
+
+async fn api_reload(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    // Optional inline overrides: {ctx, mtp, vram_mb, model}
+    if !body.is_empty() {
+        if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+            let mut st = load_settings();
+            if let Some(x) = v.get("ctx").and_then(Value::as_u64) { st.ctx = ((x.clamp(2048, 65536) as u32) / 1024) * 1024; }
+            if let Some(x) = v.get("mtp").and_then(Value::as_bool) { st.mtp = x; }
+            if let Some(x) = v.get("vram_mb").and_then(Value::as_u64) { st.vram_mb = x.clamp(3500, 9000) as u32; }
+            if let Some(x) = v.get("model").and_then(Value::as_str) { st.model = x.to_string(); }
+            if let Some(x) = v.get("model_name").and_then(Value::as_str) {
+                if !x.trim().is_empty() { st.model_name = x.trim().to_string(); }
+            }
+            let _ = save_settings(&st);
+        }
+    }
+    let st = load_settings();
+    let (rt, launch) = launch_from_settings(&app, &st);
+    let _guard = app.gpu_lock.lock().await;
+    *app.last_error.lock().unwrap() = None;
+    let backend = app.backend.clone();
+    let res = tokio::task::spawn_blocking(move || backend.reload(launch))
+        .await
+        .unwrap_or_else(|e| Err(format!("join error: {e}")));
+    match res {
+        Ok(()) => {
+            *app.runtime.lock().unwrap() = rt.clone();
+            // persist resolved model path/name so the next reload keeps it
+            let mut st2 = load_settings();
+            if st2.model.is_empty() { st2.model = rt.model_path.to_string_lossy().to_string(); }
+            if st2.model_name.is_empty() { st2.model_name = rt.model_name.clone(); }
+            let _ = save_settings(&st2);
+            Json(json!({"ok": true, "reloading": true, "model": rt.model_name, "ctx": rt.ctx, "mtp": rt.mtp})).into_response()
+        }
+        Err(e) => {
+            *app.last_error.lock().unwrap() = Some(e.clone());
+            err_json(StatusCode::INTERNAL_SERVER_ERROR, &e, "reload_error")
+        }
+    }
+}
+
+async fn api_unload(State(app): State<Arc<App>>) -> Response {
+    let _guard = app.gpu_lock.lock().await;
+    let backend = app.backend.clone();
+    let res = tokio::task::spawn_blocking(move || backend.unload())
+        .await
+        .unwrap_or_else(|e| Err(format!("join error: {e}")));
+    match res {
+        Ok(()) => Json(json!({"ok": true, "unloaded": true})).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &e, "unload_error"),
+    }
+}
+
+async fn api_models(State(_app): State<Arc<App>>, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    let Some(folder) = q.get("folder").cloned() else {
+        return err_json(StatusCode::BAD_REQUEST, "missing ?folder=", "invalid_request");
+    };
+    let path = PathBuf::from(&folder);
+    if !path.is_dir() {
+        return err_json(StatusCode::BAD_REQUEST, &format!("not a folder: {folder}"), "invalid_request");
+    }
+    // Only read the chosen folder; no recursive scan.
+    Json(read_models_in_folder(&folder)).into_response()
+}
+
+async fn static_index(State(app): State<Arc<App>>) -> Response {
+    serve_web(&app.web_dir, "index.html")
+}
+
+async fn static_or_404(State(app): State<Arc<App>>, method: Method, uri: Uri) -> Response {
+    if method == Method::GET {
+        let path = uri.path();
+        if !path.starts_with("/api/") && !path.starts_with("/v1/") && path != "/health" {
+            let name = path.trim_start_matches('/');
+            if matches!(name, "app.js" | "app.css" | "index.html") {
+                return serve_web(&app.web_dir, name);
+            }
+        }
+    }
+    fallback(method, uri).await
+}
+
+const WEB_INDEX: &str = include_str!("../web/index.html");
+const WEB_APP_JS: &str = include_str!("../web/app.js");
+const WEB_APP_CSS: &str = include_str!("../web/app.css");
+
+fn serve_web(_dir: &std::path::Path, name: &str) -> Response {
+    let (bytes, ct): (&str, &'static str) = match name {
+        "index.html" => (WEB_INDEX, "text/html; charset=utf-8"),
+        "app.js" => (WEB_APP_JS, "application/javascript; charset=utf-8"),
+        "app.css" => (WEB_APP_CSS, "text/css; charset=utf-8"),
+        _ => {
+            return err_json(StatusCode::NOT_FOUND, &format!("no such asset: {name}"), "not_found");
+        }
+    };
+    ([(axum::http::header::CONTENT_TYPE, HeaderValue::from_static(ct))], bytes).into_response()
 }
 
 async fn preflight() -> Response {
@@ -142,7 +553,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Response {
         let _guard = app.gpu_lock.lock().await;
         let backend = app.backend.clone();
         let timeout = Duration::from_secs_f64(app.timeout_s);
-        let model_name = app.model_name.clone();
+        let model_name = app.rt().model_name;
         let res = tokio::task::spawn_blocking(move || {
             collect_completion(backend, req, timeout, model_name, rid)
         })
@@ -162,7 +573,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Response {
     tokio::spawn(async move {
         let _guard = app2.gpu_lock.lock().await;
         let backend = app2.backend.clone();
-        let model_name = app2.model_name.clone();
+        let model_name = app2.rt().model_name;
         let task = tokio::task::spawn_blocking(move || {
             stream_worker(backend, parsed, rid2, model_name, timeout, tx);
         });
@@ -601,25 +1012,56 @@ async fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(300.0);
+    // Saved console settings take precedence for launch parameters; CLI args
+    // are the defaults when no settings file exists yet.
+    let saved = load_settings();
+    let saved_any = !saved.model.is_empty() || saved.ctx != 0 || saved.mtp || saved.vram_mb != 6500 || !saved.model_name.is_empty();
+    let launch_model = if !saved.model.is_empty() { PathBuf::from(&saved.model) } else { args.model.clone() };
+    let launch_ctx = if saved.ctx != 0 { saved.ctx } else { args.ctx };
+    let env_mtp = std::env::var("HAOMANA_MTP")
+        .map(|v| !matches!(v.trim(), "0" | "false" | "off" | ""))
+        .unwrap_or(false);
+    let launch_mtp = if saved_any { saved.mtp } else { env_mtp && !args.no_mtp };
+    let launch_vram = if saved.vram_mb != 0 { saved.vram_mb } else { 6500 };
+    let launch_env: Vec<(String, String)> = vec![
+        ("HAOMANA_VRAM_BUDGET_MB".to_string(), launch_vram.to_string()),
+        ("HAOMANA_MTP".to_string(), if launch_mtp { "1".to_string() } else { "0".to_string() }),
+        ("HAOMANA_STATS".to_string(), "1".to_string()),
+    ];
+    let model_name = if !saved.model_name.is_empty() {
+        saved.model_name.clone()
+    } else if let Some(n) = args.model_name.clone() {
+        n
+    } else {
+        launch_model
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    };
+    let launch = EngineLaunch {
+        model: launch_model.clone(),
+        ctx: launch_ctx,
+        mtp: launch_mtp,
+        env_extra: launch_env,
+    };
     let backend: Arc<dyn Backend> = if args.backend == "oneshot" {
         Arc::new(OneShotBackend::new(
             args.exe.clone(),
-            args.model.clone(),
-            args.ctx,
-            !args.no_mtp,
+            launch_model.clone(),
+            launch_ctx,
+            launch_mtp,
         ))
     } else {
-        Arc::new(WorkerBackend::new(
-            args.exe.clone(),
-            args.model.clone(),
-            args.ctx,
-            !args.no_mtp,
-        ))
+        Arc::new(WorkerBackend::new_with_launch(args.exe.clone(), launch.clone()))
     };
-    let model_name = args
-        .model_name
-        .clone()
-        .unwrap_or_else(|| args.model.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+    println!(
+        "[server] model={} ctx={} mtp={} vram_mb={} (settings {})",
+        launch_model.display(),
+        launch_ctx,
+        launch_mtp,
+        launch_vram,
+        if saved_any { "found" } else { "none" }
+    );
 
     if args.selftest {
         let code = selftest(
@@ -642,19 +1084,47 @@ async fn main() {
         });
     }
 
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut web_dir = exe_dir.join("web");
+    if !web_dir.join("index.html").exists() {
+        let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web");
+        if dev.join("index.html").exists() {
+            web_dir = dev;
+        }
+    }
+    let _ = telemetry::host_sample();
     let app_state = Arc::new(App {
         backend: backend.clone(),
-        model_name: model_name.clone(),
-        model_path: args.model.clone(),
-        gpu_lock: tokio::sync::Mutex::new(()),
+        runtime: std::sync::Mutex::new(Runtime {
+            model_name: model_name.clone(),
+            model_path: launch_model.clone(),
+            ctx: launch_ctx,
+            mtp: launch_mtp,
+            vram_mb: launch_vram,
+        }),
+        host: args.host.clone(),
+        port: args.port,
         timeout_s,
+        gpu_lock: tokio::sync::Mutex::new(()),
+        preload: args.preload,
+        last_error: std::sync::Mutex::new(None),
+        web_dir,
     });
 
     let router = Router::new()
         .route("/health", get(health).options(preflight))
         .route("/v1/models", get(models).options(preflight))
         .route("/v1/chat/completions", post(chat).options(preflight))
-        .fallback(fallback)
+        .route("/api/telemetry", get(api_telemetry).options(preflight))
+        .route("/api/config", get(api_config_get).post(api_config_post).options(preflight))
+        .route("/api/models", get(api_models).options(preflight))
+        .route("/api/reload", post(api_reload).options(preflight))
+        .route("/api/unload", post(api_unload).options(preflight))
+        .route("/", get(static_index))
+        .fallback(static_or_404)
         .with_state(app_state);
 
     let addr = format!("{}:{}", args.host, args.port);

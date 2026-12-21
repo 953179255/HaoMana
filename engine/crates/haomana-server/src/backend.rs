@@ -122,6 +122,15 @@ pub fn fmt_code(code: Option<i32>) -> String {
     }
 }
 
+/// Launch parameters the server can change at runtime (model reload).
+#[derive(Clone, Debug)]
+pub struct EngineLaunch {
+    pub model: PathBuf,
+    pub ctx: u32,
+    pub mtp: bool,
+    pub env_extra: Vec<(String, String)>,
+}
+
 pub trait Backend: Send + Sync {
     fn name(&self) -> &'static str;
     fn warm(&self) -> Result<(), String>;
@@ -130,6 +139,22 @@ pub trait Backend: Send + Sync {
     fn stream(&self, request: Value) -> Receiver<Value>;
     fn abort(&self);
     fn shutdown(&self);
+    /// Latest engine telemetry snapshot: `{engine, active, recent, stats, logs}`.
+    fn telemetry(&self) -> Value {
+        json!({})
+    }
+    /// Restart the resident engine with new launch parameters.
+    fn reload(&self, _launch: EngineLaunch) -> Result<(), String> {
+        Err("backend does not support reload".into())
+    }
+    /// Stop the resident engine (VRAM released); the next request reloads it.
+    fn unload(&self) -> Result<(), String> {
+        Err("backend does not support unload".into())
+    }
+    /// PID of the resident engine process, if any.
+    fn engine_pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 fn engine_argv(exe: &Path, model: &Path, ctx: u32, mtp: bool, loop_mode: bool) -> Vec<String> {
@@ -391,14 +416,33 @@ struct Inner {
     error: Option<String>,
 }
 
-struct WorkerShared {
+/// Launch parameters, mutable for reload / model switch.
+struct LaunchCfg {
     exe: PathBuf,
     model: PathBuf,
     ctx: u32,
     mtp: bool,
     env_extra: Vec<(String, String)>,
+}
+
+/// Live telemetry gathered from engine worker stdout events (`_telemetry`,
+/// `_prefill`, `_tick`, `_stats`) and used by `/api/telemetry`.
+struct TelState {
+    engine: Option<Value>,
+    active: Option<Value>,
+    recent: VecDeque<Value>,
+    stats: Option<Value>,
+    logs: VecDeque<Value>,
+    req_seq: u64,
+    /// (cache_hits, cache_misses) at the start of the active request.
+    req_hit_base: Option<(u64, u64)>,
+}
+
+struct WorkerShared {
+    launch: Mutex<LaunchCfg>,
     inner: Mutex<Inner>,
     restarts: AtomicU64,
+    tel: Mutex<TelState>,
 }
 
 pub struct WorkerBackend {
@@ -407,13 +451,27 @@ pub struct WorkerBackend {
 
 impl WorkerBackend {
     pub fn new(exe: PathBuf, model: PathBuf, ctx: u32, mtp: bool) -> Self {
-        WorkerBackend {
-            shared: Arc::new(WorkerShared {
-                exe,
+        Self::new_with_launch(
+            exe,
+            EngineLaunch {
                 model,
                 ctx,
                 mtp,
                 env_extra: Vec::new(),
+            },
+        )
+    }
+
+    pub fn new_with_launch(exe: PathBuf, launch: EngineLaunch) -> Self {
+        WorkerBackend {
+            shared: Arc::new(WorkerShared {
+                launch: Mutex::new(LaunchCfg {
+                    exe,
+                    model: launch.model,
+                    ctx: launch.ctx,
+                    mtp: launch.mtp,
+                    env_extra: launch.env_extra,
+                }),
                 inner: Mutex::new(Inner {
                     proc: None,
                     stdin: None,
@@ -427,9 +485,136 @@ impl WorkerBackend {
                     error: None,
                 }),
                 restarts: AtomicU64::new(0),
+                tel: Mutex::new(TelState {
+                    engine: None,
+                    active: None,
+                    recent: VecDeque::new(),
+                    stats: None,
+                    logs: VecDeque::new(),
+                    req_seq: 0,
+                    req_hit_base: None,
+                }),
             }),
         }
     }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn tel_push_log(tel: &mut TelState, tag: &str, text: String) {
+    tel.logs.push_back(json!({"ts": now_ms(), "tag": tag, "text": text}));
+    while tel.logs.len() > 40 {
+        tel.logs.pop_front();
+    }
+}
+
+/// Apply one engine telemetry event to the shared state. Returns true when the
+/// event was consumed (internal `_` event, not forwarded to the HTTP client).
+fn tel_on_event(tel: &mut TelState, ev: &Value) -> bool {
+    let t = ev.get("type").and_then(Value::as_str).unwrap_or("");
+    match t {
+        "_telemetry" => {
+            let data = ev.get("data").cloned().unwrap_or(Value::Null);
+            // Cache hit-rate delta for the active request.
+            let hits = data.get("cache_hits").and_then(Value::as_u64);
+            let misses = data.get("cache_misses").and_then(Value::as_u64);
+            if let (Some(h), Some(m), Some(active)) = (hits, misses, tel.active.as_mut()) {
+                if let Some((bh, bm)) = tel.req_hit_base {
+                    let dh = h.saturating_sub(bh);
+                    let dm = m.saturating_sub(bm);
+                    let tot = dh + dm;
+                    active["cache_hit_rate"] = json!(if tot > 0 { dh as f64 / tot as f64 } else { 0.0 });
+                    active["cache_hits"] = json!(dh);
+                    active["cache_misses"] = json!(dm);
+                }
+            }
+            tel.engine = Some(data);
+            true
+        }
+        "_prefill" => {
+            let started = tel
+                .active
+                .as_ref()
+                .and_then(|a| a.get("started_ms").and_then(Value::as_u64))
+                .unwrap_or(now_ms());
+            let mut a = tel.active.take().unwrap_or_else(|| json!({}));
+            a["status"] = json!("generating");
+            a["started_ms"] = json!(started);
+            for k in ["prompt", "reused", "prefill_ms", "ttft_ms", "pos", "max_tokens"] {
+                if let Some(v) = ev.get(k) {
+                    a[k] = v.clone();
+                }
+            }
+            a["out"] = json!(0);
+            a["elapsed_ms"] = a.get("ttft_ms").cloned().unwrap_or(json!(0.0));
+            if !a.get("mode").map(Value::is_string).unwrap_or(false) {
+                a["mode"] = json!("plain");
+            }
+            tel.active = Some(a);
+            true
+        }
+        "_tick" => {
+            if let Some(a) = tel.active.as_mut() {
+                for k in ["out", "elapsed_ms", "mode"] {
+                    if let Some(v) = ev.get(k) {
+                        a[k] = v.clone();
+                    }
+                }
+            }
+            true
+        }
+        "_stats" => {
+            tel.stats = ev.get("data").cloned();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Finalize the active request record when the engine sends its terminator.
+fn tel_finish_request(tel: &mut TelState, finish: &str) {
+    let Some(mut a) = tel.active.take() else { return };
+    let now = now_ms();
+    a["status"] = json!(if finish == "stop" || finish == "length" { "done" } else { finish });
+    a["finish_reason"] = json!(finish);
+    a["finished_ms"] = json!(now);
+    let out = a.get("out").and_then(Value::as_u64).unwrap_or(0);
+    let elapsed = a.get("elapsed_ms").and_then(Value::as_f64).unwrap_or(0.0);
+    let ttft = a.get("ttft_ms").and_then(Value::as_f64).unwrap_or(0.0);
+    let dec_ms = (elapsed - ttft).max(0.0);
+    let tok_s = if out > 0 && dec_ms > 0.0 { out as f64 / (dec_ms / 1000.0) } else { 0.0 };
+    a["decode_ms"] = json!(dec_ms);
+    a["tok_s"] = json!(tok_s);
+    if let Some(st) = tel.stats.clone() {
+        a["token_ms"] = st.get("token_ms").cloned().unwrap_or(json!(0.0));
+        a["miss_mb_per_tok"] = st.get("miss_mb_per_tok").cloned().unwrap_or(json!(0.0));
+        if tok_s <= 0.0 {
+            a["tok_s"] = st.get("tok_s").cloned().unwrap_or(json!(0.0));
+        }
+    }
+    let prompt = a.get("prompt").and_then(Value::as_u64).unwrap_or(0);
+    let reused = a.get("reused").and_then(Value::as_u64).unwrap_or(0);
+    let hit = a.get("cache_hit_rate").and_then(Value::as_f64).unwrap_or(0.0);
+    tel_push_log(
+        tel,
+        "request",
+        format!(
+            "prompt {prompt} (reused {reused}) · out {out} · {:.1} tok/s · {:.2}s · hit {:.1}% · {finish}",
+            tok_s,
+            elapsed / 1000.0,
+            hit * 100.0
+        ),
+    );
+    tel.recent.push_front(a);
+    while tel.recent.len() > 32 {
+        tel.recent.pop_back();
+    }
+    tel.req_hit_base = None;
 }
 
 impl WorkerShared {
@@ -439,14 +624,10 @@ impl WorkerShared {
             return Ok(());
         }
         inner.ready = false;
-        let mut child = spawn_engine(
-            &self.exe,
-            &self.model,
-            self.ctx,
-            self.mtp,
-            true,
-            &self.env_extra,
-        )
+        let mut child = {
+            let l = self.launch.lock().unwrap();
+            spawn_engine(&l.exe, &l.model, l.ctx, l.mtp, true, &l.env_extra)
+        }
         .map_err(|e| format!("cannot start engine: {e}"))?;
         let pid = child.id();
         let gen = inner.restarts + 1;
@@ -513,10 +694,16 @@ impl WorkerShared {
             let Ok(ev) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if ev.get("type").and_then(Value::as_str) == Some("_ready") {
+            let t = ev.get("type").and_then(Value::as_str).unwrap_or("");
+            if t == "_ready" {
                 let mut inner = self.inner.lock().unwrap();
                 if inner.gen == gen {
                     inner.ready = true;
+                }
+                drop(inner);
+                {
+                    let mut tel = self.tel.lock().unwrap();
+                    tel_push_log(&mut tel, "engine", format!("engine ready (gen {gen})"));
                 }
                 continue;
             }
@@ -524,16 +711,42 @@ impl WorkerShared {
             if inner.gen != gen {
                 continue;
             }
+            if t.starts_with('_') && t != "_error" && t != "_end" {
+                if let Ok(mut tel) = self.tel.lock() {
+                    let consumed = tel_on_event(&mut tel, &ev);
+                    if consumed {
+                        continue;
+                    }
+                }
+            }
             // Events belong to whichever request is at the head of the FIFO.
             // A request keeps its place until its terminator arrives, even if
             // its client walked away.
             if let Some((_, tx)) = inner.pending.front() {
                 let tx = tx.clone();
                 let _ = tx.send(ev.clone());
-                let t = ev.get("type").and_then(Value::as_str).unwrap_or("");
                 if matches!(t, "final" | "aborted" | "error") {
                     inner.pending.pop_front();
                     let _ = tx.send(json!({"type": "_end"}));
+                    drop(inner);
+                    let status = if t == "final" {
+                        match ev.get("finish_reason").and_then(Value::as_str).unwrap_or("stop") {
+                            "stop" | "length" => "done",
+                            other => other,
+                        }
+                    } else if t == "aborted" {
+                        "cancelled"
+                    } else {
+                        "error"
+                    };
+                    if let Ok(mut tel) = self.tel.lock() {
+                        tel_finish_request(&mut tel, status);
+                    }
+                }
+            } else if matches!(t, "final" | "aborted") {
+                drop(inner);
+                if let Ok(mut tel) = self.tel.lock() {
+                    tel_finish_request(&mut tel, if t == "final" { "done" } else { "cancelled" });
                 }
             }
         }
@@ -583,7 +796,47 @@ impl WorkerShared {
             let _ = tx.send(json!({"type": "_error", "error": reason}));
             let _ = tx.send(json!({"type": "_end"}));
         }
+        if let Ok(mut tel) = self.tel.lock() {
+            tel_push_log(&mut tel, "engine", format!("engine stopped: {reason}"));
+            if tel.active.is_some() {
+                tel_finish_request(&mut tel, "error");
+            }
+        }
         kill_tree(pid);
+    }
+
+    /// Kill the resident engine, fail pending requests, keep the backend
+    /// usable (the next `warm()` spawns a fresh process). Returns after the
+    /// old process tree has been terminated.
+    fn stop_engine(self: &Arc<Self>, reason: &str) -> Result<(), String> {
+        let (pid, leftover): (Option<u32>, Vec<Sender<Value>>) = {
+            let mut inner = self.inner.lock().unwrap();
+            let pid = inner.proc.as_ref().map(|p| p.id());
+            if inner.gen != 0 {
+                inner.dead_gen = Some(inner.gen);
+            }
+            inner.proc = None;
+            inner.stdin = None;
+            inner.alive = false;
+            inner.ready = false;
+            inner.error = None;
+            (pid, inner.pending.drain(..).map(|(_, tx)| tx).collect())
+        };
+        if let Some(pid) = pid {
+            kill_tree(pid);
+        }
+        for tx in leftover {
+            let _ = tx.send(json!({"type": "_error", "error": reason}));
+            let _ = tx.send(json!({"type": "_end"}));
+        }
+        if let Ok(mut tel) = self.tel.lock() {
+            tel_push_log(&mut tel, "engine", reason.to_string());
+            if tel.active.is_some() {
+                tel_finish_request(&mut tel, "cancelled");
+            }
+            tel.engine = None;
+        }
+        Ok(())
     }
 
 }
@@ -623,6 +876,30 @@ impl Backend for WorkerBackend {
         }
         let payload = serde_json::to_string(&request).unwrap_or_default();
         let mut inner = self.shared.inner.lock().unwrap();
+        {
+            let mut tel = self.shared.tel.lock().unwrap();
+            if tel.active.is_none() {
+                tel.req_seq += 1;
+                let base = tel.engine.as_ref().and_then(|e| {
+                    Some((
+                        e.get("cache_hits").and_then(Value::as_u64)?,
+                        e.get("cache_misses").and_then(Value::as_u64)?,
+                    ))
+                });
+                tel.req_hit_base = base;
+                let queue = inner.pending.len();
+                tel.active = Some(json!({
+                    "id": tel.req_seq,
+                    "status": "prefill",
+                    "started_ms": now_ms(),
+                    "queued": queue,
+                    "out": 0,
+                    "elapsed_ms": 0.0,
+                    "prompt": 0,
+                    "reused": 0,
+                }));
+            }
+        }
         let req_id = inner.next_req;
         inner.next_req += 1;
         inner.pending.push_back((req_id, tx.clone()));
@@ -656,6 +933,37 @@ impl Backend for WorkerBackend {
         if let Some(p) = inner.proc.as_ref() {
             kill_tree(p.id());
         }
+    }
+
+    fn telemetry(&self) -> Value {
+        let tel = self.shared.tel.lock().unwrap();
+        json!({
+            "engine": tel.engine,
+            "active": tel.active,
+            "recent": tel.recent.iter().cloned().collect::<Vec<_>>(),
+            "stats": tel.stats,
+            "logs": tel.logs.iter().cloned().collect::<Vec<_>>(),
+        })
+    }
+
+    fn reload(&self, launch: EngineLaunch) -> Result<(), String> {
+        {
+            let mut l = self.shared.launch.lock().unwrap();
+            l.model = launch.model;
+            l.ctx = launch.ctx;
+            l.mtp = launch.mtp;
+            l.env_extra = launch.env_extra;
+        }
+        self.shared.stop_engine("reload requested")?;
+        self.shared.warm()
+    }
+
+    fn unload(&self) -> Result<(), String> {
+        self.shared.stop_engine("model unloaded")
+    }
+
+    fn engine_pid(&self) -> Option<u32> {
+        self.shared.inner.lock().unwrap().proc.as_ref().map(|p| p.id())
     }
 }
 

@@ -292,6 +292,61 @@ impl Backend {
             Backend::Gpu(g) => g.stats_take(),
         }
     }
+    /// Real expert-residency + cache telemetry payload (web UI). Only the GPU
+    /// backend has an expert cache; the CPU path returns None.
+    fn telemetry(&self) -> Option<Value> {
+        match self {
+            Backend::Cpu(_) => None,
+            #[cfg(windows)]
+            Backend::Gpu(g) => {
+                let (n_layer, n_expert, hidden, cache_slots, pool_start, ctx_capacity, mtp_enabled) =
+                    g.telemetry_meta();
+                let (hits, misses) = g.cache_stats();
+                // 256-bit per-layer mask split into 8 x u32 (JSON-safe for JS).
+                let residency: Vec<[u32; 8]> = g
+                    .expert_residency()
+                    .iter()
+                    .map(|w| {
+                        [
+                            w[0] as u32, (w[0] >> 32) as u32,
+                            w[1] as u32, (w[1] >> 32) as u32,
+                            w[2] as u32, (w[2] >> 32) as u32,
+                            w[3] as u32, (w[3] >> 32) as u32,
+                        ]
+                    })
+                    .collect();
+                let (dense_bytes, slot_bytes, pool_end) = g.mem_info();
+                let (vram_total, vram_proc_budget, vram_used) =
+                    haomana_engine::vram::query_dxgi_video_memory_full()
+                        .map(|(t, b, u)| (t, b, u))
+                        .unwrap_or((0, 0, 0));
+                Some(serde_json::json!({
+                    "vram_total_bytes": vram_total,
+                    "vram_proc_budget_bytes": vram_proc_budget,
+                    "vram_used_bytes": vram_used,
+                    "n_layer": n_layer,
+                    "n_expert": n_expert,
+                    "hidden": hidden,
+                    "cache_slots": cache_slots,
+                    "pool_start": pool_start,
+                    "pool_end": pool_end,
+                    "dense_bytes": dense_bytes,
+                    "slot_bytes": slot_bytes,
+                    "ctx_capacity": ctx_capacity,
+                    "mtp_enabled": mtp_enabled,
+                    "cache_hits": hits,
+                    "cache_misses": misses,
+                    "vram_budget_bytes": g.vram_budget_bytes(),
+                    "residency": residency,
+                }))
+            }
+        }
+    }
+    fn emit_telemetry(&self) {
+        if let Some(t) = self.telemetry() {
+            emit(serde_json::json!({"type": "_telemetry", "data": t}));
+        }
+    }
     fn is_eos(&self, id: u32) -> bool {
         match self {
             Backend::Cpu(m) => {
@@ -327,6 +382,7 @@ impl Engine {
         let prompt = render_chat(&msgs, thinking);
         let ids: Vec<i32> = self.backend.tokenize(&prompt).into_iter().map(|v| v as i32).collect();
         let t0 = Instant::now();
+        let req_start = Instant::now();
 
         // Prefix reuse: if the new prompt extends the cached token history exactly,
         // resume from the stored state and only forward the suffix.
@@ -366,6 +422,15 @@ impl Engine {
                     t0.elapsed().as_secs_f32(),
                     sess.pos
                 );
+                emit(serde_json::json!({
+                    "type": "_prefill",
+                    "prompt": ids.len(),
+                    "reused": reuse,
+                    "prefill_ms": t0.elapsed().as_secs_f64() * 1e3,
+                    "ttft_ms": req_start.elapsed().as_secs_f64() * 1e3,
+                    "pos": sess.pos,
+                    "max_tokens": max_tokens,
+                }));
             }
         }
         let mut rng = Rng(0x1234567);
@@ -403,6 +468,15 @@ impl Engine {
                     }
                     produced.push(id);
                     emit_delta_bytes(&self.backend, &produced, &mut emitted);
+                    emit(serde_json::json!({
+                        "type": "_tick",
+                        "out": produced.len(),
+                        "elapsed_ms": req_start.elapsed().as_secs_f64() * 1e3,
+                        "mode": "mtp",
+                    }));
+                    if produced.len() % 16 == 0 {
+                        self.backend.emit_telemetry();
+                    }
                     if produced.len() >= max_tokens {
                         finish = "length";
                         break 'spec;
@@ -427,6 +501,15 @@ impl Engine {
                 }
                 produced.push(id);
                 emit_delta_bytes(&self.backend, &produced, &mut emitted);
+                emit(serde_json::json!({
+                    "type": "_tick",
+                    "out": produced.len(),
+                    "elapsed_ms": req_start.elapsed().as_secs_f64() * 1e3,
+                    "mode": "plain",
+                }));
+                if produced.len() % 16 == 0 {
+                    self.backend.emit_telemetry();
+                }
                 if step + 1 == max_tokens {
                     finish = "length";
                     break;
@@ -460,6 +543,13 @@ impl Engine {
             produced.len(),
             t0.elapsed().as_secs_f32()
         );
+        if let Some(line) = self.backend.stats_report() {
+            eprintln!("[gpu-stats] {line}");
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                emit(serde_json::json!({"type": "_stats", "data": v}));
+            }
+        }
+        self.backend.emit_telemetry();
         emit(serde_json::json!({"type": "final", "finish_reason": finish}));
     }
 }
@@ -588,6 +678,7 @@ fn main() {
     let abort_epoch = Arc::new(AtomicU64::new(0));
     if loop_mode || jsonl {
         emit(serde_json::json!({"type": "_ready"}));
+        backend.emit_telemetry();
         let engine = Arc::new(Engine { backend, abort_epoch: abort_epoch.clone(), sess: RefCell::new(None) });
         let (tx, rx) = mpsc::channel::<Value>();
         let ae = abort_epoch.clone();
@@ -611,9 +702,7 @@ fn main() {
         });
         for req in rx {
             engine.handle(&req);
-            if let Some(line) = engine.backend.stats_report() {
-                eprintln!("[gpu-stats] {line}");
-            }
+            engine.backend.emit_telemetry();
         }
     } else {
         let mut buf = String::new();

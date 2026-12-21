@@ -11,6 +11,13 @@
 /// of the first Intel adapter, or `None` when DXGI is unavailable.
 #[cfg(windows)]
 pub fn query_dxgi_video_memory() -> Option<(u64, u64)> {
+    query_dxgi_video_memory_full().map(|(_, b, u)| (b, u))
+}
+
+/// Returns `(dedicated_bytes, budget_bytes, current_usage_bytes)` for the
+/// local (VRAM) segment of the first Intel adapter.
+#[cfg(windows)]
+pub fn query_dxgi_video_memory_full() -> Option<(u64, u64, u64)> {
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -97,6 +104,7 @@ pub fn query_dxgi_video_memory() -> Option<(u64, u64)> {
         let enum_adapters1: FnEnumAdapters1 = vtable_fn(factory, 12);
 
         let mut chosen: *mut c_void = std::ptr::null_mut();
+        let mut dedicated: u64 = 0;
         for idx in 0..16u32 {
             let mut adapter: *mut c_void = std::ptr::null_mut();
             if enum_adapters1(factory, idx, &mut adapter) < 0 || adapter.is_null() {
@@ -110,6 +118,7 @@ pub fn query_dxgi_video_memory() -> Option<(u64, u64)> {
             }
             if ok && desc.vendor_id == 0x8086 {
                 chosen = adapter;
+                dedicated = desc.dedicated_video_memory as u64;
                 break;
             }
             release(adapter);
@@ -134,7 +143,7 @@ pub fn query_dxgi_video_memory() -> Option<(u64, u64)> {
                     eprintln!("[dxgi] QueryVideoMemoryInfo hr=0x{hr_q:08x} budget={}MiB usage={}MiB", info.budget / 1048576, info.current_usage / 1048576);
                 }
                 if hr_q >= 0 && info.budget > 0 {
-                    result = Some((info.budget, info.current_usage));
+                    result = Some((dedicated, info.budget, info.current_usage));
                 }
                 release(adapter3);
             }
@@ -147,6 +156,11 @@ pub fn query_dxgi_video_memory() -> Option<(u64, u64)> {
 
 #[cfg(not(windows))]
 pub fn query_dxgi_video_memory() -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn query_dxgi_video_memory_full() -> Option<(u64, u64, u64)> {
     None
 }
 
