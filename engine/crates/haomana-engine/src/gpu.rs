@@ -5117,28 +5117,80 @@ impl GpuModel {
         if width_cap >= n_kv {
             // Every cell is attended: contiguous ids, no host round trip.
             if self.kv_quant == 3 {
-                let args = [
-                    KernelArg::Ptr(ws.qsa_attn),
-                    KernelArg::Ptr(ws.qsa_logits),
-                    KernelArg::Ptr(ws.qsa_qn),
-                    KernelArg::Ptr(ws.qsa_qfull),
-                    KernelArg::Ptr(qd.k_q),
-                    KernelArg::Ptr(qd.k_s),
-                    KernelArg::Ptr(qd.v_q),
-                    KernelArg::Ptr(qd.v_s),
-                    KernelArg::Ptr(ws.qsa_ids),
-                    KernelArg::U32(0),
-                    KernelArg::U32(n_kv as u32),
-                    KernelArg::U32(n_kv as u32),
-                    KernelArg::U32(nkv as u32),
-                    KernelArg::U32(hd as u32),
-                    KernelArg::U32(group as u32),
-                    KernelArg::U32(lstride),
-                    KernelArg::F32(scale),
-                ];
-                self.be
-                    .launch_wg("hm_qsa_attn_v2_rk4", &args, [nh as u32, 1, 1], 256)
-                    .map_err(|e| format!("hm_qsa_attn_v2_rk4 (all): {e}"))?;
+                let dec_split = !old_attn
+                    && !matches!(
+                        std::env::var("HAOMANA_QSA_DEC_SPLIT").as_deref(),
+                        Ok("0") | Ok("false")
+                    );
+                if dec_split && n_kv > 64 {
+                    let ns_min = n_kv.div_ceil(288).max(1);
+                    let nsplits = (n_kv.div_ceil(256)).clamp(ns_min, QSA_DEC_MAXSPLIT);
+                    let pstride = hd + 4;
+                    self.be
+                        .launch_wg(
+                            "hm_qsa_attn_dec_rk4",
+                            &[
+                                KernelArg::Ptr(self.qsa_dec_part),
+                                KernelArg::Ptr(ws.qsa_ids),
+                                KernelArg::Ptr(ws.qsa_qn),
+                                KernelArg::Ptr(qd.k_q),
+                                KernelArg::Ptr(qd.k_s),
+                                KernelArg::Ptr(qd.v_q),
+                                KernelArg::Ptr(qd.v_s),
+                                KernelArg::U32(pos as u32),
+                                KernelArg::U32(nkv as u32),
+                                KernelArg::U32(hd as u32),
+                                KernelArg::U32(group as u32),
+                                KernelArg::U32(n_kv as u32),
+                                KernelArg::U32(nsplits as u32),
+                                KernelArg::F32(scale),
+                                KernelArg::U32(pstride as u32),
+                                KernelArg::U32(0),
+                            ],
+                            [nh as u32, nsplits as u32, 1],
+                            256,
+                        )
+                        .map_err(|e| format!("hm_qsa_attn_dec_rk4 (all): {e}"))?;
+                    self.bar()?;
+                    self.be
+                        .launch_wg(
+                            "hm_qsa_attn_dec_merge",
+                            &[
+                                KernelArg::Ptr(ws.qsa_attn),
+                                KernelArg::Ptr(self.qsa_dec_part),
+                                KernelArg::Ptr(ws.qsa_qfull),
+                                KernelArg::U32(hd as u32),
+                                KernelArg::U32(nsplits as u32),
+                                KernelArg::U32(pstride as u32),
+                            ],
+                            [nh as u32, 1, 1],
+                            256,
+                        )
+                        .map_err(|e| format!("hm_qsa_attn_dec_merge (all rk4): {e}"))?;
+                } else {
+                    let args = [
+                        KernelArg::Ptr(ws.qsa_attn),
+                        KernelArg::Ptr(ws.qsa_logits),
+                        KernelArg::Ptr(ws.qsa_qn),
+                        KernelArg::Ptr(ws.qsa_qfull),
+                        KernelArg::Ptr(qd.k_q),
+                        KernelArg::Ptr(qd.k_s),
+                        KernelArg::Ptr(qd.v_q),
+                        KernelArg::Ptr(qd.v_s),
+                        KernelArg::Ptr(ws.qsa_ids),
+                        KernelArg::U32(0),
+                        KernelArg::U32(n_kv as u32),
+                        KernelArg::U32(n_kv as u32),
+                        KernelArg::U32(nkv as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(group as u32),
+                        KernelArg::U32(lstride),
+                        KernelArg::F32(scale),
+                    ];
+                    self.be
+                        .launch_wg("hm_qsa_attn_v2_rk4", &args, [nh as u32, 1, 1], 256)
+                        .map_err(|e| format!("hm_qsa_attn_v2_rk4 (all): {e}"))?;
+                }
             } else if self.kv_quant != 0 {
                 let args = [
                     KernelArg::Ptr(ws.qsa_attn),
@@ -5297,28 +5349,80 @@ impl GpuModel {
                 .map_err(|e| format!("upload qsa ids: {e}"))?;
             self.bar()?;
             if self.kv_quant == 3 {
-                let args = [
-                    KernelArg::Ptr(ws.qsa_attn),
-                    KernelArg::Ptr(ws.qsa_logits),
-                    KernelArg::Ptr(ws.qsa_qn),
-                    KernelArg::Ptr(ws.qsa_qfull),
-                    KernelArg::Ptr(qd.k_q),
-                    KernelArg::Ptr(qd.k_s),
-                    KernelArg::Ptr(qd.v_q),
-                    KernelArg::Ptr(qd.v_s),
-                    KernelArg::Ptr(ws.qsa_ids),
-                    KernelArg::U32(1),
-                    KernelArg::U32(n_kv as u32),
-                    KernelArg::U32(width as u32),
-                    KernelArg::U32(nkv as u32),
-                    KernelArg::U32(hd as u32),
-                    KernelArg::U32(group as u32),
-                    KernelArg::U32(lstride),
-                    KernelArg::F32(scale),
-                ];
-                self.be
-                    .launch_wg("hm_qsa_attn_v2_rk4", &args, [nh as u32, 1, 1], 256)
-                    .map_err(|e| format!("hm_qsa_attn_v2_rk4 (selected): {e}"))?;
+                let dec_split = !old_attn
+                    && !matches!(
+                        std::env::var("HAOMANA_QSA_DEC_SPLIT").as_deref(),
+                        Ok("0") | Ok("false")
+                    );
+                if dec_split && width > 64 {
+                    let ns_min = width.div_ceil(288).max(1);
+                    let nsplits = (width.div_ceil(256)).clamp(ns_min, QSA_DEC_MAXSPLIT);
+                    let pstride = hd + 4;
+                    self.be
+                        .launch_wg(
+                            "hm_qsa_attn_dec_rk4",
+                            &[
+                                KernelArg::Ptr(self.qsa_dec_part),
+                                KernelArg::Ptr(ws.qsa_ids),
+                                KernelArg::Ptr(ws.qsa_qn),
+                                KernelArg::Ptr(qd.k_q),
+                                KernelArg::Ptr(qd.k_s),
+                                KernelArg::Ptr(qd.v_q),
+                                KernelArg::Ptr(qd.v_s),
+                                KernelArg::U32(pos as u32),
+                                KernelArg::U32(nkv as u32),
+                                KernelArg::U32(hd as u32),
+                                KernelArg::U32(group as u32),
+                                KernelArg::U32(width as u32),
+                                KernelArg::U32(nsplits as u32),
+                                KernelArg::F32(scale),
+                                KernelArg::U32(pstride as u32),
+                                KernelArg::U32(1),
+                            ],
+                            [nh as u32, nsplits as u32, 1],
+                            256,
+                        )
+                        .map_err(|e| format!("hm_qsa_attn_dec_rk4 (selected): {e}"))?;
+                    self.bar()?;
+                    self.be
+                        .launch_wg(
+                            "hm_qsa_attn_dec_merge",
+                            &[
+                                KernelArg::Ptr(ws.qsa_attn),
+                                KernelArg::Ptr(self.qsa_dec_part),
+                                KernelArg::Ptr(ws.qsa_qfull),
+                                KernelArg::U32(hd as u32),
+                                KernelArg::U32(nsplits as u32),
+                                KernelArg::U32(pstride as u32),
+                            ],
+                            [nh as u32, 1, 1],
+                            256,
+                        )
+                        .map_err(|e| format!("hm_qsa_attn_dec_merge (sel rk4): {e}"))?;
+                } else {
+                    let args = [
+                        KernelArg::Ptr(ws.qsa_attn),
+                        KernelArg::Ptr(ws.qsa_logits),
+                        KernelArg::Ptr(ws.qsa_qn),
+                        KernelArg::Ptr(ws.qsa_qfull),
+                        KernelArg::Ptr(qd.k_q),
+                        KernelArg::Ptr(qd.k_s),
+                        KernelArg::Ptr(qd.v_q),
+                        KernelArg::Ptr(qd.v_s),
+                        KernelArg::Ptr(ws.qsa_ids),
+                        KernelArg::U32(1),
+                        KernelArg::U32(n_kv as u32),
+                        KernelArg::U32(width as u32),
+                        KernelArg::U32(nkv as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(group as u32),
+                        KernelArg::U32(lstride),
+                        KernelArg::F32(scale),
+                    ];
+                    self.be
+                        .launch_wg("hm_qsa_attn_v2_rk4", &args, [nh as u32, 1, 1], 256)
+                        .map_err(|e| format!("hm_qsa_attn_v2_rk4 (selected): {e}"))?;
+                }
             } else if self.kv_quant != 0 {
                 let args = [
                     KernelArg::Ptr(ws.qsa_attn),
@@ -10970,39 +11074,111 @@ impl GpuModel {
         let width_cap = self.qsa_width_cap;
         let qn0 = self.ws_field0(o.qsa_qn);
         let jobs = (nkv + nh + ikh + 1) as u32;
-        self.be
-            .launch_wg(
-                "hm_qsa_norm_rope_mt",
-                &[
-                    KernelArg::Ptr(qd.k_cache),
-                    KernelArg::Ptr(qd.k_norm),
-                    KernelArg::Ptr(qn0),
-                    KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
-                    KernelArg::Ptr(qd.q_norm),
-                    KernelArg::Ptr(self.ws_field0(o.qsa_iq)),
-                    KernelArg::Ptr(qd.iq_norm),
-                    KernelArg::Ptr(qd.dead),
-                    KernelArg::Ptr(self.ws_field0(o.qsa_ikf)),
-                    KernelArg::Ptr(qd.ik_norm),
-                    KernelArg::Ptr(self.rope_inv),
-                    KernelArg::U32(nkv as u32),
-                    KernelArg::U32(nh as u32),
-                    KernelArg::U32(ikh as u32),
-                    KernelArg::U32(hd as u32),
-                    KernelArg::U32(idim as u32),
-                    KernelArg::U32(cfg.n_rot as u32),
-                    KernelArg::U32(pos0 as u32),
-                    KernelArg::F32(cfg.rms_eps),
-                    KernelArg::Ptr(qd.pooled),
-                    KernelArg::Ptr(qd.raw_cache),
-                    KernelArg::U32(rblock as u32),
-                    KernelArg::U32(stride as u32),
-                ],
-                [jobs, m as u32, 1],
-                64,
-            )
-            .map_err(|e| format!("hm_qsa_norm_rope_mt: {e}"))?;
-        self.bar()?;
+        if self.kv_quant == 3 {
+            self.be
+                .launch_wg(
+                    "hm_qsa_norm_rope_mt_q",
+                    &[
+                        KernelArg::Ptr(self.ws_field0(o.qsa_kf)),
+                        KernelArg::Ptr(qd.k_norm),
+                        KernelArg::Ptr(qn0),
+                        KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
+                        KernelArg::Ptr(qd.q_norm),
+                        KernelArg::Ptr(self.ws_field0(o.qsa_iq)),
+                        KernelArg::Ptr(qd.iq_norm),
+                        KernelArg::Ptr(qd.dead),
+                        KernelArg::Ptr(self.ws_field0(o.qsa_ikf)),
+                        KernelArg::Ptr(qd.ik_norm),
+                        KernelArg::Ptr(self.rope_inv),
+                        KernelArg::U32(nkv as u32),
+                        KernelArg::U32(nh as u32),
+                        KernelArg::U32(ikh as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(idim as u32),
+                        KernelArg::U32(cfg.n_rot as u32),
+                        KernelArg::U32(pos0 as u32),
+                        KernelArg::F32(cfg.rms_eps),
+                        KernelArg::Ptr(qd.pooled),
+                        KernelArg::Ptr(qd.raw_cache),
+                        KernelArg::U32(rblock as u32),
+                        KernelArg::U32(stride as u32),
+                    ],
+                    [jobs, m as u32, 1],
+                    64,
+                )
+                .map_err(|e| format!("hm_qsa_norm_rope_mt_q: {e}"))?;
+            self.bar()?;
+            self.be
+                .launch_wg(
+                    "hm_qsa_kv_quant_rk4_mt",
+                    &[
+                        KernelArg::Ptr(self.ws_field0(o.qsa_kf)),
+                        KernelArg::Ptr(self.ws_field0(o.qsa_vf)),
+                        KernelArg::Ptr(qd.k_q),
+                        KernelArg::Ptr(qd.k_s),
+                        KernelArg::Ptr(qd.v_q),
+                        KernelArg::Ptr(qd.v_s),
+                        KernelArg::U32(nkv as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(pos0 as u32),
+                        KernelArg::U32(stride as u32),
+                        KernelArg::U32(stride as u32),
+                    ],
+                    [nkv as u32, m as u32, 1],
+                    256,
+                )
+                .map_err(|e| format!("hm_qsa_kv_quant_rk4_mt: {e}"))?;
+            self.be
+                .launch_wg(
+                    "hm_qsa_q_rot_rk4_mt",
+                    &[
+                        KernelArg::Ptr(qn0),
+                        KernelArg::Ptr(qn0),
+                        KernelArg::U32(nh as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(stride as u32),
+                    ],
+                    [nh as u32, m as u32, 1],
+                    256,
+                )
+                .map_err(|e| format!("hm_qsa_q_rot_rk4_mt: {e}"))?;
+            self.bar()?;
+        } else {
+            self.be
+                .launch_wg(
+                    "hm_qsa_norm_rope_mt",
+                    &[
+                        KernelArg::Ptr(qd.k_cache),
+                        KernelArg::Ptr(qd.k_norm),
+                        KernelArg::Ptr(qn0),
+                        KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
+                        KernelArg::Ptr(qd.q_norm),
+                        KernelArg::Ptr(self.ws_field0(o.qsa_iq)),
+                        KernelArg::Ptr(qd.iq_norm),
+                        KernelArg::Ptr(qd.dead),
+                        KernelArg::Ptr(self.ws_field0(o.qsa_ikf)),
+                        KernelArg::Ptr(qd.ik_norm),
+                        KernelArg::Ptr(self.rope_inv),
+                        KernelArg::U32(nkv as u32),
+                        KernelArg::U32(nh as u32),
+                        KernelArg::U32(ikh as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(idim as u32),
+                        KernelArg::U32(cfg.n_rot as u32),
+                        KernelArg::U32(pos0 as u32),
+                        KernelArg::F32(cfg.rms_eps),
+                        KernelArg::Ptr(qd.pooled),
+                        KernelArg::Ptr(qd.raw_cache),
+                        KernelArg::U32(rblock as u32),
+                        KernelArg::U32(stride as u32),
+                    ],
+                    [jobs, m as u32, 1],
+                    64,
+                )
+                .map_err(|e| format!("hm_qsa_norm_rope_mt: {e}"))?;
+            self.bar()?;
+        }
         let nb_max = (pos0 + m) / rblock;
         let row = self.qsa_score_row;
         let strips = ((nb_max + 1).div_ceil(64 * 4)) as u32;
@@ -11073,8 +11249,9 @@ impl GpuModel {
         // attention parallelises the selected cells over nsplits work-groups
         // per (head, token), so the cold KV rows are read by many work-groups
         // at once instead of one group serialising behind its barriers.
+        let kv_batch = self.kv_quant == 0 || self.kv_quant == 3;
         let split_mt = m <= 4
-            && self.kv_quant == 0
+            && kv_batch
             && !matches!(
                 std::env::var("HAOMANA_QSA_DEC_SPLIT").as_deref(),
                 Ok("0") | Ok("false")
@@ -11100,34 +11277,62 @@ impl GpuModel {
             }
             for b in 0..m {
                 let grp8 = group == 8 && hd % 128 == 0 && self.qsa_dec_grp8();
-                let (dec_name, grid) = if grp8 {
-                    ("hm_qsa_attn_dec_grp8", [nkv as u32, nsplits as u32, 1])
+                if self.kv_quant == 0 {
+                    let (dec_name, grid) = if grp8 {
+                        ("hm_qsa_attn_dec_grp8", [nkv as u32, nsplits as u32, 1])
+                    } else {
+                        ("hm_qsa_attn_dec", [nh as u32, nsplits as u32, 1])
+                    };
+                    self.be
+                        .launch_wg(
+                            dec_name,
+                            &[
+                                KernelArg::Ptr(parts[b]),
+                                KernelArg::Ptr(self.qsa_ids_mt + (b * width_cap) as u64 * 4),
+                                KernelArg::Ptr(qn0 + (b * stride) as u64 * 4),
+                                KernelArg::Ptr(qd.k_cache),
+                                KernelArg::Ptr(qd.v_cache),
+                                KernelArg::U32((pos0 + b) as u32),
+                                KernelArg::U32(nkv as u32),
+                                KernelArg::U32(hd as u32),
+                                KernelArg::U32(group as u32),
+                                KernelArg::U32(width_cap as u32),
+                                KernelArg::U32(nsplits as u32),
+                                KernelArg::F32(scale),
+                                KernelArg::U32(pstride as u32),
+                                KernelArg::U32(1),
+                            ],
+                            grid,
+                            256,
+                        )
+                        .map_err(|e| format!("hm_qsa_attn_dec (mt): {e}"))?;
                 } else {
-                    ("hm_qsa_attn_dec", [nh as u32, nsplits as u32, 1])
-                };
-                self.be
-                    .launch_wg(
-                        dec_name,
-                        &[
-                            KernelArg::Ptr(parts[b]),
-                            KernelArg::Ptr(self.qsa_ids_mt + (b * width_cap) as u64 * 4),
-                            KernelArg::Ptr(qn0 + (b * stride) as u64 * 4),
-                            KernelArg::Ptr(qd.k_cache),
-                            KernelArg::Ptr(qd.v_cache),
-                            KernelArg::U32((pos0 + b) as u32),
-                            KernelArg::U32(nkv as u32),
-                            KernelArg::U32(hd as u32),
-                            KernelArg::U32(group as u32),
-                            KernelArg::U32(width_cap as u32),
-                            KernelArg::U32(nsplits as u32),
-                            KernelArg::F32(scale),
-                            KernelArg::U32(pstride as u32),
-                            KernelArg::U32(1),
-                        ],
-                        grid,
-                        256,
-                    )
-                    .map_err(|e| format!("hm_qsa_attn_dec (mt): {e}"))?;
+                    self.be
+                        .launch_wg(
+                            "hm_qsa_attn_dec_rk4",
+                            &[
+                                KernelArg::Ptr(parts[b]),
+                                KernelArg::Ptr(self.qsa_ids_mt + (b * width_cap) as u64 * 4),
+                                KernelArg::Ptr(qn0 + (b * stride) as u64 * 4),
+                                KernelArg::Ptr(qd.k_q),
+                                KernelArg::Ptr(qd.k_s),
+                                KernelArg::Ptr(qd.v_q),
+                                KernelArg::Ptr(qd.v_s),
+                                KernelArg::U32((pos0 + b) as u32),
+                                KernelArg::U32(nkv as u32),
+                                KernelArg::U32(hd as u32),
+                                KernelArg::U32(group as u32),
+                                KernelArg::U32(width_cap as u32),
+                                KernelArg::U32(nsplits as u32),
+                                KernelArg::F32(scale),
+                                KernelArg::U32(pstride as u32),
+                                KernelArg::U32(1),
+                            ],
+                            [nh as u32, nsplits as u32, 1],
+                            256,
+                        )
+                        .map_err(|e| format!("hm_qsa_attn_dec_rk4 (mt): {e}"))?;
+                }
                 self.bar()?;
                 self.be
                     .launch_wg(
@@ -11154,6 +11359,40 @@ impl GpuModel {
         // kernel, while n_sel <= 1088) is the default; HAOMANA_QSA_ATTN_GRP=4
         // takes 4 heads per pass-free work-group (bit-identical output) and
         // =0 one work-group per query head.
+        if self.kv_quant == 3 {
+            let grp8 = group == 8 && hd % 128 == 0;
+            let (kname, gx) = if grp8 {
+                ("hm_qsa_attn_v2_rk4_sel_grp8b", nkv)
+            } else {
+                ("hm_qsa_attn_v2_rk4_sel_mt", nh)
+            };
+            self.be
+                .launch_wg(
+                    kname,
+                    &[
+                        KernelArg::Ptr(self.ws_field0(o.qsa_attn)),
+                        KernelArg::Ptr(self.qsa_ids_mt),
+                        KernelArg::Ptr(qn0),
+                        KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
+                        KernelArg::Ptr(qd.k_q),
+                        KernelArg::Ptr(qd.k_s),
+                        KernelArg::Ptr(qd.v_q),
+                        KernelArg::Ptr(qd.v_s),
+                        KernelArg::U32(pos0 as u32),
+                        KernelArg::U32(nkv as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(group as u32),
+                        KernelArg::U32(width_cap as u32),
+                        KernelArg::F32(scale),
+                        KernelArg::U32(stride as u32),
+                    ],
+                    [gx as u32, m as u32, 1],
+                    256,
+                )
+                .map_err(|e| format!("{kname}: {e}"))?;
+            self.bar()?;
+            return Ok(());
+        }
         let grp = std::env::var("HAOMANA_QSA_ATTN_GRP").unwrap_or_default();
         let (name, grid_x) = match grp.as_str() {
             "0" | "false" => ("hm_qsa_attn_v2_sel_mt", nh),
@@ -11337,8 +11576,9 @@ impl GpuModel {
         // Prefill chunks (m > 4, all cells attended, f32 KV): batch the norm+RoPE
         // per token, then run one attention launch for all tokens (grid [nh, m])
         // and one multi-token O-projection launch (weights shared across tokens).
+        let quant_batch = self.kv_quant == 0 || self.kv_quant == 3;
         let use_mt_attn =
-            m > 4 && self.kv_quant == 0 && !old_attn && !attn_mt_off && width_cap >= pos0 + m;
+            m > 4 && quant_batch && !old_attn && !attn_mt_off && width_cap >= pos0 + m;
         // Chunks that reach past the top-k width keep the batched path: one
         // norm/RoPE launch, one indexer-score launch, one host round trip for
         // the whole score matrix and one gathered attention launch.
@@ -11349,7 +11589,7 @@ impl GpuModel {
         let use_sparse_mt = !use_mt_attn
             && !sparse_mt_off
             && m >= 2
-            && self.kv_quant == 0
+            && quant_batch
             && !old_attn
             && self.qsa_width_cap > 0
             && self.qsa_width_cap <= QSA_SPARSE_MAXSEL
@@ -11402,33 +11642,135 @@ impl GpuModel {
                 }
             }
         } else if use_mt_attn {
-            for (b, ws) in wsbs.iter().enumerate() {
-                self.qsa_norm_rope_dev(layer, pos0 + b, ws)?;
+            if self.kv_quant == 3 {
+                // Batched rk4v4 prefill: norm+RoPE K/Q/IQ (+pool), encode K/V
+                // rows into the 4-bit cache, rotate Q with the same Hadamard.
+                let rblk = cfg.idx_block.max(1);
+                let ikh = cfg.idx_heads;
+                let jobs = (nkv + cfg.n_head + ikh + 1) as u32;
+                self.be
+                    .launch_wg(
+                        "hm_qsa_norm_rope_mt_q",
+                        &[
+                            KernelArg::Ptr(self.ws_field0(o.qsa_kf)),
+                            KernelArg::Ptr(qd.k_norm),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_qn)),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
+                            KernelArg::Ptr(qd.q_norm),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_iq)),
+                            KernelArg::Ptr(qd.iq_norm),
+                            KernelArg::Ptr(qd.dead),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_ikf)),
+                            KernelArg::Ptr(qd.ik_norm),
+                            KernelArg::Ptr(self.rope_inv),
+                            KernelArg::U32(nkv as u32),
+                            KernelArg::U32(cfg.n_head as u32),
+                            KernelArg::U32(ikh as u32),
+                            KernelArg::U32(hd as u32),
+                            KernelArg::U32(idim as u32),
+                            KernelArg::U32(cfg.n_rot as u32),
+                            KernelArg::U32(pos0 as u32),
+                            KernelArg::F32(cfg.rms_eps),
+                            KernelArg::Ptr(qd.pooled),
+                            KernelArg::Ptr(qd.raw_cache),
+                            KernelArg::U32(rblk as u32),
+                            KernelArg::U32(stride as u32),
+                        ],
+                        [jobs, m as u32, 1],
+                        64,
+                    )
+                    .map_err(|e| format!("hm_qsa_norm_rope_mt_q: {e}"))?;
+                self.bar()?;
+                self.be
+                    .launch_wg(
+                        "hm_qsa_kv_quant_rk4_mt",
+                        &[
+                            KernelArg::Ptr(self.ws_field0(o.qsa_kf)),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_vf)),
+                            KernelArg::Ptr(qd.k_q),
+                            KernelArg::Ptr(qd.k_s),
+                            KernelArg::Ptr(qd.v_q),
+                            KernelArg::Ptr(qd.v_s),
+                            KernelArg::U32(nkv as u32),
+                            KernelArg::U32(hd as u32),
+                            KernelArg::U32(pos0 as u32),
+                            KernelArg::U32(stride as u32),
+                            KernelArg::U32(stride as u32),
+                        ],
+                        [nkv as u32, m as u32, 1],
+                        256,
+                    )
+                    .map_err(|e| format!("hm_qsa_kv_quant_rk4_mt: {e}"))?;
+                self.be
+                    .launch_wg(
+                        "hm_qsa_q_rot_rk4_mt",
+                        &[
+                            KernelArg::Ptr(self.ws_field0(o.qsa_qn)),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_qn)),
+                            KernelArg::U32(cfg.n_head as u32),
+                            KernelArg::U32(hd as u32),
+                            KernelArg::U32(hd as u32),
+                            KernelArg::U32(stride as u32),
+                        ],
+                        [cfg.n_head as u32, m as u32, 1],
+                        256,
+                    )
+                    .map_err(|e| format!("hm_qsa_q_rot_rk4_mt: {e}"))?;
+                self.bar()?;
+            } else {
+                for (b, ws) in wsbs.iter().enumerate() {
+                    self.qsa_norm_rope_dev(layer, pos0 + b, ws)?;
+                }
+                self.bar()?;
             }
-            self.bar()?;
             self.pts(layer * PTS_PER_LAYER + 14);
             let scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
             let group = cfg.n_head / cfg.n_head_kv;
-            self.be
-                .launch_wg(
-                    "hm_qsa_attn_v2_mt",
-                    &[
-                        KernelArg::Ptr(self.ws_field0(o.qsa_attn)),
-                        KernelArg::Ptr(self.ws_field0(o.qsa_qn)),
-                        KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
-                        KernelArg::Ptr(qd.k_cache),
-                        KernelArg::Ptr(qd.v_cache),
-                        KernelArg::U32(pos0 as u32),
-                        KernelArg::U32(cfg.n_head_kv as u32),
-                        KernelArg::U32(cfg.head_dim as u32),
-                        KernelArg::U32(group as u32),
-                        KernelArg::F32(scale),
-                        KernelArg::U32(stride as u32),
-                    ],
-                    [cfg.n_head as u32, m as u32, 1],
-                    256,
-                )
-                .map_err(|e| format!("hm_qsa_attn_v2_mt: {e}"))?;
+            if self.kv_quant == 3 {
+                self.be
+                    .launch_wg(
+                        "hm_qsa_attn_v2_rk4_mt",
+                        &[
+                            KernelArg::Ptr(self.ws_field0(o.qsa_attn)),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_qn)),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
+                            KernelArg::Ptr(qd.k_q),
+                            KernelArg::Ptr(qd.k_s),
+                            KernelArg::Ptr(qd.v_q),
+                            KernelArg::Ptr(qd.v_s),
+                            KernelArg::U32(pos0 as u32),
+                            KernelArg::U32(cfg.n_head_kv as u32),
+                            KernelArg::U32(cfg.head_dim as u32),
+                            KernelArg::U32(group as u32),
+                            KernelArg::F32(scale),
+                            KernelArg::U32(stride as u32),
+                        ],
+                        [cfg.n_head as u32, m as u32, 1],
+                        256,
+                    )
+                    .map_err(|e| format!("hm_qsa_attn_v2_rk4_mt: {e}"))?;
+            } else {
+                self.be
+                    .launch_wg(
+                        "hm_qsa_attn_v2_mt",
+                        &[
+                            KernelArg::Ptr(self.ws_field0(o.qsa_attn)),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_qn)),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
+                            KernelArg::Ptr(qd.k_cache),
+                            KernelArg::Ptr(qd.v_cache),
+                            KernelArg::U32(pos0 as u32),
+                            KernelArg::U32(cfg.n_head_kv as u32),
+                            KernelArg::U32(cfg.head_dim as u32),
+                            KernelArg::U32(group as u32),
+                            KernelArg::F32(scale),
+                            KernelArg::U32(stride as u32),
+                        ],
+                        [cfg.n_head as u32, m as u32, 1],
+                        256,
+                    )
+                    .map_err(|e| format!("hm_qsa_attn_v2_mt: {e}"))?;
+            }
             self.bar()?;
             self.pts(layer * PTS_PER_LAYER + 15);
             let o_w2 = match self.layers[layer].attn {
