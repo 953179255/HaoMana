@@ -148,6 +148,30 @@ fn main() {
     .unwrap();
     be.synchronize().unwrap();
     let tn = t.elapsed().as_secs_f64() * 1e3;
+    // ABBA timing of the shuffle kernel vs the SLM twin (same launch shape).
+    let ab = |name: &str| -> f64 {
+        let t = std::time::Instant::now();
+        be.launch_wg(
+            name,
+            &[
+                KernelArg::Ptr(d_y5),
+                KernelArg::Ptr(d_s5),
+                KernelArg::Ptr(d_h5),
+                KernelArg::Ptr(d_dec),
+                KernelArg::Ptr(d_beta),
+                u32(s_dim),
+                u32(hk),
+                u32(hv),
+                u32(m),
+                u32(stride),
+            ],
+            [hv as u32, 1, 1],
+            512,
+        )
+        .unwrap();
+        be.synchronize().unwrap();
+        t.elapsed().as_secs_f64() * 1e3
+    };
     let mut y3 = vec![0f32; n];
     let mut y5 = vec![0f32; n];
     let mut st3 = vec![0f32; state0.len()];
@@ -157,6 +181,20 @@ fn main() {
     be.copy_d2h(st3.as_mut_ptr() as *mut u8, d_s3, sb).unwrap();
     be.copy_d2h(st5.as_mut_ptr() as *mut u8, d_s5, sb).unwrap();
     be.synchronize().unwrap();
+    // ABBA timing after the outputs are copied out (both kernels mutate
+    // d_h5 in place via the preceding qk_norm, so re-running keeps the same
+    // work per launch).
+    let (mut ta, mut tb) = (0f64, 0f64);
+    for r in 0..4 {
+        if r % 2 == 0 {
+            ta += ab("hm_gdn_step5_mt");
+            tb += ab("hm_gdn_step5_slm_mt");
+        } else {
+            tb += ab("hm_gdn_step5_slm_mt");
+            ta += ab("hm_gdn_step5_mt");
+        }
+    }
+    println!("AB recur: shuffle {:.2} ms vs slm {:.2} ms", ta / 4.0, tb / 4.0);
 
     // f64 CPU reference
     let mut yr = vec![0f64; n];

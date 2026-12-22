@@ -4153,7 +4153,8 @@ __kernel void hm_gdn_step2(__global float *y, __global float *state,
 static inline void hm_norm_rope_job(__global float *dst, __global const float *src,
                                     __global const float *gamma, __global const double *inv_freq,
                                     uint dim, uint stride, uint n_rot, uint pos, float eps, uint lid,
-                                    __local double *lb, __local float *rowbuf) {
+                                    __local double *lb, __local float *rowbuf,
+                                    __global const float *rope_tab) {
     __global const float *row = src;
     __global float *out = dst;
     double ss = 0.0;
@@ -4172,10 +4173,17 @@ static inline void hm_norm_rope_job(__global float *dst, __global const float *s
         rowbuf[d] = row[d] * inv * gamma[d];
     barrier(CLK_LOCAL_MEM_FENCE);
     uint hrot = n_rot >> 1;
+    __global const float *cs = rope_tab ? rope_tab + (ulong)pos * (ulong)(hrot * 2u) : 0;
     for (uint i = lid; i < hrot; i += HM_WG) {
-        double ang = (double)pos * inv_freq[i];
-        float c = (float)cos(ang);
-        float s = (float)sin(ang);
+        float c, s;
+        if (cs) {
+            c = cs[i];
+            s = cs[hrot + i];
+        } else {
+            double ang = (double)pos * inv_freq[i];
+            c = (float)cos(ang);
+            s = (float)sin(ang);
+        }
         float a = rowbuf[i];
         float b = rowbuf[i + hrot];
         out[i] = a * c - b * s;
@@ -4188,7 +4196,24 @@ static inline void hm_norm_rope_job(__global float *dst, __global const float *s
 
 // Merged QSA norm+RoPE for K / Q / IQ (+ dead key at pos 0) and indexer block
 // pooling: grid = nkv + nh + ikh + do_dead + do_pool workgroups.
+// Precomputed RoPE cos/sin table: [n_pos][2*hrot] floats, entry pos holds
+// cos(ang_i) for i < hrot then sin(ang_i). Same double-precision computation
+// as the inline path so results are bit-identical, done once at load instead
+// of once per normed row (the table is independent of layer/token data).
+__kernel void hm_qsa_rope_table(__global float *tab, __global const double *inv_freq,
+                               uint n_rot, uint n_pos) {
+    uint hrot = n_rot >> 1;
+    uint j = get_global_id(0);
+    uint pos = j / hrot;
+    uint i = j - pos * hrot;
+    if (pos >= n_pos) return;
+    double ang = (double)pos * inv_freq[i];
+    tab[(ulong)pos * (ulong)(hrot * 2u) + i] = (float)cos(ang);
+    tab[(ulong)pos * (ulong)(hrot * 2u) + hrot + i] = (float)sin(ang);
+}
+
 __kernel void hm_qsa_norm_rope_m(
+    __global const float *rope_tab,
     __global float *dst_k, __global const float *src_k, __global const float *gk,
     __global float *dst_q, __global const float *src_q, __global const float *gq,
     __global float *dst_i, __global const float *src_i, __global const float *gi,
@@ -4204,17 +4229,17 @@ __kernel void hm_qsa_norm_rope_m(
     __local float rowbuf[256];
     if (g < nkv) {
         hm_norm_rope_job(dst_k + (ulong)g * hd, src_k + (ulong)g * hd, gk, inv_freq,
-                         hd, hd, n_rot, pos, eps, lid, lb, rowbuf);
+                         hd, hd, n_rot, pos, eps, lid, lb, rowbuf, rope_tab);
     } else if (g < nkv + nh) {
         uint h = g - nkv;
         hm_norm_rope_job(dst_q + (ulong)h * hd, src_q + (ulong)h * 2u * hd, gq, inv_freq,
-                         hd, 2u * hd, n_rot, pos, eps, lid, lb, rowbuf);
+                         hd, 2u * hd, n_rot, pos, eps, lid, lb, rowbuf, rope_tab);
     } else if (g < nkv + nh + ikh) {
         uint h = g - nkv - nh;
         hm_norm_rope_job(dst_i + (ulong)h * idim, src_i + (ulong)h * idim, gi, inv_freq,
-                         idim, idim, n_rot, pos, eps, lid, lb, rowbuf);
+                         idim, idim, n_rot, pos, eps, lid, lb, rowbuf, rope_tab);
     } else if (do_dead && g == nkv + nh + ikh) {
-        hm_norm_rope_job(dst_d, src_d, gd, inv_freq, idim, idim, n_rot, 0u, eps, lid, lb, rowbuf);
+        hm_norm_rope_job(dst_d, src_d, gd, inv_freq, idim, idim, n_rot, 0u, eps, lid, lb, rowbuf, rope_tab);
     } else if (do_pool) {
         // mean of rblock raw keys -> weighted RMSNorm -> RoPE(block_pos)
         __global const ushort *base = raw_cache + (ulong)block * rblock * idim;
@@ -4238,10 +4263,17 @@ __kernel void hm_qsa_norm_rope_m(
             rowbuf[d] = rowbuf[d] * inv * gd[d];
         barrier(CLK_LOCAL_MEM_FENCE);
         uint hrot = n_rot >> 1;
+        __global const float *cs = rope_tab ? rope_tab + (ulong)block_pos * (ulong)(hrot * 2u) : 0;
         for (uint i = lid; i < hrot; i += HM_WG) {
-            double ang = (double)block_pos * inv_freq[i];
-            float c = (float)cos(ang);
-            float s = (float)sin(ang);
+            float c, s;
+            if (cs) {
+                c = cs[i];
+                s = cs[hrot + i];
+            } else {
+                double ang = (double)block_pos * inv_freq[i];
+                c = (float)cos(ang);
+                s = (float)sin(ang);
+            }
             float a = rowbuf[i];
             float b = rowbuf[i + hrot];
             rowbuf[i] = a * c - b * s;
@@ -4259,6 +4291,7 @@ __kernel void hm_qsa_norm_rope_m(
 // (`stride` floats apart). Job nkv + nh + ikh is the dead key (pos 0 only) or
 // the indexer block pool (when the token completes a block), as per-token.
 __kernel void hm_qsa_norm_rope_mt(
+    __global const float *rope_tab,
     __global float *k_cache, __global const float *gk,
     __global float *dst_q, __global const float *src_q, __global const float *gq,
     __global float *dst_i, __global const float *gi,
@@ -4276,19 +4309,19 @@ __kernel void hm_qsa_norm_rope_mt(
     if (g < nkv) {
         __global float *kslot = k_cache + (ulong)pos * nkv * hd;
         hm_norm_rope_job(kslot + (ulong)g * hd, kslot + (ulong)g * hd, gk, inv_freq,
-                         hd, hd, n_rot, pos, eps, lid, lb, rowbuf);
+                         hd, hd, n_rot, pos, eps, lid, lb, rowbuf, rope_tab);
     } else if (g < nkv + nh) {
         uint h = g - nkv;
         hm_norm_rope_job(dst_q + (ulong)b * stride + (ulong)h * hd,
                          src_q + (ulong)b * stride + (ulong)h * 2u * hd, gq, inv_freq,
-                         hd, 2u * hd, n_rot, pos, eps, lid, lb, rowbuf);
+                         hd, 2u * hd, n_rot, pos, eps, lid, lb, rowbuf, rope_tab);
     } else if (g < nkv + nh + ikh) {
         uint h = g - nkv - nh;
         hm_norm_rope_job(dst_i + (ulong)b * stride + (ulong)h * idim,
                          dst_i + (ulong)b * stride + (ulong)h * idim, gi, inv_freq,
-                         idim, idim, n_rot, pos, eps, lid, lb, rowbuf);
+                         idim, idim, n_rot, pos, eps, lid, lb, rowbuf, rope_tab);
     } else if (pos == 0u) {
-        hm_norm_rope_job(dead, src_d, gd, inv_freq, idim, idim, n_rot, 0u, eps, lid, lb, rowbuf);
+        hm_norm_rope_job(dead, src_d, gd, inv_freq, idim, idim, n_rot, 0u, eps, lid, lb, rowbuf, rope_tab);
     } else if (n_kv % rblock == 0u) {
         // mean of rblock raw keys -> weighted RMSNorm -> RoPE(block_pos)
         uint block = n_kv / rblock - 1u;
@@ -4314,10 +4347,17 @@ __kernel void hm_qsa_norm_rope_mt(
             rowbuf[d] = rowbuf[d] * inv * gd[d];
         barrier(CLK_LOCAL_MEM_FENCE);
         uint hrot = n_rot >> 1;
+        __global const float *cs = rope_tab ? rope_tab + (ulong)block_pos * (ulong)(hrot * 2u) : 0;
         for (uint i = lid; i < hrot; i += HM_WG) {
-            double ang = (double)block_pos * inv_freq[i];
-            float c = (float)cos(ang);
-            float s = (float)sin(ang);
+            float c, s;
+            if (cs) {
+                c = cs[i];
+                s = cs[hrot + i];
+            } else {
+                double ang = (double)block_pos * inv_freq[i];
+                c = (float)cos(ang);
+                s = (float)sin(ang);
+            }
             float a = rowbuf[i];
             float bq = rowbuf[i + hrot];
             rowbuf[i] = a * c - bq * s;
@@ -4680,6 +4720,89 @@ __kernel void hm_gdn_out_norm_mt(__global float *y, __global const float *z,
 
 __attribute__((intel_reqd_sub_group_size(HM_GDN_SG)))
 __kernel void hm_gdn_step5_mt(__global float *y, __global float *state, __global const float *h,
+                              __global const float *dec, __global const float *beta,
+                              uint s_dim, uint hk, uint hv, uint M, uint stride) {
+    uint head = get_group_id(0);
+    if (head >= hv) return;
+    uint sg = get_sub_group_id();
+    uint w = get_sub_group_local_id();
+    uint c = w >> 2;     // state column (4 per sub-group)
+    uint r = w & 3u;     // row group 32r .. 32r+31 (hm_gdn_step3_mt's teams)
+    uint col = sg * 4u + c;
+    uint kh = head % hk;
+    uint qk_dim = hk * s_dim;
+    __global float *colp = state + ((ulong)head * 128u) * 128u + col;
+    float s[32];
+    #pragma unroll
+    for (uint ii = 0; ii < 32u; ii++) s[ii] = colp[(ulong)(r * 32u + ii) * 128u];
+    for (uint tok = 0; tok < M; tok++) {
+        // The resident sub-groups move through the tokens in lockstep, so a
+        // load latency that is not covered is paid once per token by the whole
+        // GPU: warm the caches with the next token's rows (results unused; the
+        // volatile loads cannot be dropped) and issue every operand of the
+        // current token before the first arithmetic.
+        if (tok + 1u < M) {
+            __global const volatile float *hn = h + (ulong)(tok + 1u) * stride + (ulong)kh * 128u;
+            // One line per lane (the four row-group lanes cover the rows).
+            uint wl = (w & 3u) * 16u;
+            float warm = hn[wl];
+            warm += hn[wl + 64u];
+            warm += hn[qk_dim + wl];
+            warm += hn[qk_dim + wl + 64u];
+            warm += *(const __global volatile float *)(dec + (ulong)(tok + 1u) * stride + head);
+            warm += *(const __global volatile float *)(beta + (ulong)(tok + 1u) * stride + head);
+            if (warm == 1.0e37f) y[0] = warm;
+        }
+        __global const float *ht = h + (ulong)tok * stride;
+        __global const float *krow = ht + qk_dim + (ulong)kh * 128u + r * 32u;
+        __global const float *qrow = ht + (ulong)kh * 128u + r * 32u;
+        float dec_h = dec[(ulong)tok * stride + head];
+        float beta_h = beta[(ulong)tok * stride + head];
+        float vj = ht[2u * (ulong)qk_dim + (ulong)head * s_dim + col];
+        float4 kn4[8];
+        float sv[32];
+        float sk = 0.0f;
+        #pragma unroll
+        for (uint g = 0; g < 8u; g++) kn4[g] = *(__global const float4 *)(krow + g * 4u);
+        #pragma unroll
+        for (uint g = 0; g < 8u; g++) {
+            #pragma unroll
+            for (uint q = 0; q < 4u; q++) {
+                float v = s[g * 4u + q] * dec_h;
+                sv[g * 4u + q] = v;
+                sk += v * kn4[g][q];
+            }
+        }
+        // Sum the 4 row-group lanes (r = 0..3 of this column group) in the
+        // exact order (r0+r1)+(r2+r3) of hm_gdn_step3_mt's SLM exchange, using
+        // subgroup shuffles so the token loop needs no SLM access or barrier.
+        float sk1 = sub_group_shuffle_xor(sk, 1u);
+        float ska = sk + sk1;
+        float skj = ska + sub_group_shuffle_xor(ska, 2u);
+        float d = (vj - skj) * beta_h;
+        float o = 0.0f;
+        #pragma unroll
+        for (uint g = 0; g < 8u; g++) {
+            float4 q4 = *(__global const float4 *)(qrow + g * 4u);
+            #pragma unroll
+            for (uint q = 0; q < 4u; q++) {
+                uint ii = g * 4u + q;
+                float nv = sv[ii] + kn4[g][q] * d;
+                s[ii] = nv;
+                o += nv * q4[q];
+            }
+        }
+        float o1 = sub_group_shuffle_xor(o, 1u);
+        float oa = o + o1;
+        float oj = oa + sub_group_shuffle_xor(oa, 2u);
+        y[(ulong)tok * stride + (ulong)head * s_dim + col] = oj;
+    }
+    #pragma unroll
+    for (uint ii = 0; ii < 32u; ii++) colp[(ulong)(r * 32u + ii) * 128u] = s[ii];
+}
+
+__attribute__((intel_reqd_sub_group_size(HM_GDN_SG)))
+__kernel void hm_gdn_step5_slm_mt(__global float *y, __global float *state, __global const float *h,
                               __global const float *dec, __global const float *beta,
                               uint s_dim, uint hk, uint hv, uint M, uint stride) {
     uint head = get_group_id(0);
@@ -6617,6 +6740,7 @@ __kernel void hm_qsa_q_rot_rk4_mt(__global const float *q_in, __global float *q_
 // go to the per-slot workspace at the same `stride`; the block pool and dead
 // key jobs match hm_qsa_norm_rope_mt.
 __kernel void hm_qsa_norm_rope_mt_q(
+    __global const float *rope_tab,
     __global float *k_buf, __global const float *gk,
     __global float *dst_q, __global const float *src_q, __global const float *gq,
     __global float *dst_i, __global const float *gi,
@@ -6633,19 +6757,19 @@ __kernel void hm_qsa_norm_rope_mt_q(
     __local float rowbuf[256];
     if (g < nkv) {
         __global float *kslot = k_buf + (ulong)b * (ulong)stride + (ulong)g * hd;
-        hm_norm_rope_job(kslot, kslot, gk, inv_freq, hd, hd, n_rot, pos, eps, lid, lb, rowbuf);
+        hm_norm_rope_job(kslot, kslot, gk, inv_freq, hd, hd, n_rot, pos, eps, lid, lb, rowbuf, rope_tab);
     } else if (g < nkv + nh) {
         uint h = g - nkv;
         hm_norm_rope_job(dst_q + (ulong)b * (ulong)stride + (ulong)h * hd,
                          src_q + (ulong)b * (ulong)stride + (ulong)h * 2u * hd, gq, inv_freq,
-                         hd, 2u * hd, n_rot, pos, eps, lid, lb, rowbuf);
+                         hd, 2u * hd, n_rot, pos, eps, lid, lb, rowbuf, rope_tab);
     } else if (g < nkv + nh + ikh) {
         uint h = g - nkv - nh;
         hm_norm_rope_job(dst_i + (ulong)b * (ulong)stride + (ulong)h * idim,
                          dst_i + (ulong)b * (ulong)stride + (ulong)h * idim, gi, inv_freq,
-                         idim, idim, n_rot, pos, eps, lid, lb, rowbuf);
+                         idim, idim, n_rot, pos, eps, lid, lb, rowbuf, rope_tab);
     } else if (pos == 0u) {
-        hm_norm_rope_job(dead, src_d, gd, inv_freq, idim, idim, n_rot, 0u, eps, lid, lb, rowbuf);
+        hm_norm_rope_job(dead, src_d, gd, inv_freq, idim, idim, n_rot, 0u, eps, lid, lb, rowbuf, rope_tab);
     } else if (n_kv % rblock == 0u) {
         uint block = n_kv / rblock - 1u;
         uint block_pos = block * rblock;
@@ -6670,10 +6794,17 @@ __kernel void hm_qsa_norm_rope_mt_q(
             rowbuf[d] = rowbuf[d] * inv * gd[d];
         barrier(CLK_LOCAL_MEM_FENCE);
         uint hrot = n_rot >> 1;
+        __global const float *cs = rope_tab ? rope_tab + (ulong)block_pos * (ulong)(hrot * 2u) : 0;
         for (uint i = lid; i < hrot; i += HM_WG) {
-            double ang = (double)block_pos * inv_freq[i];
-            float c = (float)cos(ang);
-            float s = (float)sin(ang);
+            float c, s;
+            if (cs) {
+                c = cs[i];
+                s = cs[hrot + i];
+            } else {
+                double ang = (double)block_pos * inv_freq[i];
+                c = (float)cos(ang);
+                s = (float)sin(ang);
+            }
             float a = rowbuf[i];
             float bq = rowbuf[i + hrot];
             rowbuf[i] = a * c - bq * s;

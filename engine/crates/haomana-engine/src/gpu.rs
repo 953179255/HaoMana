@@ -994,6 +994,22 @@ fn kernel_for(ty: u32, v2: bool) -> Result<&'static str, String> {
 /// (`HM_QSA_MAXSEL` in haomana.cl).
 const QSA_SPARSE_MAXSEL: usize = 2176;
 
+/// Dedicated rayon pool for memory-bound prefill work (host expert copies,
+/// chunk routing, sparse cell selection). The default rayon pool is sized for
+/// the CPU-miss GEMV (a few threads per core); those copies and token loops
+/// scale with the logical cores, so they run on this wider pool.
+fn wide_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8).max(8);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .thread_name(|i| format!("hm-wide-{i}"))
+            .build()
+            .expect("wide rayon pool")
+    })
+}
+
 /// Cells attended by the token that sees `n_kv` keys once `n_kv` is past the
 /// indexer top-k width, from the block scores `bs` (`bs[j]` = pooled block j,
 /// `bs[n_bid]` = dead key). Same result as the per-token path's sort of every
@@ -1004,45 +1020,60 @@ const QSA_SPARSE_MAXSEL: usize = 2176;
 fn qsa_select_cells(bs: &[f32], n_kv: usize, rblock: usize, width: usize, out: &mut Vec<u32>) {
     let n_bid = n_kv / rblock;
     let tail = n_kv - n_bid * rblock;
-    let mut blk: Vec<u32> = (0..n_bid as u32).collect();
-    if tail > 0 {
-        blk.push(n_bid as u32);
-    }
-    let score_of = |j: &u32| -> f32 {
-        let j = *j as usize;
-        if j < n_bid {
-            bs[j]
-        } else {
-            bs[n_bid] + 1e9
-        }
-    };
-    let cmp = |a: &u32, c: &u32| {
-        score_of(c)
-            .partial_cmp(&score_of(a))
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.cmp(c))
-    };
+    let nblk = n_bid + usize::from(tail > 0);
     // Blocks taken in order fill `width` cells: width / rblock full blocks plus
     // at most one partial one, plus the tail block if it is not among them.
-    let k_max = (width / rblock + 2).min(blk.len());
-    if k_max < blk.len() {
-        blk.select_nth_unstable_by(k_max - 1, cmp);
-        blk.truncate(k_max);
+    let k_max = (width / rblock + 2).min(nblk);
+    // Pack (descending score, ascending index) into one u64 key so the
+    // selection and the sort compare plain integers: the ordered f32 bits
+    // inverted so larger scores sort first, ties broken by the smaller index.
+    // NaN scores map to the lowest priority (same as partial_cmp == None).
+    let key = |j: usize| -> u64 {
+        let s = if j < n_bid { bs[j] } else { bs[n_bid] + 1e9 };
+        let b = s.to_bits();
+        let ord = if (b & 0x7fff_ffff) > 0x7f80_0000 {
+            0u32
+        } else if (b & 0x8000_0000) != 0 {
+            !b
+        } else {
+            b ^ 0x8000_0000
+        };
+        ((!ord) as u64) << 32 | (j as u32 as u64)
+    };
+    let mut keys: Vec<u64> = Vec::with_capacity(nblk);
+    for j in 0..nblk {
+        keys.push(key(j));
     }
-    blk.sort_unstable_by(cmp);
+    if k_max < nblk {
+        keys.select_nth_unstable(k_max - 1);
+        keys.truncate(k_max);
+    }
+    keys.sort_unstable();
+    // Mark how many cells each selected block contributes (a partial last
+    // block contributes only the remainder cells), then emit in ascending
+    // block order: the ids come out sorted without a final sort.
+    let mut take = vec![0u8; nblk];
+    let mut rem = width.min(n_kv);
+    for &k in &keys {
+        if rem == 0 {
+            break;
+        }
+        let j = (k & 0xffff_ffff) as usize;
+        let cells = if j < n_bid { rblock } else { tail };
+        let t = cells.min(rem);
+        take[j] = t as u8;
+        rem -= t;
+    }
     out.clear();
-    'blocks: for &j in &blk {
-        let base = j as usize * rblock;
-        // The tail block only holds the `tail` cells that exist.
-        let cells = if (j as usize) < n_bid { rblock } else { tail };
-        for i in 0..cells {
-            if out.len() == width {
-                break 'blocks;
+    for j in 0..nblk {
+        let t = take[j] as usize;
+        if t > 0 {
+            let base = (j * rblock) as u32;
+            for i in 0..t {
+                out.push(base + i as u32);
             }
-            out.push((base + i) as u32);
         }
     }
-    out.sort_unstable();
 }
 
 /// Row-block size of the tiled stream MoE kernels for the given per-expert
@@ -1531,6 +1562,7 @@ pub struct GpuModel {
     /// and the freed VRAM becomes expert cache slots.
     qsa_kv_ctx: Cell<usize>,
     rope_inv: u64, // [n_rot/2] f64 RoPE inverse frequencies
+    rope_tab: u64, // [max_ctx][2*(n_rot/2)] f32 precomputed RoPE cos/sin
     expert_info: Vec<ExpertInfo>,
     /// Optional pinned host RAM complement of routed experts (flat
     /// `[gate|up|down]` blobs in `slot_bytes` slots) preloaded at model load,
@@ -1972,6 +2004,28 @@ impl GpuModel {
             .map_err(|e| format!("alloc rope inv freq: {e}"))?;
         be.copy_h2d(rope_inv, inv_freq.as_ptr() as *const u8, inv_freq_bytes)
             .map_err(|e| format!("h2d rope inv freq: {e}"))?;
+        // Precomputed RoPE cos/sin table for positions 0..max_ctx (built on the
+        // GPU with the same double-precision formula as the inline path, so
+        // norm+RoPE results are bit-identical; saves trig per normed row).
+        let hrot = cfg.n_rot / 2;
+        let rope_tab_bytes = (max_ctx * hrot * 2 * 4).max(4);
+        let rope_tab = be
+            .alloc_device(rope_tab_bytes)
+            .map_err(|e| format!("alloc rope table: {e}"))?;
+        let rt_grid = (max_ctx * hrot).div_ceil(256).max(1) as u32;
+        be.launch_wg(
+            "hm_qsa_rope_table",
+            &[
+                KernelArg::Ptr(rope_tab),
+                KernelArg::Ptr(rope_inv),
+                KernelArg::U32(cfg.n_rot as u32),
+                KernelArg::U32(max_ctx as u32),
+            ],
+            [rt_grid, 1, 1],
+            256,
+        )
+        .map_err(|e| format!("hm_qsa_rope_table: {e}"))?;
+        be.synchronize().map_err(|e| format!("rope table sync: {e}"))?;
 
         for layer in 0..cfg.n_layer {
             let up = |suffix: &str| -> Result<DevWeight, String> {
@@ -3119,7 +3173,9 @@ impl GpuModel {
             } else {
                 0
             }) as u64;
+        let rope_tab_bytes = (max_ctx * (cfg.n_rot / 2) * 2 * 4) as u64;
         let extra = (96u64 + 48) * 1024 * 1024
+            + rope_tab_bytes
             + ws_arena_bytes
             + mtp_extra as u64
             + dflash_extra as u64
@@ -3365,6 +3421,7 @@ impl GpuModel {
             qsa_devs: RefCell::new(qsa_devs),
             qsa_kv_ctx: Cell::new(kv_ctx),
             rope_inv,
+            rope_tab,
             expert_info,
             host_pool,
             host_pool_chunks,
@@ -4991,6 +5048,7 @@ impl GpuModel {
             .launch(
                 "hm_qsa_norm_rope_m",
                 &[
+                    KernelArg::Ptr(self.rope_tab),
                     KernelArg::Ptr(kslot),
                     KernelArg::Ptr(kslot),
                     KernelArg::Ptr(qd.k_norm),
@@ -8074,12 +8132,12 @@ impl GpuModel {
                     gu_tasks.push((up_p + e * ub, (pin_base + (up_off + j * ub) as u64) as usize, ub));
                     dn_tasks.push((down_p + e * db, (pin_base + (dn_off + j * db) as u64) as usize, db));
                 }
-                gu_tasks.par_iter().for_each(|&(sp, dp, n)| unsafe {
+                wide_pool().install(|| gu_tasks.par_iter().for_each(|&(sp, dp, n)| unsafe {
                     std::ptr::copy_nonoverlapping(sp as *const u8, dp as *mut u8, n);
-                });
-                dn_tasks.par_iter().for_each(|&(sp, dp, n)| unsafe {
+                }));
+                wide_pool().install(|| dn_tasks.par_iter().for_each(|&(sp, dp, n)| unsafe {
                     std::ptr::copy_nonoverlapping(sp as *const u8, dp as *mut u8, n);
-                });
+                }));
                 Ok(())
             })
             .map_err(|e| format!("stream spec spawn: {e}"))?;
@@ -8471,9 +8529,9 @@ impl GpuModel {
                             ));
                         }
                     }
-                    tasks.par_iter().for_each(|&(sp, dp, n)| unsafe {
+                    wide_pool().install(|| tasks.par_iter().for_each(|&(sp, dp, n)| unsafe {
                         std::ptr::copy_nonoverlapping(sp as *const u8, dp as *mut u8, n);
-                    });
+                    }));
                     ready_c.store(ci + 1, std::sync::atomic::Ordering::Release);
                 }
                 if do_dn {
@@ -8487,9 +8545,9 @@ impl GpuModel {
                                 db,
                             ));
                         }
-                        tasks.par_iter().for_each(|&(sp, dp, n)| unsafe {
+                        wide_pool().install(|| tasks.par_iter().for_each(|&(sp, dp, n)| unsafe {
                             std::ptr::copy_nonoverlapping(sp as *const u8, dp as *mut u8, n);
-                        });
+                        }));
                         ready_dn_c.store(ci + 1, std::sync::atomic::Ordering::Release);
                     }
                 }
@@ -8892,9 +8950,9 @@ impl GpuModel {
                     gu_tasks.push((up_p + e * ub, (pin_base + (up_off + j * ub) as u64) as usize, ub));
                     dn_tasks.push((down_p + e * db, (pin_base + (dn_off + j * db) as u64) as usize, db));
                 }
-                gu_tasks.par_iter().for_each(|&(sp, dp, n)| unsafe {
+                wide_pool().install(|| gu_tasks.par_iter().for_each(|&(sp, dp, n)| unsafe {
                     std::ptr::copy_nonoverlapping(sp as *const u8, dp as *mut u8, n);
-                });
+                }));
                 // queue gu DMAs behind the spec DMA on the copy queue
                 let ng = extra.len();
                 self.be
@@ -8911,9 +8969,9 @@ impl GpuModel {
                         ng * ub,
                     )
                     .map_err(|e| format!("stream extra h2d up L{layer}: {e}"))?;
-                dn_tasks.par_iter().for_each(|&(sp, dp, n)| unsafe {
+                wide_pool().install(|| dn_tasks.par_iter().for_each(|&(sp, dp, n)| unsafe {
                     std::ptr::copy_nonoverlapping(sp as *const u8, dp as *mut u8, n);
-                });
+                }));
                 self.be
                     .copy_h2d_async_copyq(
                         vram_base + (dn_off + base_k * db) as u64,
@@ -9413,7 +9471,7 @@ impl GpuModel {
         let routed: Vec<(Vec<usize>, Vec<f32>)> = if route_serial {
             (0..m).map(route_one).collect()
         } else {
-            (0..m).into_par_iter().map(route_one).collect()
+            wide_pool().install(|| (0..m).into_par_iter().map(route_one).collect())
         };
         let mut sels: Vec<Vec<usize>> = Vec::with_capacity(m);
         let mut wvecs: Vec<Vec<f32>> = Vec::with_capacity(m);
@@ -11128,11 +11186,16 @@ impl GpuModel {
         let width_cap = self.qsa_width_cap;
         let qn0 = self.ws_field0(o.qsa_qn);
         let jobs = (nkv + nh + ikh + 1) as u32;
+        let sprof = std::env::var_os("HAOMANA_QSA_SPROF").is_some();
+        let mut tp = std::time::Instant::now();
+        let (mut t_norm, mut t_sk, mut t_sel, mut t_h2d, mut nsel) = (0f64, 0f64, 0f64, 0f64, 0usize);
+
         if self.kv_quant == 3 {
             self.be
                 .launch_wg(
                     "hm_qsa_norm_rope_mt_q",
                     &[
+                        KernelArg::Ptr(self.rope_tab),
                         KernelArg::Ptr(self.ws_field0(o.qsa_kf)),
                         KernelArg::Ptr(qd.k_norm),
                         KernelArg::Ptr(qn0),
@@ -11203,6 +11266,7 @@ impl GpuModel {
                 .launch_wg(
                     "hm_qsa_norm_rope_mt",
                     &[
+                        KernelArg::Ptr(self.rope_tab),
                         KernelArg::Ptr(qd.k_cache),
                         KernelArg::Ptr(qd.k_norm),
                         KernelArg::Ptr(qn0),
@@ -11232,6 +11296,11 @@ impl GpuModel {
                 )
                 .map_err(|e| format!("hm_qsa_norm_rope_mt: {e}"))?;
             self.bar()?;
+        }
+        if sprof {
+            self.be.sync_inner().map_err(|e| e.to_string())?;
+            t_norm = tp.elapsed().as_secs_f64() * 1e3;
+            tp = std::time::Instant::now();
         }
         let nb_max = (pos0 + m) / rblock;
         let row = self.qsa_score_row;
@@ -11268,6 +11337,11 @@ impl GpuModel {
                 .copy_d2h_async(self.pinned_scores_mt as *mut u8, self.qsa_scores_mt, score_bytes)
                 .map_err(|e| format!("d2h indexer scores (mt): {e}"))?;
             self.be.sync_inner().map_err(|e| e.to_string())?;
+            if sprof {
+                let now = std::time::Instant::now();
+                t_sk += now.duration_since(tp).as_secs_f64() * 1e3;
+                tp = now;
+            }
             // Tokens still inside the top-k width attend every cell (contiguous
             // ids); the others select blocks. One nth-element over <= max_bid
             // blocks per token instead of a full sort over every cell.
@@ -11275,21 +11349,29 @@ impl GpuModel {
             let scores_host =
                 unsafe { std::slice::from_raw_parts(self.pinned_scores_mt as *const f32, sb * row) };
             let ids_addr = self.pinned_ids_mt as usize;
-            (0..sb).into_par_iter().for_each_init(Vec::new, |buf, bb| {
-                let b = b0 + bb;
-                let n_kv = pos0 + b + 1;
-                let out = unsafe {
-                    std::slice::from_raw_parts_mut((ids_addr + b * width_cap * 4) as *mut u32, width_cap)
-                };
-                if n_kv <= width_cap {
-                    for (t, v) in out.iter_mut().enumerate().take(n_kv) {
-                        *v = t as u32;
+            wide_pool().install(|| {
+                (0..sb).into_par_iter().for_each_init(Vec::new, |buf, bb| {
+                    let b = b0 + bb;
+                    let n_kv = pos0 + b + 1;
+                    let out = unsafe {
+                        std::slice::from_raw_parts_mut((ids_addr + b * width_cap * 4) as *mut u32, width_cap)
+                    };
+                    if n_kv <= width_cap {
+                        for (t, v) in out.iter_mut().enumerate().take(n_kv) {
+                            *v = t as u32;
+                        }
+                    } else {
+                        qsa_select_cells(&scores_host[bb * row..], n_kv, rblock, width_cap, buf);
+                        out[..buf.len()].copy_from_slice(buf);
                     }
-                } else {
-                    qsa_select_cells(&scores_host[bb * row..], n_kv, rblock, width_cap, buf);
-                    out[..buf.len()].copy_from_slice(buf);
-                }
+                })
             });
+            if sprof {
+                let now = std::time::Instant::now();
+                t_sel += now.duration_since(tp).as_secs_f64() * 1e3;
+                tp = now;
+                nsel = (0..sb).filter(|&bb| pos0 + b0 + bb + 1 > width_cap).count();
+            }
             b0 += sb;
         }
         let id_bytes = m * width_cap * 4;
@@ -11297,6 +11379,12 @@ impl GpuModel {
             .copy_h2d_async(self.qsa_ids_mt, self.pinned_ids_mt as *const u8, id_bytes)
             .map_err(|e| format!("upload qsa ids (mt): {e}"))?;
         self.bar()?;
+        if sprof {
+            self.be.sync_inner().map_err(|e| e.to_string())?;
+            t_h2d = tp.elapsed().as_secs_f64() * 1e3;
+            eprintln!("[qsa-sprof] L{layer} pos0={pos0} m={m} nsel={nsel} norm={:.1} score={:.1} host_sel={:.1} h2d={:.1} ms", t_norm, t_sk, t_sel, t_h2d);
+        }
+        self.pts(layer * PTS_PER_LAYER + 14);
         let scale = 1.0f32 / (hd as f32).sqrt();
         let group = nh / nkv;
         // Small windows (verify / decode rows, m <= 4): the split-cell
@@ -11706,6 +11794,7 @@ impl GpuModel {
                     .launch_wg(
                         "hm_qsa_norm_rope_mt_q",
                         &[
+                            KernelArg::Ptr(self.rope_tab),
                             KernelArg::Ptr(self.ws_field0(o.qsa_kf)),
                             KernelArg::Ptr(qd.k_norm),
                             KernelArg::Ptr(self.ws_field0(o.qsa_qn)),
@@ -12310,6 +12399,8 @@ impl GpuModel {
             }
             let sub = |a: usize, bb: usize| (ts[bb].wrapping_sub(ts[a])) as f64 * 0.0515 / 1000.0;
             let (mut gp, mut gr, mut go, mut qp, mut qa, mut qo) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+            let (mut qn_pre, mut qn_att) = (0f64, 0f64);
+            let (mut gr_norm, mut gr_dn, mut gr_up) = (0f64, 0f64, 0f64);
             let (mut gnorm, mut gdn, mut gup, mut g2norm, mut g2dn, mut g2up, mut ple) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
             for l in 0..cfg.n_layer {
                 let b = l * PTS_PER_LAYER;
@@ -12323,15 +12414,21 @@ impl GpuModel {
                 } else {
                     qp += sub(b + 1, b + 13);
                     qa += sub(b + 13, b + 15);
+                    qn_pre += sub(b + 13, b + 14);
+                    qn_att += sub(b + 14, b + 15);
                     go += sub(b + 15, b + 2);
                 }
+                // gr2 sub-phases (marks +2 -> +16 norm, +16 -> +17 down/inject, +17 -> +3 up)
+                gr_norm += sub(b + 2, b + 16);
+                gr_dn += sub(b + 16, b + 17);
+                gr_up += sub(b + 17, b + 3);
             }
             // gr2 sub-phases (layer L): gr2 spans b2->b3; gr1 g3 is not marked separately.
             let _ = (gnorm, gdn, gup, g2norm, g2dn, g2up);
             eprintln!(
-                "[prefill-gpu] m={m} gr1+ple={:.1} att={:.1} gr2={:.1} pre={:.1} pump={:.1} sync={:.1} routeh={:.1} jobprep={:.1} gu={:.1} act={:.1} down={:.1} cpu+comb={:.1} ms | ple={:.1} gdn[proj={:.1} recur={:.1} out={:.1}] qsa[proj={:.1} attn={:.1} o={:.1}]",
+                "[prefill-gpu] m={m} gr1+ple={:.1} att={:.1} gr2={:.1} pre={:.1} pump={:.1} sync={:.1} routeh={:.1} jobprep={:.1} gu={:.1} act={:.1} down={:.1} cpu+comb={:.1} ms | ple={:.1} gdn[proj={:.1} recur={:.1} out={:.1}] qsa[proj={:.1} norm+sel={:.1} attn={:.1} o={:.1}] gr2[norm={:.1} dn+inj={:.1} up={:.1}]",
                 d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
-                ple, gp, gr, go, qp, qa, qo
+                ple, gp, gr, go, qp, qn_pre, qn_att, qo, gr_norm, gr_dn, gr_up
             );
         }
         if moe_prof_on {

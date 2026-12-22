@@ -1662,6 +1662,7 @@ impl GpuModel {
             .launch(
                 "hm_qsa_norm_rope_m",
                 &[
+                    KernelArg::Ptr(self.rope_tab),
                     KernelArg::Ptr(kslot),
                     KernelArg::Ptr(kslot),
                     KernelArg::Ptr(m.k_norm),
