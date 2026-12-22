@@ -3039,7 +3039,7 @@ impl GpuModel {
             let t = Instant::now();
             let max_drafts = max_drafts.clamp(1, MTP_MAX_ROWS - 1);
             let (mut dev, bytes) =
-                mtp::load_mtp(&be, &cfg, max_ctx, max_drafts, prefill_batch, &layers, ws.ple_ring, rope_inv, dir)?;
+                mtp::load_mtp(&be, &cfg, max_ctx, max_drafts, prefill_batch, &layers, ws.ple_ring, rope_inv, dir, kv_quant)?;
             eprintln!(
                 "[gpu] MTP draft layer: {} ({} MiB resident, drafts={}) in {:.2}s",
                 dir.display(),

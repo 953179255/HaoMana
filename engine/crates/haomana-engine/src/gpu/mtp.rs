@@ -85,6 +85,15 @@ pub(crate) struct MtpDev {
     // K/V cache [kv_ctx][nkv*hd] (lazily grown up to max_ctx)
     pub(super) k_cache: Cell<u64>,
     pub(super) v_cache: Cell<u64>,
+    // rk4v4 draft KV cache (kv_quant == 3): packed K/V codes + fp16 scales,
+    // plus f32 projection scratch rows fed to the encoder.
+    pub(super) kv_quant: u8,
+    pub(super) k_q: Cell<u64>,
+    pub(super) k_s: Cell<u64>,
+    pub(super) v_q: Cell<u64>,
+    pub(super) v_s: Cell<u64>,
+    pub(super) kf: u64,
+    pub(super) vf: u64,
     pub(super) kv_ctx: Cell<usize>,
     // logits for the verify window (MTP_MAX_ROWS rows) and draft head
     pub(super) verify_logits: u64,
@@ -339,6 +348,7 @@ pub(super) fn load_mtp(
     ple_ring: u64,
     rope_inv: u64,
     dir: &Path,
+    kv_quant: u8,
 ) -> Result<(MtpDev, usize), String> {
     let n = cfg.hidden_size;
     let hc = cfg.hc;
@@ -493,8 +503,25 @@ pub(super) fn load_mtp(
     // (spec_begin/mtp_prefill_after call ensure_mtp_kv), so 128K context does
     // not reserve 537 MB up front.
     let mtp_kv_ctx = max_ctx.min(2048);
-    let k_cache = ar.raw(mtp_kv_ctx * nkv * hd * 4, "k_cache")?;
-    let v_cache = ar.raw(mtp_kv_ctx * nkv * hd * 4, "v_cache")?;
+    let mut k_cache = 0u64;
+    let mut v_cache = 0u64;
+    let mut k_q_buf = 0u64;
+    let mut k_s_buf = 0u64;
+    let mut v_q_buf = 0u64;
+    let mut v_s_buf = 0u64;
+    let mut kf = 0u64;
+    let mut vf = 0u64;
+    if kv_quant == 3 {
+        k_q_buf = ar.raw(mtp_kv_ctx * nkv * (hd / 2), "k_q")?;
+        k_s_buf = ar.raw(mtp_kv_ctx * nkv * (hd / 64) * 2, "k_s")?;
+        v_q_buf = ar.raw(mtp_kv_ctx * nkv * (hd / 2), "v_q")?;
+        v_s_buf = ar.raw(mtp_kv_ctx * nkv * (hd / 32) * 2, "v_s")?;
+        kf = ar.f(nkv * hd, "kf")?;
+        vf = ar.f(nkv * hd, "vf")?;
+    } else {
+        k_cache = ar.raw(mtp_kv_ctx * nkv * hd * 4, "k_cache")?;
+        v_cache = ar.raw(mtp_kv_ctx * nkv * hd * 4, "v_cache")?;
+    }
     let verify_logits = ar.raw(MTP_MAX_ROWS * vocab * 4, "verify_logits")?;
     let arg_ids = ar.raw(MTP_MAX_ROWS * 4, "arg_ids")?;
     let arg_part = ar.raw(MTP_MAX_ROWS * 32 * 8, "arg_part")?;
@@ -671,6 +698,13 @@ pub(super) fn load_mtp(
         h2,
         k_cache: Cell::new(k_cache),
         v_cache: Cell::new(v_cache),
+        kv_quant,
+        k_q: Cell::new(k_q_buf),
+        k_s: Cell::new(k_s_buf),
+        v_q: Cell::new(v_q_buf),
+        v_s: Cell::new(v_s_buf),
+        kf,
+        vf,
         kv_ctx: Cell::new(mtp_kv_ctx),
         verify_logits,
         arg_ids,
@@ -742,6 +776,7 @@ impl MtpDev {
             self.ws.qsa_ids, self.ws.bases, self.ws.cpu_partial,
             self.emb, self.en, self.enq, self.e2, self.hn, self.hnq, self.h2,
             self.k_cache.get(), self.v_cache.get(), self.spec_r, self.deferred_r,
+            self.k_q.get(), self.k_s.get(), self.v_q.get(), self.v_s.get(), self.kf, self.vf,
         ];
         for p in ws_ptrs {
             if p != 0 && p != self.verify_logits && p != self.arg_ids && p != self.arg_part {
@@ -803,6 +838,43 @@ impl GpuModel {
             if new_cap >= need {
                 break;
             }
+        }
+        if m.kv_quant == 3 {
+            let nkv = m.nkv;
+            let hd = m.hd;
+            let code = nkv * (hd / 2);
+            let ks = nkv * (hd / 64) * 2;
+            let vs = nkv * (hd / 32) * 2;
+            let total_tok = code * 2 + ks + vs;
+            let growth = total_tok.saturating_mul(new_cap - old_cap);
+            self.release_cache_pool_bytes(growth)?;
+            let copy_grow = |old_ptr: u64, per_tok: usize, what: &str| -> Result<u64, String> {
+                let old_b = old_cap * per_tok;
+                let new_b = new_cap * per_tok;
+                let np = self
+                    .be
+                    .alloc_device(new_b.max(1))
+                    .map_err(|e| format!("grow mtp {what}: {e}"))?;
+                if old_b > 0 && old_ptr != 0 {
+                    self.be
+                        .copy_d2d_async(np, old_ptr, old_b)
+                        .map_err(|e| format!("grow copy mtp {what}: {e}"))?;
+                    self.be.sync_inner().map_err(|e| e.to_string())?;
+                    let _ = self.be.free(old_ptr);
+                }
+                Ok(np)
+            };
+            let nkq = copy_grow(m.k_q.get(), code, "k_q")?;
+            let nks = copy_grow(m.k_s.get(), ks, "k_s")?;
+            let nvq = copy_grow(m.v_q.get(), code, "v_q")?;
+            let nvs = copy_grow(m.v_s.get(), vs, "v_s")?;
+            m.k_q.set(nkq);
+            m.k_s.set(nks);
+            m.v_q.set(nvq);
+            m.v_s.set(nvs);
+            m.kv_ctx.set(new_cap);
+            eprintln!("[mtp] KV cache grown {old_cap} -> {new_cap} tokens (rk4v4)");
+            return Ok(());
         }
         let per_tok = m.nkv * m.hd * 4;
         let old_bytes = old_cap * per_tok;
@@ -1569,8 +1641,15 @@ impl GpuModel {
         self.gr_read_core(&m.ws, m.attn_hc_norm, &m.batch_attn_hc, &m.attn_hc_up, false)?;
         let mixed = m.ws.mixed;
         let slot_f = nkv * hd;
-        let kslot = m.k_cache.get() + (cell * slot_f) as u64 * 4;
-        let vslot = m.v_cache.get() + (cell * slot_f) as u64 * 4;
+        let rk4_kv = m.kv_quant == 3;
+        let (kslot, vslot) = if rk4_kv {
+            (m.kf, m.vf)
+        } else {
+            (
+                m.k_cache.get() + (cell * slot_f) as u64 * 4,
+                m.v_cache.get() + (cell * slot_f) as u64 * 4,
+            )
+        };
         self.enqueue_gemv(&m.k_proj, mixed, kslot)?;
         self.enqueue_gemv(&m.v_proj, mixed, vslot)?;
         if full {
@@ -1616,6 +1695,43 @@ impl GpuModel {
             )
             .map_err(|e| format!("mtp hm_qsa_norm_rope_m: {e}"))?;
         self.bar()?;
+        if rk4_kv {
+            self.be
+                .launch_wg(
+                    "hm_qsa_kv_quant_rk4",
+                    &[
+                        KernelArg::Ptr(m.kf),
+                        KernelArg::Ptr(m.vf),
+                        KernelArg::Ptr(m.k_q.get()),
+                        KernelArg::Ptr(m.k_s.get()),
+                        KernelArg::Ptr(m.v_q.get()),
+                        KernelArg::Ptr(m.v_s.get()),
+                        KernelArg::U32(nkv as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(cell as u32),
+                    ],
+                    [nkv as u32, 1, 1],
+                    256,
+                )
+                .map_err(|e| format!("mtp hm_qsa_kv_quant_rk4: {e}"))?;
+            if full {
+                self.be
+                    .launch_wg(
+                        "hm_qsa_q_rot_rk4",
+                        &[
+                            KernelArg::Ptr(m.ws.qsa_qn),
+                            KernelArg::Ptr(m.ws.qsa_qn),
+                            KernelArg::U32(nh as u32),
+                            KernelArg::U32(hd as u32),
+                            KernelArg::U32(hd as u32),
+                        ],
+                        [nh as u32, 1, 1],
+                        256,
+                    )
+                    .map_err(|e| format!("mtp hm_qsa_q_rot_rk4: {e}"))?;
+            }
+            self.bar()?;
+        }
         mark("emb+norm+proj", &mut t_prev);
         if !full {
             return Ok(None);
@@ -1624,6 +1740,10 @@ impl GpuModel {
         let n_valid = cell - first_cell + 1;
         let kbase = m.k_cache.get() + (first_cell * slot_f) as u64 * 4;
         let vbase = m.v_cache.get() + (first_cell * slot_f) as u64 * 4;
+        let rk4_kq = m.k_q.get() + (first_cell * nkv * (hd / 2)) as u64;
+        let rk4_ks = m.k_s.get() + (first_cell * nkv * 4 * 2) as u64;
+        let rk4_vq = m.v_q.get() + (first_cell * nkv * (hd / 2)) as u64;
+        let rk4_vs = m.v_s.get() + (first_cell * nkv * 8 * 2) as u64;
         let scale = 1.0f32 / (hd as f32).sqrt();
         let group = nh / nkv;
         // Dense causal attention over the draft K/V cells: split-cell
@@ -1642,6 +1762,33 @@ impl GpuModel {
             if ns_min <= QSA_DEC_MAXSPLIT {
                 let nsplits = n_valid.div_ceil(256).clamp(ns_min, QSA_DEC_MAXSPLIT);
             let pstride = hd + 4;
+            if rk4_kv {
+                self.be
+                    .launch_wg(
+                        "hm_qsa_attn_dec_rk4",
+                        &[
+                            KernelArg::Ptr(self.qsa_dec_part),
+                            KernelArg::Ptr(m.ws.qsa_logits),
+                            KernelArg::Ptr(m.ws.qsa_qn),
+                            KernelArg::Ptr(rk4_kq),
+                            KernelArg::Ptr(rk4_ks),
+                            KernelArg::Ptr(rk4_vq),
+                            KernelArg::Ptr(rk4_vs),
+                            KernelArg::U32((n_valid - 1) as u32),
+                            KernelArg::U32(nkv as u32),
+                            KernelArg::U32(hd as u32),
+                            KernelArg::U32(group as u32),
+                            KernelArg::U32(n_valid as u32),
+                            KernelArg::U32(nsplits as u32),
+                            KernelArg::F32(scale),
+                            KernelArg::U32(pstride as u32),
+                            KernelArg::U32(0),
+                        ],
+                        [nh as u32, nsplits as u32, 1],
+                        256,
+                    )
+                    .map_err(|e| format!("mtp hm_qsa_attn_dec_rk4: {e}"))?;
+            } else {
             self.be
                 .launch_wg(
                     "hm_qsa_attn_dec",
@@ -1665,6 +1812,7 @@ impl GpuModel {
                     256,
                 )
                 .map_err(|e| format!("mtp hm_qsa_attn_dec: {e}"))?;
+            }
             self.bar()?;
             self.be
                 .launch_wg(
@@ -1681,6 +1829,33 @@ impl GpuModel {
                     256,
                 )
                 .map_err(|e| format!("mtp hm_qsa_attn_dec_merge: {e}"))?;
+            } else if rk4_kv {
+                self.be
+                    .launch_wg(
+                        "hm_qsa_attn_v2_rk4",
+                        &[
+                            KernelArg::Ptr(m.ws.qsa_attn),
+                            KernelArg::Ptr(m.ws.qsa_logits),
+                            KernelArg::Ptr(m.ws.qsa_qn),
+                            KernelArg::Ptr(m.ws.qsa_qfull),
+                            KernelArg::Ptr(rk4_kq),
+                            KernelArg::Ptr(rk4_ks),
+                            KernelArg::Ptr(rk4_vq),
+                            KernelArg::Ptr(rk4_vs),
+                            KernelArg::Ptr(m.ws.qsa_logits),
+                            KernelArg::U32(0),
+                            KernelArg::U32(n_valid as u32),
+                            KernelArg::U32(n_valid as u32),
+                            KernelArg::U32(nkv as u32),
+                            KernelArg::U32(hd as u32),
+                            KernelArg::U32(group as u32),
+                            KernelArg::U32(m.max_ctx as u32),
+                            KernelArg::F32(scale),
+                        ],
+                        [nh as u32, 1, 1],
+                        256,
+                    )
+                    .map_err(|e| format!("mtp hm_qsa_attn_v2_rk4: {e}"))?;
             } else {
                 // too many cells for the split buffer: use the single-WG path
                 self.be
@@ -1708,6 +1883,33 @@ impl GpuModel {
                     )
                     .map_err(|e| format!("mtp hm_qsa_attn_v2: {e}"))?;
             }
+        } else if rk4_kv {
+            self.be
+                .launch_wg(
+                    "hm_qsa_attn_v2_rk4",
+                    &[
+                        KernelArg::Ptr(m.ws.qsa_attn),
+                        KernelArg::Ptr(m.ws.qsa_logits),
+                        KernelArg::Ptr(m.ws.qsa_qn),
+                        KernelArg::Ptr(m.ws.qsa_qfull),
+                        KernelArg::Ptr(rk4_kq),
+                        KernelArg::Ptr(rk4_ks),
+                        KernelArg::Ptr(rk4_vq),
+                        KernelArg::Ptr(rk4_vs),
+                        KernelArg::Ptr(m.ws.qsa_logits),
+                        KernelArg::U32(0),
+                        KernelArg::U32(n_valid as u32),
+                        KernelArg::U32(n_valid as u32),
+                        KernelArg::U32(nkv as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(group as u32),
+                        KernelArg::U32(m.max_ctx as u32),
+                        KernelArg::F32(scale),
+                    ],
+                    [nh as u32, 1, 1],
+                    256,
+                )
+                .map_err(|e| format!("mtp hm_qsa_attn_v2_rk4: {e}"))?;
         } else {
             let attn_args = [
                 KernelArg::Ptr(m.ws.qsa_attn),
