@@ -1579,6 +1579,8 @@ pub struct GpuModel {
     /// `qsa_max_ctx`. Short sessions allocate only a fraction of the max context
     /// and the freed VRAM becomes expert cache slots.
     qsa_kv_ctx: Cell<usize>,
+    /// P0-8: QSA KV/raw/pooled caches live in pinned host memory (long-context rk4v4).
+    host_kv: bool,
     /// Per-layer position up to which `k16`/`v16` are packed (`qsa_sparse_mt`).
     qsa_kv16_upto: RefCell<Vec<usize>>,
     rope_inv: u64, // [n_rot/2] f64 RoPE inverse frequencies
@@ -2027,13 +2029,37 @@ impl GpuModel {
             );
         }
         let max_ctx = max_ctx_req.clamp(QSA_MIN_CTX, QSA_MAX_CTX_LIMIT);
+        // P0-8 pinned host KV tier: for long-context rk4v4 sessions keep the
+        // QSA KV/raw/pooled caches in pinned host memory (device kernels access
+        // it over PCIe; ~11.5 MB read per decode token fits the PCIe budget).
+        // Short prompts keep KV in VRAM: auto-on only when max_ctx >= 16K,
+        // HAOMANA_HOST_KV=1 forces it, =0 disables it.
+        let host_kv = kv_quant == 3
+            && match std::env::var("HAOMANA_HOST_KV").ok().as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                // Auto: long-context configuration AND (known long prompt, or
+                // no prompt hint at load time such as the server's -s ctx).
+                _ => max_ctx >= 16384 && prefill_hint.map_or(true, |n| n >= 4096),
+            };
+        if host_kv {
+            eprintln!(
+                "[gpu] host KV tier: rk4v4 KV/raw/pooled in pinned host memory (ctx={max_ctx}, device kernels access host memory over PCIe)"
+            );
+        }
         // Lazy QSA KV/raw cache: allocate a smaller initial capacity and grow
         // on demand (see ensure_qsa_kv_capacity); HAOMANA_QKV_CTX overrides.
-        let kv_ctx = std::env::var("HAOMANA_QKV_CTX")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map(|v| v.clamp(32, max_ctx))
-            .unwrap_or_else(|| max_ctx.min(2048));
+        // Host-tier caches are allocated at full context up front (no VRAM
+        // growth / pool release).
+        let kv_ctx = if host_kv {
+            max_ctx
+        } else {
+            std::env::var("HAOMANA_QKV_CTX")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .map(|v| v.clamp(32, max_ctx))
+                .unwrap_or_else(|| max_ctx.min(2048))
+        };
         let max_bid = max_ctx / cfg.idx_block.max(1);
         let inv_freq: Vec<f64> = (0..cfg.n_rot / 2)
             .map(|i| (cfg.rope_theta as f64).powf(-2.0 * i as f64 / cfg.n_rot as f64))
@@ -2123,66 +2149,51 @@ impl GpuModel {
                     upload_f32_vec(&be, &host_vec(g, &format!("blk.{layer}.indexer.q_norm.weight"))?)?;
                 let ik_norm =
                     upload_f32_vec(&be, &host_vec(g, &format!("blk.{layer}.indexer.k_norm.weight"))?)?;
+                let alloc_kv = |bytes: usize, what: &str| -> Result<u64, String> {
+                    if host_kv {
+                        be.alloc_host_pinned(bytes)
+                            .map_err(|e| format!("alloc host {what} L{layer}: {e}"))
+                    } else {
+                        be.alloc_device(bytes)
+                            .map_err(|e| format!("alloc {what} L{layer}: {e}"))
+                    }
+                };
                 let (k_cache, v_cache, k_q, k_s, v_q, v_s) = if kv_quant == 0 {
-                    let kc = be
-                        .alloc_device(kv_ctx * nkv * hd * 4)
-                        .map_err(|e| format!("alloc qsa k cache L{layer}: {e}"))?;
-                    let vc = be
-                        .alloc_device(kv_ctx * nkv * hd * 4)
-                        .map_err(|e| format!("alloc qsa v cache L{layer}: {e}"))?;
+                    let kc = alloc_kv(kv_ctx * nkv * hd * 4, "qsa k cache")?;
+                    let vc = alloc_kv(kv_ctx * nkv * hd * 4, "qsa v cache")?;
                     (kc, vc, 0u64, 0u64, 0u64, 0u64)
                 } else if kv_quant == 3 {
                     // rk4v4: packed 4-bit codes (hd/2 bytes per head) + fp16
                     // scales (K: 4 per head, V: 8 per head).
-                    let k_q = be
-                        .alloc_device(kv_ctx * nkv * (hd / 2))
-                        .map_err(|e| format!("alloc qsa k_q(rk4) L{layer}: {e}"))?;
-                    let k_s = be
-                        .alloc_device(kv_ctx * nkv * (hd / 64) * 2)
-                        .map_err(|e| format!("alloc qsa k_s(rk4) L{layer}: {e}"))?;
-                    let v_q = be
-                        .alloc_device(kv_ctx * nkv * (hd / 2))
-                        .map_err(|e| format!("alloc qsa v_q(rk4) L{layer}: {e}"))?;
-                    let v_s = be
-                        .alloc_device(kv_ctx * nkv * (hd / 32) * 2)
-                        .map_err(|e| format!("alloc qsa v_s(rk4) L{layer}: {e}"))?;
+                    let k_q = alloc_kv(kv_ctx * nkv * (hd / 2), "qsa k_q(rk4)")?;
+                    let k_s = alloc_kv(kv_ctx * nkv * (hd / 64) * 2, "qsa k_s(rk4)")?;
+                    let v_q = alloc_kv(kv_ctx * nkv * (hd / 2), "qsa v_q(rk4)")?;
+                    let v_s = alloc_kv(kv_ctx * nkv * (hd / 32) * 2, "qsa v_s(rk4)")?;
                     (0u64, 0u64, k_q, k_s, v_q, v_s)
                 } else {
                     let ngrp = hd / 64;
                     let code_bytes = kv_ctx * nkv * hd;
                     let scale_bytes = kv_ctx * nkv * ngrp * 2;
-                    let k_q = be
-                        .alloc_device(code_bytes)
-                        .map_err(|e| format!("alloc qsa k_q L{layer}: {e}"))?;
-                    let k_s = be
-                        .alloc_device(scale_bytes)
-                        .map_err(|e| format!("alloc qsa k_s L{layer}: {e}"))?;
+                    let k_q = alloc_kv(code_bytes, "qsa k_q")?;
+                    let k_s = alloc_kv(scale_bytes, "qsa k_s")?;
                     let (v_q, v_s) = if kv_quant == 1 {
                         (
-                            be.alloc_device(code_bytes)
-                                .map_err(|e| format!("alloc qsa v_q L{layer}: {e}"))?,
-                            be.alloc_device(scale_bytes)
-                                .map_err(|e| format!("alloc qsa v_s L{layer}: {e}"))?,
+                            alloc_kv(code_bytes, "qsa v_q")?,
+                            alloc_kv(scale_bytes, "qsa v_s")?,
                         )
                     } else {
                         let vq_bytes = kv_ctx * nkv * (hd / 32) * 18;
                         (
-                            be.alloc_device(vq_bytes)
-                                .map_err(|e| format!("alloc qsa v_q4 L{layer}: {e}"))?,
-                            be.alloc_device(scale_bytes)
-                                .map_err(|e| format!("alloc qsa v_s(dummy) L{layer}: {e}"))?,
+                            alloc_kv(vq_bytes, "qsa v_q4")?,
+                            alloc_kv(scale_bytes, "qsa v_s(dummy)")?,
                         )
                     };
                     (0u64, 0u64, k_q, k_s, v_q, v_s)
                 };
-                let raw_cache = be
-                    .alloc_device(kv_ctx * idim * 2)
-                    .map_err(|e| format!("alloc qsa raw cache L{layer}: {e}"))?;
+                let raw_cache = alloc_kv(kv_ctx * idim * 2, "qsa raw cache")?;
                 let rblk = cfg.idx_block.max(1);
                 let pooled_blocks = kv_ctx / rblk + 2;
-                let pooled = be
-                    .alloc_device(pooled_blocks * idim * 2)
-                    .map_err(|e| format!("alloc qsa pooled L{layer}: {e}"))?;
+                let pooled = alloc_kv(pooled_blocks * idim * 2, "qsa pooled")?;
                 let dead = be
                     .alloc_device(idim * 4)
                     .map_err(|e| format!("alloc qsa dead key L{layer}: {e}"))?;
@@ -3468,6 +3479,7 @@ impl GpuModel {
             prefill_qsa_ok,
             qsa_devs: RefCell::new(qsa_devs),
             qsa_kv_ctx: Cell::new(kv_ctx),
+            host_kv,
             qsa_kv16_upto: RefCell::new(vec![0usize; cfg.n_layer]),
             rope_inv,
             rope_tab,
@@ -3925,6 +3937,34 @@ impl GpuModel {
                     30 => bytes >= 8 * 1024 * 1024,
                     _ => false,
                 };
+                if big
+                    && esimd_aligned(w.ty, w.k)
+                    && std::env::var("HAOMANA_GEMV_R2").ok().as_deref() != Some("0")
+                    && w.ty == 8
+                    && w.n % 2 == 0
+                    && w.k % 256 == 0
+                    && (w.ptr & 15) == 0
+                {
+                    // 2-row-per-thread Q8_0 kernel: shares each x chunk across
+                    // two weight rows (doubles memory-level parallelism).
+                    let grid = (w.n / 2).div_ceil(32).max(1) as u32;
+                    return self
+                        .be
+                        .launch_wg(
+                            "esimd_q8_r2",
+                            &[
+                                KernelArg::Ptr(y),
+                                KernelArg::Ptr(x),
+                                KernelArg::Ptr(w.ptr),
+                                KernelArg::U64((w.n as u64) | ((w.k as u64) << 32)),
+                                KernelArg::U32(flags),
+                                KernelArg::F32(0.0),
+                            ],
+                            [grid, 1, 1],
+                            32,
+                        )
+                        .map_err(|e| format!("launch esimd_q8_r2: {e}"));
+                }
                 if big && esimd_aligned(w.ty, w.k) {
                     let grid = w.n.div_ceil(32).max(1) as u32;
                     return self
@@ -4025,6 +4065,37 @@ impl GpuModel {
             if total_n > 0 && !has_zero {
                 if let Some(name) = typed(ty) {
                     let ks = esimd_batch_ks(ty, total_n);
+                    let r2_min = std::env::var("HAOMANA_BATCH_R2_MIN")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(2048);
+                    let r2 = std::env::var("HAOMANA_BATCH_R2").ok().as_deref() != Some("0")
+                        && ks == 1
+                        && total_n >= r2_min
+                        && (ty == 8 || ty == 13);
+                    if r2 {
+                        // 2-row-per-thread variant for large same-type runs.
+                        let name2 = if ty == 8 { "esimd_batch_q8_r2" } else { "esimd_batch_q5k_r2" };
+                        let pairs: usize = (i..j).map(|k| (ns[k] as usize + 1) / 2).sum();
+                        let pack: u64 = (cnt as u64)
+                            | (1u64 << 8)
+                            | ((pos as u64) << 14)
+                            | ((total_n as u64) << 34);
+                        let grid = (pairs.div_ceil(32).max(1)) as u32;
+                        let mut args = vec![
+                            KernelArg::Ptr(desc_buf + (i * 64) as u64),
+                            KernelArg::U64(pack),
+                        ];
+                        for k in 0..8 {
+                            let idx = if k < cnt { i + k } else { i };
+                            args.push(KernelArg::Ptr(g(ys[idx], y0)));
+                        }
+                        self.be
+                            .launch_wg(name2, &args, [grid, 1, 1], 32)
+                            .map_err(|e| format!("{name2}: {e}"))?;
+                        i = j;
+                        continue;
+                    }
                     let rows_per_wg = 32 / ks as usize;
                     let pack: u64 = (cnt as u64)
                         | ((ks as u64) << 8)

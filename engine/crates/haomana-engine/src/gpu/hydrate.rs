@@ -154,6 +154,9 @@ impl GpuModel {
         if self.mtp.is_some() || self.dflash.is_some() {
             return Err("hydration: MTP/DFlash sessions are not supported".into());
         }
+        if self.host_kv {
+            return Err("hydration: host KV tier sessions are not supported".into());
+        }
         let t0 = std::time::Instant::now();
         let cfg = &self.model.cfg;
         let pos = s.pos;
@@ -397,6 +400,9 @@ impl GpuModel {
     pub fn load_session(&self, s: &mut Session, path: &Path) -> Result<(Vec<f32>, HydrationStats), String> {
         if self.mtp.is_some() || self.dflash.is_some() {
             return Err("hydration: MTP/DFlash sessions are not supported".into());
+        }
+        if self.host_kv {
+            return Err("hydration: host KV tier sessions are not supported".into());
         }
         let t0 = std::time::Instant::now();
         let cfg = &self.model.cfg;

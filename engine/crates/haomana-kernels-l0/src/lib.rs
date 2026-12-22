@@ -200,6 +200,9 @@ mod imp {
         ("_ZTSN7hmesimd12MoeDownQ4KMtE", "esimd_moe_down_mt"),
         ("_ZTSN7hmesimd12DenseGemvMt4E", "esimd_gemv_mt4"),
         ("_ZTSN7hmesimd12DenseGemvMt2E", "esimd_gemv_mt2"),
+        ("_ZTSN7hmesimd13DenseGemvQ8R2E", "esimd_q8_r2"),
+        ("_ZTSN7hmesimd16DenseGemvBatch2RILi0EEE", "esimd_batch_q8_r2"),
+        ("_ZTSN7hmesimd16DenseGemvBatch2RILi1EEE", "esimd_batch_q5k_r2"),
     ];
     /// Kernel names inside XMX_BIN (SYCL AOT mangled typeinfo names).
     const XMX_KERNEL_NAMES: &[(&str, &str)] = &[

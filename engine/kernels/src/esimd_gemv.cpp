@@ -719,6 +719,83 @@ struct DenseGemv {
     }
 };
 
+// ---------------------------------------------------------------- 2-row Q8_0 single-token
+// Two rows per thread: the x chunk is loaded once and reused for both weight
+// rows, doubling the memory-level parallelism of the large Q8_0 projections
+// (gdn.out / qsa.o) without changing the per-row accumulation order.
+template <int B>
+static inline void q8_blk_r2(esimd::simd<uint8_t, 256>& A0, esimd::simd<uint8_t, 32>& C0,
+                             esimd::simd<uint8_t, 256>& A1, esimd::simd<uint8_t, 32>& C1,
+                             const float* xg,
+                             esimd::simd<float, 32>& acc0, esimd::simd<float, 32>& acc1) {
+    esimd::simd<uint8_t, 32> qu0, qu1;
+    if constexpr (B < 7) {
+        qu0 = cut32<2 + 34 * B>(A0);
+        qu1 = cut32<2 + 34 * B>(A1);
+    } else {
+        qu0 = C0;
+        qu1 = C1;
+    }
+    const float d0 = h2f(get_u16<34 * B>(A0));
+    const float d1 = h2f(get_u16<34 * B>(A1));
+    esimd::simd<int8_t, 32> qi0 = qu0.template bit_cast_view<int8_t>().read();
+    esimd::simd<int8_t, 32> qi1 = qu1.template bit_cast_view<int8_t>().read();
+    esimd::simd<float, 32> qf0 = esimd::convert<float>(qi0) * d0;
+    esimd::simd<float, 32> qf1 = esimd::convert<float>(qi1) * d1;
+    esimd::simd<float, 32> xv = esimd::block_load<float, 32>(xg + 32 * B, kX16);
+    acc0 += qf0 * xv;
+    acc1 += qf1 * xv;
+}
+
+struct DenseGemvQ8R2 {
+    float* y;
+    const float* x;
+    const uint8_t* w;
+    uint64_t nk;
+    uint32_t flags;
+    float aux;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int N = (int)(uint32_t)nk;
+        const int K = (int)(uint32_t)(nk >> 32);
+        const int row_bytes = (K >> 5) * 34;
+        const int r0 = ((int)it.get_group(0) * 32 + (int)it.get_local_id(0)) * 2;
+        if (r0 >= N) return;
+        const uint8_t* w0 = w + (size_t)r0 * (size_t)row_bytes;
+        const uint8_t* w1 = w0 + row_bytes;
+        const bool aligned = ((uintptr_t)w0 & 15u) == 0u && ((uintptr_t)w1 & 15u) == 0u;
+        if (aligned && (K & 255) == 0) {
+            esimd::simd<float, 32> acc0 = 0.0f, acc1 = 0.0f;
+            const int ng = K >> 8;
+            for (int g = 0; g < ng; ++g) {
+                const uint8_t* p0 = w0 + (size_t)g * 272u;
+                const uint8_t* p1 = w1 + (size_t)g * 272u;
+                esimd::simd<uint8_t, 256> A0 = esimd::block_load<uint8_t, 256>(p0, kW16);
+                esimd::simd<uint8_t, 32> C0 = esimd::block_load<uint8_t, 32>(p0 + 240, kW16);
+                esimd::simd<uint8_t, 256> A1 = esimd::block_load<uint8_t, 256>(p1, kW16);
+                esimd::simd<uint8_t, 32> C1 = esimd::block_load<uint8_t, 32>(p1 + 240, kW16);
+                const float* xg = x + (size_t)g * 256u;
+                q8_blk_r2<0>(A0, C0, A1, C1, xg, acc0, acc1);
+                q8_blk_r2<1>(A0, C0, A1, C1, xg, acc0, acc1);
+                q8_blk_r2<2>(A0, C0, A1, C1, xg, acc0, acc1);
+                q8_blk_r2<3>(A0, C0, A1, C1, xg, acc0, acc1);
+                q8_blk_r2<4>(A0, C0, A1, C1, xg, acc0, acc1);
+                q8_blk_r2<5>(A0, C0, A1, C1, xg, acc0, acc1);
+                q8_blk_r2<6>(A0, C0, A1, C1, xg, acc0, acc1);
+                q8_blk_r2<7>(A0, C0, A1, C1, xg, acc0, acc1);
+            }
+            y[r0] = epilogue(reduce32(acc0), flags, aux);
+            y[r0 + 1] = epilogue(reduce32(acc1), flags, aux);
+        } else {
+            for (int rr = 0; rr < 2; ++rr) {
+                const uint8_t* wr = (rr == 0) ? w0 : w1;
+                float out[1];
+                row_dot_multi<0, 1>(wr, x, 0, 0, K >> 5, 1, out);
+                y[r0 + rr] = epilogue(out[0], flags, aux);
+            }
+        }
+    }
+};
+
 // ---------------------------------------------------------------- multi-token kernel
 // Up to 4 tokens per work-group; each weight block decodes once for all 4 rows.
 // args: y, x, w, nk (n | k<<32), flags_ks (flags | ks<<8), aux, m, x_stride, y_stride.
@@ -1176,6 +1253,195 @@ struct DenseGemvBatchT {
             float* y = (float*)((uint8_t*)ybase + (size_t)pos * (size_t)y_pos_stride);
             y[row] = epilogue(tot, flags, aux);
         }
+    }
+};
+
+// ---------------------------------------------------------------- 2-row batch (Q8_0 / Q5_K)
+// Same batch mapping as DenseGemvBatchT but each thread owns a pair of
+// consecutive rows of the SAME descriptor, so each decoded x chunk feeds two
+// weight rows (measured +11-19% bandwidth on the large decode projections).
+template <int B>
+static inline void q8_blk_r2b(esimd::simd<uint8_t, 256>& A0, esimd::simd<uint8_t, 32>& C0,
+                              esimd::simd<uint8_t, 256>& A1, esimd::simd<uint8_t, 32>& C1,
+                              const float* xg,
+                              esimd::simd<float, 32>& acc0, esimd::simd<float, 32>& acc1) {
+    esimd::simd<uint8_t, 32> qu0, qu1;
+    if constexpr (B < 7) {
+        qu0 = cut32<2 + 34 * B>(A0);
+        qu1 = cut32<2 + 34 * B>(A1);
+    } else {
+        qu0 = C0;
+        qu1 = C1;
+    }
+    const float d0 = h2f(get_u16<34 * B>(A0));
+    const float d1 = h2f(get_u16<34 * B>(A1));
+    esimd::simd<int8_t, 32> qi0 = qu0.template bit_cast_view<int8_t>().read();
+    esimd::simd<int8_t, 32> qi1 = qu1.template bit_cast_view<int8_t>().read();
+    esimd::simd<float, 32> qf0 = esimd::convert<float>(qi0) * d0;
+    esimd::simd<float, 32> qf1 = esimd::convert<float>(qi1) * d1;
+    esimd::simd<float, 32> xv = esimd::block_load<float, 32>(xg + 32 * B, kX16);
+    acc0 += qf0 * xv;
+    acc1 += qf1 * xv;
+}
+
+static inline void q8_groups_r2(const uint8_t* p0, const uint8_t* p1, const float* x, int ng,
+                                esimd::simd<float, 32>& acc0, esimd::simd<float, 32>& acc1) {
+    for (int g = 0; g < ng; ++g) {
+        const uint8_t* a = p0 + (size_t)g * 272u;
+        const uint8_t* b = p1 + (size_t)g * 272u;
+        esimd::simd<uint8_t, 256> A0 = esimd::block_load<uint8_t, 256>(a, kW16);
+        esimd::simd<uint8_t, 32> C0 = esimd::block_load<uint8_t, 32>(a + 240, kW16);
+        esimd::simd<uint8_t, 256> A1 = esimd::block_load<uint8_t, 256>(b, kW16);
+        esimd::simd<uint8_t, 32> C1 = esimd::block_load<uint8_t, 32>(b + 240, kW16);
+        const float* xg = x + (size_t)g * 256u;
+        q8_blk_r2b<0>(A0, C0, A1, C1, xg, acc0, acc1);
+        q8_blk_r2b<1>(A0, C0, A1, C1, xg, acc0, acc1);
+        q8_blk_r2b<2>(A0, C0, A1, C1, xg, acc0, acc1);
+        q8_blk_r2b<3>(A0, C0, A1, C1, xg, acc0, acc1);
+        q8_blk_r2b<4>(A0, C0, A1, C1, xg, acc0, acc1);
+        q8_blk_r2b<5>(A0, C0, A1, C1, xg, acc0, acc1);
+        q8_blk_r2b<6>(A0, C0, A1, C1, xg, acc0, acc1);
+        q8_blk_r2b<7>(A0, C0, A1, C1, xg, acc0, acc1);
+    }
+}
+
+template <int U, int HIGH>
+static inline void q5k_half_r2(esimd::simd<uint8_t, 128>& qs0, esimd::simd<uint8_t, 32>& hb0,
+                               const Q5KScales& sc0, float d0, float dmin0,
+                               esimd::simd<uint8_t, 128>& qs1, esimd::simd<uint8_t, 32>& hb1,
+                               const Q5KScales& sc1, float d1, float dmin1, const float* xb,
+                               esimd::simd<float, 32>& acc0, esimd::simd<float, 32>& acc1) {
+    constexpr int J = 2 * U + HIGH;
+    const float dl0 = d0 * (float)sc0.sv[J];
+    const float ml0 = dmin0 * (float)sc0.mv[J];
+    const float dl1 = d1 * (float)sc1.sv[J];
+    const float ml1 = dmin1 * (float)sc1.mv[J];
+    esimd::simd<uint8_t, 32> qb0 = qs0.template select<32, 1>(32 * U).read();
+    esimd::simd<uint8_t, 32> qb1 = qs1.template select<32, 1>(32 * U).read();
+    esimd::simd<uint8_t, 32> low0, low1;
+    if constexpr (HIGH) {
+        low0 = qb0 >> (uint8_t)4;
+        low1 = qb1 >> (uint8_t)4;
+    } else {
+        low0 = qb0 & (uint8_t)15;
+        low1 = qb1 & (uint8_t)15;
+    }
+    esimd::simd<uint8_t, 32> qv0 = low0 | hbit4<J>(hb0);
+    esimd::simd<uint8_t, 32> qv1 = low1 | hbit4<J>(hb1);
+    esimd::simd<float, 32> wv0 = esimd::convert<float>(qv0) * dl0 - ml0;
+    esimd::simd<float, 32> wv1 = esimd::convert<float>(qv1) * dl1 - ml1;
+    const float* xp = xb + 64 * U + 32 * HIGH;
+    esimd::simd<float, 32> xv = esimd::block_load<float, 32>(xp, kX16);
+    acc0 += wv0 * xv;
+    acc1 += wv1 * xv;
+}
+
+static inline void q5k_blocks_r2(const uint8_t* b0, const uint8_t* b1, const float* x, int nb,
+                                 esimd::simd<float, 32>& acc0, esimd::simd<float, 32>& acc1) {
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk0 = b0 + (size_t)i * 176u;
+        const uint8_t* blk1 = b1 + (size_t)i * 176u;
+        esimd::simd<uint8_t, 16> H0 = esimd::block_load<uint8_t, 16>(blk0, kW16);
+        esimd::simd<uint8_t, 32> hb0 = esimd::block_load<uint8_t, 32>(blk0 + 16, kW16);
+        esimd::simd<uint8_t, 128> qs0 = esimd::block_load<uint8_t, 128>(blk0 + 48, kW16);
+        esimd::simd<uint8_t, 16> H1 = esimd::block_load<uint8_t, 16>(blk1, kW16);
+        esimd::simd<uint8_t, 32> hb1 = esimd::block_load<uint8_t, 32>(blk1 + 16, kW16);
+        esimd::simd<uint8_t, 128> qs1 = esimd::block_load<uint8_t, 128>(blk1 + 48, kW16);
+        const Q5KScales sc0 = q5k_scales(H0);
+        const Q5KScales sc1 = q5k_scales(H1);
+        const float d0 = h2f(get_u16<0>(H0));
+        const float dm0 = h2f(get_u16<2>(H0));
+        const float d1 = h2f(get_u16<0>(H1));
+        const float dm1 = h2f(get_u16<2>(H1));
+        const float* xb = x + (size_t)i * 256u;
+        q5k_half_r2<0, 0>(qs0, hb0, sc0, d0, dm0, qs1, hb1, sc1, d1, dm1, xb, acc0, acc1);
+        q5k_half_r2<0, 1>(qs0, hb0, sc0, d0, dm0, qs1, hb1, sc1, d1, dm1, xb, acc0, acc1);
+        q5k_half_r2<1, 0>(qs0, hb0, sc0, d0, dm0, qs1, hb1, sc1, d1, dm1, xb, acc0, acc1);
+        q5k_half_r2<1, 1>(qs0, hb0, sc0, d0, dm0, qs1, hb1, sc1, d1, dm1, xb, acc0, acc1);
+        q5k_half_r2<2, 0>(qs0, hb0, sc0, d0, dm0, qs1, hb1, sc1, d1, dm1, xb, acc0, acc1);
+        q5k_half_r2<2, 1>(qs0, hb0, sc0, d0, dm0, qs1, hb1, sc1, d1, dm1, xb, acc0, acc1);
+        q5k_half_r2<3, 0>(qs0, hb0, sc0, d0, dm0, qs1, hb1, sc1, d1, dm1, xb, acc0, acc1);
+        q5k_half_r2<3, 1>(qs0, hb0, sc0, d0, dm0, qs1, hb1, sc1, d1, dm1, xb, acc0, acc1);
+    }
+}
+
+template <int KIND>
+struct DenseGemvBatch2R {
+    const BatchDescDev* descs;
+    uint64_t pack;
+    float* y0;
+    float* y1;
+    float* y2;
+    float* y3;
+    float* y4;
+    float* y5;
+    float* y6;
+    float* y7;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const uint32_t ndesc = (uint32_t)(pack & 0xffu);
+        const uint32_t pos = (uint32_t)((pack >> 14) & 0xfffffu);
+        const int pidx = (int)it.get_group(0) * 32 + (int)it.get_local_id(0);
+        uint32_t di = 0u;
+        int pair_off = 0;
+        while (di < ndesc) {
+            const int dn = (int)descs[di].n;
+            const int dp = (dn + 1) >> 1;
+            if (pidx < pair_off + dp) break;
+            pair_off += dp;
+            di++;
+        }
+        if (di >= ndesc) return;
+        const BatchDescDev* dp = descs + di;
+        const int pair_local = pidx - pair_off;
+        const int row0 = pair_local * 2;
+        const bool valid0 = row0 < (int)dp->n;
+        const bool valid1 = row0 + 1 < (int)dp->n;
+        if (!valid0) return;
+        const int k = (int)dp->k;
+        const uint32_t flags = dp->flags;
+        const float aux = sycl::bit_cast<float>(dp->aux);
+        const uint32_t y_pos_stride = dp->y_pos_stride;
+        const int rb = (int)dp->row_bytes;
+        const uint8_t* w0 = (const uint8_t*)dp->w + (size_t)row0 * (size_t)rb;
+        const uint8_t* w1 = valid1 ? w0 + rb : w0;
+        const float* x = (const float*)dp->x;
+        float s0 = 0.0f, s1 = 0.0f;
+        int cnt = k >> 5;
+        if constexpr (KIND == 0) {
+            const bool aligned = ((uintptr_t)w0 & 15u) == 0u && ((uintptr_t)w1 & 15u) == 0u;
+            if (aligned && (k & 255) == 0) {
+                esimd::simd<float, 32> a0 = 0.0f, a1 = 0.0f;
+                q8_groups_r2(w0, w1, x, k >> 8, a0, a1);
+                s0 = reduce32(a0);
+                s1 = reduce32(a1);
+            } else {
+                float o0[1], o1[1];
+                row_dot_multi<0, 1>(w0, x, 0, 0, cnt, 1, o0);
+                row_dot_multi<0, 1>(w1, x, 0, 0, cnt, 1, o1);
+                s0 = o0[0];
+                s1 = o1[0];
+            }
+        } else {
+            const bool aligned = ((uintptr_t)w0 & 15u) == 0u && ((uintptr_t)w1 & 15u) == 0u;
+            if (aligned && (k & 255) == 0) {
+                esimd::simd<float, 32> a0 = 0.0f, a1 = 0.0f;
+                q5k_blocks_r2(w0, w1, x, k >> 8, a0, a1);
+                s0 = reduce32(a0);
+                s1 = reduce32(a1);
+            } else {
+                float o0[1], o1[1];
+                row_dot_multi<1, 1>(w0, x, 0, 0, cnt, 1, o0);
+                row_dot_multi<1, 1>(w1, x, 0, 0, cnt, 1, o1);
+                s0 = o0[0];
+                s1 = o1[0];
+            }
+        }
+        float* ybase = (di == 0) ? y0 : (di == 1) ? y1 : (di == 2) ? y2 : (di == 3) ? y3
+                     : (di == 4) ? y4 : (di == 5) ? y5 : (di == 6) ? y6 : y7;
+        float* y = (float*)((uint8_t*)ybase + (size_t)pos * (size_t)y_pos_stride);
+        y[row0] = epilogue(s0, flags, aux);
+        if (valid1) y[row0 + 1] = epilogue(s1, flags, aux);
     }
 };
 
@@ -1705,6 +1971,14 @@ HM_DEFINE_SINGLE(q5k, 1)
 HM_DEFINE_SINGLE(q6k, 2)
 HM_DEFINE_SINGLE(bf16, 3)
 
+extern "C" void hm_esimd_launch_q8_r2(sycl::queue* q, const float* x, const uint8_t* w,
+                                      float* y, uint64_t nk, uint32_t flags, float aux) {
+    const int N = (int)(uint32_t)nk;
+    const size_t wgs = (size_t)((N + 63) / 64);
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
+                    DenseGemvQ8R2{y, x, w, nk, flags, aux});
+}
+
 #define HM_DEFINE_MT(NAME, KIND)                                                            \
     extern "C" void hm_esimd_launch_mt_##NAME(sycl::queue* q, const float* x,               \
                                               const uint8_t* w, float* y, uint64_t nk,      \
@@ -1763,6 +2037,23 @@ HM_DEFINE_BATCH_T(q8, 0)
 HM_DEFINE_BATCH_T(q5k, 1)
 HM_DEFINE_BATCH_T(q6k, 2)
 HM_DEFINE_BATCH_T(bf16, 3)
+
+#define HM_DEFINE_BATCH2R(NAME, KIND)                                                      \
+    extern "C" void hm_esimd_launch_batch2r_##NAME(                                        \
+        sycl::queue* q, const BatchDescDev* descs, uint64_t pack, float* y0, float* y1,    \
+        float* y2, float* y3, float* y4, float* y5, float* y6, float* y7) {                \
+        const uint32_t ndesc = (uint32_t)(pack & 0xffu);                                   \
+        int pairs = 0;                                                                     \
+        for (uint32_t i = 0; i < ndesc; ++i) pairs += ((int)descs[i].n + 1) >> 1;          \
+        const size_t wgs = (size_t)((pairs + 31) / 32);                                    \
+        q->parallel_for(sycl::nd_range<1>(sycl::range<1>(wgs * 32),                        \
+                                          sycl::range<1>(32)),                             \
+                        DenseGemvBatch2R<KIND>{descs, pack, y0, y1, y2, y3, y4, y5, y6,    \
+                                               y7});                                      \
+    }
+
+HM_DEFINE_BATCH2R(q8, 0)
+HM_DEFINE_BATCH2R(q5k, 1)
 
 extern "C" void hm_esimd_launch_moe_gu_act(sycl::queue* q, float* acts, const float* x,
                                            const uint64_t* bases, int n, int ff, int h,

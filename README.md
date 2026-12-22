@@ -252,6 +252,11 @@ python scripts\test_session.py --rounds 20 --port 8814
 | `HAOMANA_TRIM_WS` | 关 | `=1` 启用后台空闲工作集裁剪线程（不再阻塞 decode/请求；配合 `HAOMANA_TRIM_IDLE_MS`，默认 3000 ms） |
 | `HAOMANA_HYD_PROF` | 关 | `=1` 打印会话水合分阶段耗时（read/hash/kv_grow/state/cache） |
 | `HAOMANA_MOE_TAIL` | 关 | `=1` 实验性 MoE 尾部同小核（f400 实测 +0.30 s，负结果，默认关） |
+| `HAOMANA_HOST_KV` | 自动 | rk4v4 长上下文 KV/raw/pooled 放 pinned host（`=1` 强制开/`=0` 关；默认 长 ctx≥16K 且长提示/无提示时自动开，短 prompt 不启用） |
+| `HAOMANA_MAX_SEQ` | 8192 | 仅供 gpu_gen 测试：覆盖模型上下文容量（配合 host KV/长上下文验证） |
+| `HAOMANA_GEMV_R2` | 开 | Q8_0 单矩阵解码 GEMV 用 2 行/线程核 `esimd_q8_r2`（+11~19% 带宽；`=0` 回退单行核） |
+| `HAOMANA_BATCH_R2` | 开 | 大批量同型 Q8_0/Q5_K 解码 run 用 2 行/线程批量核（`=0` 回退） |
+| `HAOMANA_BATCH_R2_MIN` | 2048 | 批量 2 行核启用的最小总行数 |
 | `HAOMANA_GDN_SPLIT_N` | 2 | GDN step5 预填充 split 数（`=4` 试验；实测持平，默认 2） |
 | `HAOMANA_PFILL_NO_FILL` / `HAOMANA_CACHE_FREEZE` | 关 | 水合/缓存对照诊断：跳过快照 prefill 缓存填充 / 冻结 LFU 增删槽 |
 | `HAOMANA_VRAM_BUDGET_MB` | 自动（DXGI，上限 7000） | 显存预算；显存用太满会触发 WDDM 换出导致变慢 |

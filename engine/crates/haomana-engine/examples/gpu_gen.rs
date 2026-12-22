@@ -144,10 +144,14 @@ fn main() {
     } else {
         haomana_engine::gpu::resolve_dflash_dir(std::path::Path::new(&model_path), false)
     };
+    let ctx_cap: usize = std::env::var("HAOMANA_MAX_SEQ")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(8192);
     let model = GpuModel::load_with_spec_for_prompt(
         &model_path,
         ple_path.as_deref(),
-        8192,
+        ctx_cap,
         mtp_dir.as_deref(),
         mtp_drafts,
         dflash_dir.as_deref(),
