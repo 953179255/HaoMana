@@ -539,6 +539,7 @@ pub(super) fn load_mtp(
         qsa_attn: attn,
         qsa_kf: 0,
         qsa_vf: 0,
+        qsa_ikf: 0,
         qsa_scores: 0,
         qsa_logits,
         qsa_ids: 0,

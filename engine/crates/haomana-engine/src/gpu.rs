@@ -701,8 +701,8 @@ struct QsaDev {
     k_s: u64,       // fp16 scales [max_ctx][nkv][hd/64]
     v_q: u64,       // int8 codes or q4_0 blocks (kv_quant != 0)
     v_s: u64,       // fp16 scales [max_ctx][nkv][hd/64] (int8 V)
-    raw_cache: u64, // [max_ctx][idim] raw indexer keys
-    pooled: u64,    // [max_bid][idim] pooled+normed+roped indexer keys
+    raw_cache: u64, // [max_ctx][idim] raw indexer keys (bf16, 2 B/elem)
+    pooled: u64,    // [max_bid][idim] pooled+normed+roped indexer keys (bf16)
     dead: u64,      // [idim] normed+roped key of token 0 (spare for tail cells)
 }
 
@@ -827,6 +827,7 @@ struct Ws {
     qsa_attn: u64,     // [nh, hd] gated attention output
     qsa_kf: u64,       // [nkv, hd] raw K projection scratch (quantized KV path)
     qsa_vf: u64,       // [nkv, hd] raw V projection scratch (quantized KV path)
+    qsa_ikf: u64,      // [idim] raw indexer K projection scratch (bf16 convert source)
     qsa_scores: u64,   // [max_bid + 1] indexer block scores (+ dead key)
     qsa_logits: u64,   // [nh, max_ctx] attention score scratch
     qsa_ids: u64,      // [max_ctx] selected indexer cell ids (u32)
@@ -872,6 +873,7 @@ struct WsOff {
     qsa_attn: usize,
     qsa_kf: usize,
     qsa_vf: usize,
+    qsa_ikf: usize,
     bases: usize,
     cpu_partial: usize,
     total: usize,
@@ -2061,12 +2063,12 @@ impl GpuModel {
                     (0u64, 0u64, k_q, k_s, v_q, v_s)
                 };
                 let raw_cache = be
-                    .alloc_device(kv_ctx * idim * 4)
+                    .alloc_device(kv_ctx * idim * 2)
                     .map_err(|e| format!("alloc qsa raw cache L{layer}: {e}"))?;
                 let rblk = cfg.idx_block.max(1);
                 let pooled_blocks = kv_ctx / rblk + 2;
                 let pooled = be
-                    .alloc_device(pooled_blocks * idim * 4)
+                    .alloc_device(pooled_blocks * idim * 2)
                     .map_err(|e| format!("alloc qsa pooled L{layer}: {e}"))?;
                 let dead = be
                     .alloc_device(idim * 4)
@@ -2611,6 +2613,7 @@ impl GpuModel {
             qsa_attn: f32buf(nh * hd, "qsa_attn")?,
             qsa_kf: f32buf(nkv * hd, "qsa_kf")?,
             qsa_vf: f32buf(nkv * hd, "qsa_vf")?,
+            qsa_ikf: f32buf(idim, "qsa_ikf")?,
             qsa_scores: f32buf(max_bid + 2, "qsa_scores")?,
             qsa_logits: f32buf(nh * max_ctx, "qsa_logits")?,
             qsa_ids: f32buf(max_ctx, "qsa_ids")?,
@@ -2688,7 +2691,8 @@ impl GpuModel {
             let qsa_iq = qsa_attn + a16(nh * hd);
             let qsa_kf = qsa_iq + a16(ikh * idim);
             let qsa_vf = qsa_kf + a16(nkv * hd);
-            let qsa_end = qsa_vf + a16(nkv * hd);
+            let qsa_ikf = qsa_vf + a16(nkv * hd);
+            let qsa_end = qsa_ikf + a16(idim);
             // MoE: gu and downs overlap (gu is dead once act finished; down
             // writes downs afterwards), acts sits after the larger of them so
             // it is disjoint from gu during act and from downs during down.
@@ -2705,7 +2709,7 @@ impl GpuModel {
                 beta_raw, dec, beta, h, gy, router, gu, acts, downs, weights,
                 g_gate, ple_emb, ple_key, ple_value, ple_key_n, ple_query_n,
                 ple_gated, ple_normed, qsa_qfull, qsa_qn, qsa_iq, qsa_attn,
-                qsa_kf, qsa_vf, bases, cpu_partial,
+                qsa_kf, qsa_vf, qsa_ikf, bases, cpu_partial,
                 total,
             }
         };
@@ -2946,7 +2950,7 @@ impl GpuModel {
                             desc_of(&k, ws.mixed, kdst, 0, 0.0, kstr),
                             desc_of(&v, ws.mixed, vdst, 0, 0.0, kstr),
                             desc_of(&iq, ws.mixed, ws.qsa_iq, 0, 0.0, 0),
-                            desc_of(&ik, ws.mixed, qd.raw_cache, 0, 0.0, (idim * 4) as u32),
+                            desc_of(&ik, ws.mixed, ws.qsa_ikf, 0, 0.0, 0),
                         ],
                         8192,
                     )?)
@@ -3140,8 +3144,8 @@ impl GpuModel {
             } else {
                 f32_kv_per_tok
             };
-            let raw_per_tok = idim * 4;
-            let pooled_per_tok = idim * 4 / cfg.idx_block.max(1);
+            let raw_per_tok = idim * 2;
+            let pooled_per_tok = idim * 2 / cfg.idx_block.max(1);
             (q_kv_per_tok + raw_per_tok + pooled_per_tok)
                 .saturating_mul(max_ctx.saturating_sub(kv_ctx))
                 .saturating_mul(qsa_n)
@@ -3175,10 +3179,12 @@ impl GpuModel {
             };
             let reclaim_total = kv_reclaim + mtp_kv_credit;
             let reclaim_cap = if max_ctx <= 16384 {
-                let f32_growth = (nkv * hd * 2 * 4 + idim * 4 + idim * 4 / cfg.idx_block.max(1))
+                // Credit at most the f32 lazy-KV growth (the same overcommit
+                // envelope the f32 default has always used), capped at 256 MB.
+                (nkv * hd * 2 * 4 + idim * 4 + idim * 4 / cfg.idx_block.max(1))
                     .saturating_mul(max_ctx.saturating_sub(kv_ctx))
-                    .saturating_mul(qsa_n);
-                f32_growth.min(256 * 1024 * 1024)
+                    .saturating_mul(qsa_n)
+                    .min(256 * 1024 * 1024)
             } else {
                 0
             };
@@ -3217,10 +3223,12 @@ impl GpuModel {
         // budget (device-lost during draft decode). Keep the credit for the
         // common <=16K case only.
         let reclaim_credit = if max_ctx <= 16384 {
-            let f32_growth = (nkv * hd * 2 * 4 + idim * 4 + idim * 4 / cfg.idx_block.max(1))
+            // Same overcommit envelope as the f32 default path: the lazy KV
+            // credit is repaid by pool slots freed as the context grows.
+            (nkv * hd * 2 * 4 + idim * 4 + idim * 4 / cfg.idx_block.max(1))
                 .saturating_mul(max_ctx.saturating_sub(kv_ctx))
-                .saturating_mul(qsa_n);
-            f32_growth.min(256 * 1024 * 1024)
+                .saturating_mul(qsa_n)
+                .min(256 * 1024 * 1024)
         } else {
             0
         };
@@ -4053,6 +4061,7 @@ impl GpuModel {
             qsa_attn: p(o.qsa_attn),
             qsa_kf: p(o.qsa_kf),
             qsa_vf: p(o.qsa_vf),
+            qsa_ikf: p(o.qsa_ikf),
             qsa_scores: self.ws.qsa_scores,
             qsa_logits: self.ws.qsa_logits,
             qsa_ids: self.ws.qsa_ids,
@@ -4785,8 +4794,8 @@ impl GpuModel {
             nkv * (hd + (hd / 64) * 2 + (hd / 32) * 2)
         } else {
             nkv * hd * 2 * 4
-        } + idim * 4
-            + idim * 4 / cfg.idx_block.max(1);
+        } + idim * 2
+            + idim * 2 / cfg.idx_block.max(1);
         let qsa_layers = self.qsa_devs.borrow().iter().filter(|d| d.is_some()).count();
         let growth_bytes = per_tok
             .saturating_mul(new_cap.saturating_sub(old_cap))
@@ -4844,17 +4853,17 @@ impl GpuModel {
                 nq.v_q = copy_grow(qd.v_q, vq_b, "v_q")?;
                 nq.v_s = copy_grow(qd.v_s, scale_b, "v_s")?;
             }
-            nq.raw_cache = copy_grow(qd.raw_cache, idim * 4, "raw_cache")?;
+            nq.raw_cache = copy_grow(qd.raw_cache, idim * 2, "raw_cache")?;
             let rblk = cfg.idx_block.max(1);
             let old_blocks = old_cap / rblk + 2;
             let new_blocks = new_cap / rblk + 2;
             let np = self
                 .be
-                .alloc_device(new_blocks * idim * 4)
+                .alloc_device(new_blocks * idim * 2)
                 .map_err(|e| format!("grow qsa pooled L{layer}: {e}"))?;
             if old_blocks > 0 && qd.pooled != 0 {
                 self.be
-                    .copy_d2d_async(np, qd.pooled, old_blocks * idim * 4)
+                    .copy_d2d_async(np, qd.pooled, old_blocks * idim * 2)
                     .map_err(|e| format!("grow copy qsa pooled L{layer}: {e}"))?;
                 self.be.sync_inner().map_err(|e| e.to_string())?;
                 let _ = self.be.free(qd.pooled);
@@ -4904,7 +4913,7 @@ impl GpuModel {
         } else {
             self.ws.qsa_vf
         };
-        let raw_dst = qd.raw_cache + (pos * idim) as u64 * 4;
+        let raw_dst = self.ws.qsa_ikf;
         let ys = [
             self.ws.qsa_qfull,
             kdst,
@@ -4919,6 +4928,23 @@ impl GpuModel {
         let tys = desc.tys;
         let ns = desc.ns;
         self.launch_hm_batch_dyn(desc.desc_buf, &ys, 5, &tys[..5], &ns[..5], self.prefill_qsa_ok)?;
+        self.bar()?;
+        // Compress the raw indexer key (f32 scratch -> bf16 raw_cache slot).
+        self.be
+            .launch_wg(
+                "hm_qsa_raw_bf16",
+                &[
+                    KernelArg::Ptr(qd.raw_cache + (pos * idim) as u64 * 2),
+                    KernelArg::Ptr(self.ws.qsa_ikf),
+                    KernelArg::U32(1),
+                    KernelArg::U32(idim as u32),
+                    KernelArg::U32(idim as u32),
+                    KernelArg::U32(idim as u32),
+                ],
+                [1, 1, 1],
+                256,
+            )
+            .map_err(|e| format!("hm_qsa_raw_bf16: {e}"))?;
         self.bar()?;
         self.qm(1601);
         self.qsa_post_proj(layer, pos, &self.ws)
@@ -4972,7 +4998,7 @@ impl GpuModel {
                     KernelArg::Ptr(ws.qsa_iq),
                     KernelArg::Ptr(qd.iq_norm),
                     KernelArg::Ptr(qd.dead),
-                    KernelArg::Ptr(qd.raw_cache),
+                    KernelArg::Ptr(ws.qsa_ikf),
                     KernelArg::Ptr(qd.ik_norm),
                     KernelArg::Ptr(invf),
                     KernelArg::U32(nkv as u32),
@@ -10956,7 +10982,7 @@ impl GpuModel {
                     KernelArg::Ptr(self.ws_field0(o.qsa_iq)),
                     KernelArg::Ptr(qd.iq_norm),
                     KernelArg::Ptr(qd.dead),
-                    KernelArg::Ptr(qd.raw_cache),
+                    KernelArg::Ptr(self.ws_field0(o.qsa_ikf)),
                     KernelArg::Ptr(qd.ik_norm),
                     KernelArg::Ptr(self.rope_inv),
                     KernelArg::U32(nkv as u32),
@@ -11244,14 +11270,14 @@ impl GpuModel {
             )?;
             self.launch_gemv_mt(
                 ik_w.ty,
-                qd.raw_cache + (pos0 * idim) as u64 * 4,
+                self.ws_field0(o.qsa_ikf),
                 mixed0,
                 &ik_w,
                 0,
                 0.0,
                 m,
                 stride,
-                idim,
+                stride,
             )?;
         } else {
             let layer_desc = self.prefill_qsa_desc
@@ -11263,7 +11289,7 @@ impl GpuModel {
                 let mut ys = [0u64; 8];
                 for b in 0..mm {
                     ys[2 * b] = self.ws_field0(o.qsa_iq) + ((g + b) * stride) as u64 * 4;
-                    ys[2 * b + 1] = qd.raw_cache + ((pos0 + g + b) * idim) as u64 * 4;
+                    ys[2 * b + 1] = self.ws_field0(o.qsa_ikf) + ((g + b) * stride) as u64 * 4;
                 }
                 for b in mm..4 {
                     ys[2 * b] = ys[0];
@@ -11281,6 +11307,24 @@ impl GpuModel {
                 g += mm;
             }
         }
+        self.bar()?;
+        // Compress the raw indexer keys of the chunk (f32 per-slot scratch ->
+        // bf16 raw_cache rows at pos0..pos0+m).
+        self.be
+            .launch_wg(
+                "hm_qsa_raw_bf16",
+                &[
+                    KernelArg::Ptr(qd.raw_cache + (pos0 * idim) as u64 * 2),
+                    KernelArg::Ptr(self.ws_field0(o.qsa_ikf)),
+                    KernelArg::U32(m as u32),
+                    KernelArg::U32(idim as u32),
+                    KernelArg::U32(idim as u32),
+                    KernelArg::U32(stride as u32),
+                ],
+                [(idim.div_ceil(256)) as u32, m as u32, 1],
+                256,
+            )
+            .map_err(|e| format!("hm_qsa_raw_bf16 (mt): {e}"))?;
         self.bar()?;
         self.pts(layer * PTS_PER_LAYER + 13);
         let cfg = &self.model.cfg;

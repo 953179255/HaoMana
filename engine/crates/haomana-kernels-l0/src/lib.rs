@@ -134,6 +134,7 @@ pub const KERNEL_NAMES: &[&str] = &[
     "hm_qsa_kv_quant_rk4",
     "hm_qsa_q_rot_rk4",
     "hm_qsa_attn_v2_rk4",
+    "hm_qsa_raw_bf16",
     "hm_df_rmsnorm",
     "hm_df_conv",
     "hm_df_qkv_rope",

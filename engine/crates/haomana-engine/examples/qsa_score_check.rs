@@ -23,15 +23,23 @@ fn main() {
         ((seed >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 0.6
     };
     let q: Vec<f32> = (0..m * stride_q).map(|_| rnd()).collect();
-    let pooled: Vec<f32> = (0..nb * idim).map(|_| rnd()).collect();
+    // pooled keys are stored as bf16 in the engine (see hm_qsa_idx_score).
+    let pooled: Vec<u16> = (0..nb * idim)
+        .map(|_| {
+            let v = rnd();
+            let bits = v.to_bits();
+            let r = 0x7fffu32 + ((bits >> 16) & 1);
+            (((bits.wrapping_add(r)) & 0xffff_0000) >> 16) as u16
+        })
+        .collect();
     let dead: Vec<f32> = (0..idim).map(|_| rnd()).collect();
     let d_q = be.alloc_device(q.len() * 4).unwrap();
-    let d_pooled = be.alloc_device(pooled.len() * 4).unwrap();
+    let d_pooled = be.alloc_device(pooled.len() * 2).unwrap();
     let d_dead = be.alloc_device(dead.len() * 4).unwrap();
     let d_out_t = be.alloc_device(m * row * 4).unwrap();
     let d_out_b = be.alloc_device(m * row * 4).unwrap();
     be.copy_h2d(d_q, q.as_ptr() as *const u8, q.len() * 4).unwrap();
-    be.copy_h2d(d_pooled, pooled.as_ptr() as *const u8, pooled.len() * 4).unwrap();
+    be.copy_h2d(d_pooled, pooled.as_ptr() as *const u8, pooled.len() * 2).unwrap();
     be.copy_h2d(d_dead, dead.as_ptr() as *const u8, dead.len() * 4).unwrap();
 
     for b in 0..m {
