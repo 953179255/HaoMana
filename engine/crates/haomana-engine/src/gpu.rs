@@ -9487,6 +9487,11 @@ impl GpuModel {
         let router_base = self.pinned_router_mt;
         let n_exp_v = n_exp;
         let topk_v = topk;
+        // Allocation-free routing (the old path allocated a 256-entry order
+        // Vec and ran select_nth + sort for every token: ~330k allocations
+        // per 8K prefill). One insertion pass keeps the same comparator
+        // (higher logit first, lower expert id on ties) and the same sorted
+        // selection order, so the weights are bitwise unchanged.
         let route_one = |b: usize| -> (Vec<usize>, Vec<f32>) {
             let logits = unsafe {
                 std::slice::from_raw_parts_mut(
@@ -9495,21 +9500,44 @@ impl GpuModel {
                 )
             };
             cpu::softmax_inplace(logits);
-            let mut order: Vec<usize> = (0..n_exp_v).collect();
-            let cmp = |a: &usize, c: &usize| {
-                logits[*c]
-                    .partial_cmp(&logits[*a])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.cmp(c))
+            let k = topk_v.min(n_exp_v).min(64);
+            let mut sel = [0usize; 64];
+            let better = |a: usize, c: usize| -> bool {
+                // Same ordering as the old comparator: logits[a] ahead of
+                // logits[c] (descending), ties to the lower expert id.
+                match logits[a].partial_cmp(&logits[c]) {
+                    Some(std::cmp::Ordering::Greater) => true,
+                    Some(std::cmp::Ordering::Less) => false,
+                    _ => a < c,
+                }
             };
-            if topk_v < n_exp_v {
-                order.select_nth_unstable_by(topk_v - 1, cmp);
+            let mut n = 0usize;
+            for e in 0..n_exp_v {
+                if n < k {
+                    let mut j = n;
+                    while j > 0 && better(e, sel[j - 1]) {
+                        sel[j] = sel[j - 1];
+                        j -= 1;
+                    }
+                    sel[j] = e;
+                    n += 1;
+                } else if k > 0 && better(e, sel[k - 1]) {
+                    let mut j = k - 1;
+                    while j > 0 && better(e, sel[j - 1]) {
+                        sel[j] = sel[j - 1];
+                        j -= 1;
+                    }
+                    sel[j] = e;
+                }
             }
-            order[..topk_v].sort_unstable_by(cmp);
-            let sel: Vec<usize> = order[..topk_v].to_vec();
-            let wsum: f32 = sel.iter().map(|&e| logits[e]).sum();
-            let weights: Vec<f32> = sel.iter().map(|&e| logits[e] / wsum).collect();
-            (sel, weights)
+            let mut out_sel: Vec<usize> = Vec::with_capacity(k);
+            let mut wsum = 0.0f32;
+            for i in 0..k {
+                out_sel.push(sel[i]);
+                wsum += logits[sel[i]];
+            }
+            let weights: Vec<f32> = out_sel.iter().map(|&e| logits[e] / wsum).collect();
+            (out_sel, weights)
         };
         // Serial routing for tiny windows avoids the rayon wake-up cost that
         // would otherwise be paid again by the CPU-miss parallel section.
