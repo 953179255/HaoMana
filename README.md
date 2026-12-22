@@ -139,6 +139,10 @@ target\release\examples\gpu_gen.exe ^
   --tokens "9419" --max-new 8 --greedy
 ```
 
+> 会话水合（P2-1，2026-12-23）：`--save-session <file>` 在 prefill 后保存整段序列状态（含专家缓存映射），
+> 之后用 `--load-session <file>` 可跳过全量 prefill（f400 7837-token 实测 ~0.63 s vs ~6.5 s）；文件损坏/指纹不符
+> 会自动回退到正常 prefill。MTP/DFlash 活跃的会话不支持水合（长上下文会自动不载 MTP）。
+
 **起 OpenAI 兼容服务（推荐：后台预加载，加载期间 `/health` 已可用）**
 
 ```bat
@@ -243,6 +247,13 @@ python scripts\test_session.py --rounds 20 --port 8814
 | `HAOMANA_MTP` / `HAOMANA_MTP_DIR` | 关 | 开启 MTP 投机解码 / 指定草稿目录（默认 `<模型目录>/mtp-rt`） |
 | `HAOMANA_MTP_DRAFTS` | 1 | 每轮草稿数（1–3）；2026-12-21 P0 重扫后默认由 2 改为 1 |
 | `HAOMANA_PREFILL_BATCH` | 4096 | 预填充分块大小（1–4096，`=1` 回退逐 token） |
+| `HAOMANA_PREFILL_KEEP` | 关 | `=1` 保留 prefill 专属缓冲（arena/pinned 镜像/评分/job 表）不释放（对照用） |
+| `HAOMANA_PREFILL_MEM_PROF` | 关 | `=1` 打印 prefill 缓冲分配/释放日志 |
+| `HAOMANA_TRIM_WS` | 关 | `=1` 启用后台空闲工作集裁剪线程（不再阻塞 decode/请求；配合 `HAOMANA_TRIM_IDLE_MS`，默认 3000 ms） |
+| `HAOMANA_HYD_PROF` | 关 | `=1` 打印会话水合分阶段耗时（read/hash/kv_grow/state/cache） |
+| `HAOMANA_MOE_TAIL` | 关 | `=1` 实验性 MoE 尾部同小核（f400 实测 +0.30 s，负结果，默认关） |
+| `HAOMANA_GDN_SPLIT_N` | 2 | GDN step5 预填充 split 数（`=4` 试验；实测持平，默认 2） |
+| `HAOMANA_PFILL_NO_FILL` / `HAOMANA_CACHE_FREEZE` | 关 | 水合/缓存对照诊断：跳过快照 prefill 缓存填充 / 冻结 LFU 增删槽 |
 | `HAOMANA_VRAM_BUDGET_MB` | 自动（DXGI，上限 7000） | 显存预算；显存用太满会触发 WDDM 换出导致变慢 |
 | `HAOMANA_QKV_CTX` | `min(ctx, 2048)` | QSA KV/raw 初始容量，超出时惰性增长 |
 | `HAOMANA_PRELOAD_HOT` | 开 | 加载后按热度预载专家（`=0` 关闭） |

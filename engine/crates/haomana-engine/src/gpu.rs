@@ -8280,11 +8280,7 @@ impl GpuModel {
             &self.pinned_ids_mt,
         ];
         let mut freed = 0u64;
-        let only = std::env::var("HAOMANA_FREE_ONLY").unwrap_or_default();
-        for (i, c) in cells.iter().enumerate() {
-            if !only.is_empty() && !only.split(',').any(|s| s == i.to_string()) {
-                continue;
-            }
+        for c in cells {
             let v = c.replace(0);
             if v != 0 {
                 let _ = self.be.free(v);
