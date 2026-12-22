@@ -3618,7 +3618,7 @@ impl GpuModel {
     /// to the per-head kernel.
     #[inline]
     fn cmd_ino_null(&self) -> bool {
-        self.be.has_inorder()
+        !self.be.has_inorder()
     }
 
     #[inline]
