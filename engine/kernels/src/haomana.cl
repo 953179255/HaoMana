@@ -6238,3 +6238,226 @@ __kernel void hm_qsa_attn_v2_q8(__global float *attn, __global float *logits_buf
     __global const float *gate = q_full + (ulong)h * 2u * (ulong)hd + hd;
     if (tid < hd) attn[(ulong)h * (ulong)hd + tid] = round_bf16_f32(acc * sigmoid_f(gate[tid]));
 }
+
+// ---------------------------------------------------------------------------
+// rk4v4 4-bit KV cache (rotated K + Lloyd-Max 4-bit, V G32 absmax INT4).
+// K layout per (cell, kv): 128 packed bytes (low nibble first; index =
+// (sign<<3)|mag) + 4 fp16 scales (one per 64-value group). V: 128 packed
+// bytes (nibble = q+7 in 0..14) + 8 fp16 scales (one per 32-value group).
+// Q is rotated with the same normalized Hadamard-256 as K before QK.
+// ---------------------------------------------------------------------------
+__constant float hm_rk4_levels[8] = {0.1284f, 0.3881f, 0.6568f, 0.9424f, 1.2562f, 1.6181f, 2.0690f, 2.7326f};
+__constant float hm_rk4_thresh[7] = {0.25825f, 0.52245f, 0.79960f, 1.09930f, 1.43715f, 1.84355f, 2.40080f};
+
+static inline void hm_hadamard256(__local float *x, uint tid) {
+    for (uint len = 1u; len < 256u; len <<= 1) {
+        if (tid < 128u) {
+            uint blk = tid / len;
+            uint j = tid - blk * len;
+            uint i0 = (blk * len << 1) + j;
+            uint i1 = i0 + len;
+            float a = x[i0];
+            float b = x[i1];
+            x[i0] = a + b;
+            x[i1] = a - b;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid < 256u) x[tid] *= 0.0625f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+// One work-group per (cell, kv) pair: encodes one K row and one V row.
+__kernel void hm_qsa_kv_quant_rk4(__global const float *kf, __global const float *vf,
+                                  __global uchar *k_q, __global ushort *k_s,
+                                  __global uchar *v_q, __global ushort *v_s,
+                                  uint nkv, uint hd, uint pos) {
+    uint kv = get_group_id(0);
+    uint tid = get_local_id(0);
+    __local float sg[256];
+    __local uchar lcode[256];
+    __local float bscale[8];
+    __local float rscale[4];
+    ulong cell = (ulong)pos * nkv + kv;
+    // ---- K: Hadamard rotation -> G64 RMS -> Lloyd-Max 4-bit ----
+    __global const float *kr = kf + (ulong)kv * hd;
+    sg[tid] = (tid < hd) ? kr[tid] : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    hm_hadamard256(sg, tid);
+    // group RMS (64 values per group)
+    if (tid < 4u) {
+        uint b0 = tid * 64u;
+        float ss = 0.0f;
+        for (uint j = 0; j < 64u; j++) ss += sg[b0 + j] * sg[b0 + j];
+        rscale[tid] = sqrt(ss / 64.0f + 1e-12f);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < hd) {
+        uint g = tid >> 6;
+        float rms = rscale[g];
+        float v = sg[tid];
+        float z = v / rms;
+        float a = fabs(z);
+        uint m = 7u;
+        for (uint t = 0; t < 7u; t++) {
+            if (a <= hm_rk4_thresh[t]) { m = t; break; }
+        }
+        uchar sign = (z < 0.0f) ? 8u : 0u;
+        lcode[tid] = (uchar)(sign | m);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    // least-squares scale per group: sc = sum(v*lv)/sum(lv*lv)
+    if (tid < 4u) {
+        uint b0 = tid * 64u;
+        float num = 0.0f, den = 0.0f;
+        for (uint j = 0; j < 64u; j++) {
+            uchar c = lcode[b0 + j];
+            float lv = hm_rk4_levels[c & 7u];
+            if (c & 8u) lv = -lv;
+            float v = sg[b0 + j];
+            num += v * lv;
+            den += lv * lv;
+        }
+        float sc = (den > 0.0f) ? num / den : rscale[tid];
+        ushort sh = hm_f32_to_f16(sc);
+        k_s[cell * 4u + tid] = sh;
+        bscale[tid] = fp16_to_f32(sh);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < hd && (tid & 1u) == 0u) {
+        uchar lo = lcode[tid];
+        uchar hi = lcode[tid + 1u];
+        k_q[cell * 128u + (tid >> 1)] = (uchar)(lo | (hi << 4));
+    }
+    // ---- V: G32 absmax INT4 (no rotation) ----
+    __global const float *vr = vf + (ulong)kv * hd;
+    sg[tid] = (tid < hd) ? vr[tid] : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < 8u) {
+        uint b0 = tid * 32u;
+        float amax = 0.0f;
+        for (uint j = 0; j < 32u; j++) amax = fmax(amax, fabs(sg[b0 + j]));
+        float d = amax / 7.0f;
+        ushort sh = hm_f32_to_f16(d);
+        v_s[cell * 8u + tid] = sh;
+        bscale[tid] = fp16_to_f32(sh);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < hd) {
+        uint g = tid >> 5;
+        float d = bscale[g];
+        int q = 0;
+        if (d > 0.0f) {
+            q = (int)round(sg[tid] / d);
+            q = q > 7 ? 7 : (q < -7 ? -7 : q);
+        }
+        lcode[tid] = (uchar)(q + 7);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < hd && (tid & 1u) == 0u) {
+        uchar lo = lcode[tid];
+        uchar hi = lcode[tid + 1u];
+        v_q[cell * 128u + (tid >> 1)] = (uchar)(lo | (hi << 4));
+    }
+}
+
+// Q rotation for rk4v4: reads q_in[nh][src_stride] (the first hd values of
+// each head), writes the rotated query into q_rot[nh*hd]. One WG per head.
+__kernel void hm_qsa_q_rot_rk4(__global const float *q_in, __global float *q_rot,
+                               uint nh, uint hd, uint src_stride) {
+    uint h = get_group_id(0);
+    uint tid = get_local_id(0);
+    __local float sg[256];
+    __global const float *src = q_in + (ulong)h * (ulong)src_stride;
+    sg[tid] = (tid < hd) ? src[tid] : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    hm_hadamard256(sg, tid);
+    if (tid < hd) q_rot[(ulong)h * (ulong)hd + tid] = sg[tid];
+}
+
+// rk4v4 decode attention: one work-group per head (256 threads).
+// Same softmax/gate structure as hm_qsa_attn_v2_q8, reading the 4-bit K/V.
+__kernel void hm_qsa_attn_v2_rk4(__global float *attn, __global float *logits_buf,
+                                 __global const float *qn, __global const float *q_full,
+                                 __global const uchar *k_q, __global const ushort *k_s,
+                                 __global const uchar *v_q, __global const ushort *v_s,
+                                 __global const uint *ids, uint use_ids,
+                                 uint n_kv, uint n_sel, uint nkv, uint hd, uint group,
+                                 uint lstride, float scale) {
+    uint h = get_group_id(0);
+    uint tid = get_local_id(0);
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint nwarps = get_local_size(0) >> 5;
+    uint kv = h / group;
+    __global const float *qh = qn + (ulong)h * (ulong)hd;
+    __global float *lg = logits_buf + (ulong)h * (ulong)lstride;
+    __local float lb[HM_QSA_ATTN_WG];
+    uint niter = (n_sel + nwarps - 1u) / nwarps;
+    for (uint it = 0; it < niter; it++) {
+        uint t = it * nwarps + warp;
+        float acc = 0.0f;
+        if (t < n_sel) {
+            uint id = use_ids ? ids[t] : t;
+            ulong cell = (ulong)id * nkv + kv;
+            __global const uchar *kr = k_q + cell * 128u;
+            __global const ushort *ksr = k_s + cell * 4u;
+            for (uint d0 = lane << 2; d0 < hd; d0 += 128u) {
+                float sc = fp16_to_f32((ushort)ksr[d0 >> 6]);
+                float4 qv = *(__global const float4 *)(qh + d0);
+                float k0, k1, k2, k3;
+                uchar b0 = kr[d0 >> 1];
+                uchar b1 = kr[(d0 + 2u) >> 1];
+                uchar c0 = b0 & 15u, c1 = b0 >> 4;
+                uchar c2 = b1 & 15u, c3 = b1 >> 4;
+                k0 = hm_rk4_levels[c0 & 7u] * ((c0 & 8u) ? -1.0f : 1.0f);
+                k1 = hm_rk4_levels[c1 & 7u] * ((c1 & 8u) ? -1.0f : 1.0f);
+                k2 = hm_rk4_levels[c2 & 7u] * ((c2 & 8u) ? -1.0f : 1.0f);
+                k3 = hm_rk4_levels[c3 & 7u] * ((c3 & 8u) ? -1.0f : 1.0f);
+                acc += (qv.x * k0 + qv.y * k1 + qv.z * k2 + qv.w * k3) * sc;
+            }
+        }
+        float s = hm_warp_sum(lb, lane, warp, acc);
+        if (lane == 0u && t < n_sel) lg[t] = s * scale;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+    float mx = -3.402823466e+38f;
+    for (uint t = tid; t < n_sel; t += HM_QSA_ATTN_WG) mx = max(mx, lg[t]);
+    lb[tid] = mx;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+        if (tid < s) lb[tid] = max(lb[tid], lb[tid + s]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float mxv = lb[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float part = 0.0f;
+    for (uint t = tid; t < n_sel; t += HM_QSA_ATTN_WG) {
+        float e = exp(lg[t] - mxv);
+        lg[t] = e;
+        part += e;
+    }
+    lb[tid] = part;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+        if (tid < s) lb[tid] += lb[tid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = 1.0f / lb[0];
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+    float acc = 0.0f;
+    if (tid < hd) {
+        for (uint t = 0; t < n_sel; t++) {
+            uint id = use_ids ? ids[t] : t;
+            ulong cell = (ulong)id * nkv + kv;
+            float w = lg[t] * inv;
+            __global const uchar *vr = v_q + cell * 128u;
+            uchar bb = vr[tid >> 1];
+            uchar nib = (tid & 1u) ? (bb >> 4) : (bb & 15u);
+            float sc = fp16_to_f32((ushort)v_s[cell * 8u + (tid >> 5)]);
+            acc += w * ((float)nib - 7.0f) * sc;
+        }
+    }
+    __global const float *gate = q_full + (ulong)h * 2u * (ulong)hd + hd;
+    if (tid < hd) attn[(ulong)h * (ulong)hd + tid] = round_bf16_f32(acc * sigmoid_f(gate[tid]));
+}

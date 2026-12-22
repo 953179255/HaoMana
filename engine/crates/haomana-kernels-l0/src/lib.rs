@@ -131,6 +131,9 @@ pub const KERNEL_NAMES: &[&str] = &[
     // DFlash2 draft device pipeline + multi-row GEMV (M<=8)
     "hm_qsa_kv_quant",
     "hm_qsa_attn_v2_q8",
+    "hm_qsa_kv_quant_rk4",
+    "hm_qsa_q_rot_rk4",
+    "hm_qsa_attn_v2_rk4",
     "hm_df_rmsnorm",
     "hm_df_conv",
     "hm_df_qkv_rope",

@@ -1898,18 +1898,24 @@ impl GpuModel {
         let ikh = cfg.idx_heads;
         let idim = cfg.idx_dim;
         // Optional quantized QSA KV cache (STRATA-style): 0 f32 (default),
-        // 1 int8 codes + fp16 scale/64, 2 K8V4 (int8 K + FWHT-rotated q4_0 V).
+        // 1 int8 codes + fp16 scale/64, 2 K8V4 (int8 K + FWHT-rotated q4_0 V),
+        // 3 rk4v4 (Hadamard-256 + G64 Lloyd-Max 4-bit K, G32 absmax INT4 V).
         let kv_quant_req: u8 = match std::env::var("HAOMANA_KV_QUANT") {
             Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
                 "int8" | "q8" => 1,
                 "k8v4" | "hybrid" => 2,
+                "rk4v4" | "rk44" | "rk4" => 3,
                 _ => 0,
             },
             Err(_) => 0,
         };
         let kv_quant: u8 = if kv_quant_req == 0 {
             0
-        } else if hd == 0 || hd > 256 || hd % 64 != 0 || (kv_quant_req == 2 && hd != 256) {
+        } else if hd == 0
+            || hd > 256
+            || hd % 64 != 0
+            || ((kv_quant_req == 2 || kv_quant_req == 3) && hd != 256)
+        {
             eprintln!("[gpu] HAOMANA_KV_QUANT{} unsupported for head_dim={hd}; using f32 KV", kv_quant_req);
             0
         } else if nkv == 0 {
@@ -1920,7 +1926,11 @@ impl GpuModel {
         if kv_quant != 0 {
             eprintln!(
                 "[gpu] QSA KV cache quant: {} (nkv={nkv}, hd={hd})",
-                if kv_quant == 1 { "int8" } else { "k8v4" }
+                match kv_quant {
+                    1 => "int8",
+                    2 => "k8v4",
+                    _ => "rk4v4",
+                }
             );
         }
         let max_ctx = max_ctx_req.clamp(QSA_MIN_CTX, QSA_MAX_CTX_LIMIT);
@@ -2006,6 +2016,22 @@ impl GpuModel {
                         .alloc_device(kv_ctx * nkv * hd * 4)
                         .map_err(|e| format!("alloc qsa v cache L{layer}: {e}"))?;
                     (kc, vc, 0u64, 0u64, 0u64, 0u64)
+                } else if kv_quant == 3 {
+                    // rk4v4: packed 4-bit codes (hd/2 bytes per head) + fp16
+                    // scales (K: 4 per head, V: 8 per head).
+                    let k_q = be
+                        .alloc_device(kv_ctx * nkv * (hd / 2))
+                        .map_err(|e| format!("alloc qsa k_q(rk4) L{layer}: {e}"))?;
+                    let k_s = be
+                        .alloc_device(kv_ctx * nkv * (hd / 64) * 2)
+                        .map_err(|e| format!("alloc qsa k_s(rk4) L{layer}: {e}"))?;
+                    let v_q = be
+                        .alloc_device(kv_ctx * nkv * (hd / 2))
+                        .map_err(|e| format!("alloc qsa v_q(rk4) L{layer}: {e}"))?;
+                    let v_s = be
+                        .alloc_device(kv_ctx * nkv * (hd / 32) * 2)
+                        .map_err(|e| format!("alloc qsa v_s(rk4) L{layer}: {e}"))?;
+                    (0u64, 0u64, k_q, k_s, v_q, v_s)
                 } else {
                     let ngrp = hd / 64;
                     let code_bytes = kv_ctx * nkv * hd;
@@ -3093,21 +3119,14 @@ impl GpuModel {
             + tmp_bytes as u64
             + stream_layer_bytes as u64 // count one layer bank; the ping-pong second bank uses headroom
             + (max_uses as u64) * 16; // states + ws + small weights + logits + bf16 scratch (+ MTP/DFlash/GPU miss temp + stream band scratch)
-        // Quantized QSA KV cache frees VRAM relative to the legacy f32 KV
-        // buffers (which were not part of the old budget accounting); credit the
-        // saving so it turns into extra expert cache slots.
+        // The QSA KV cache is allocated lazily at `kv_ctx` tokens and grows out
+        // of the expert cache pool (see ensure_qsa_kv_capacity), so the full
+        // context's KV bytes are NOT free at load time: the f32->quant saving
+        // only materialises as the context fills. Crediting it up front
+        // overcommits the device (rk4v4 at 128K credited 4.6 GiB and tripped
+        // device-lost during prefill). The only credit handed out is the
+        // capped lazy-KV credit below.
         let qsa_n = qsa_devs.iter().filter(|d| d.is_some()).count();
-        let kv_saved: usize = if kv_quant != 0 && qsa_n > 0 {
-            let f32_per_tok = nkv * hd * 2 * 4;
-            let q_per_tok = if kv_quant == 1 {
-                nkv * hd * 2 + nkv * (hd / 64) * 2 * 2
-            } else {
-                nkv * hd + nkv * (hd / 64) * 2 * 2 + nkv * (hd / 32) * 18
-            };
-            f32_per_tok.saturating_sub(q_per_tok) * max_ctx * qsa_n
-        } else {
-            0
-        };
         // Lazy QSA KV/raw caches allocate only `kv_ctx` tokens initially, so
         // the capacity not yet allocated becomes extra expert cache slots.
         let kv_reclaim: usize = {
@@ -3116,6 +3135,8 @@ impl GpuModel {
                 nkv * hd * 2 + nkv * (hd / 64) * 2 * 2
             } else if kv_quant == 2 {
                 nkv * hd + nkv * (hd / 64) * 2 * 2 + nkv * (hd / 32) * 18
+            } else if kv_quant == 3 {
+                nkv * (hd + (hd / 64) * 2 + (hd / 32) * 2)
             } else {
                 f32_kv_per_tok
             };
@@ -3153,10 +3174,16 @@ impl GpuModel {
                 0
             };
             let reclaim_total = kv_reclaim + mtp_kv_credit;
-            let reclaim_cap = if max_ctx <= 16384 { kv_reclaim.min(256 * 1024 * 1024) } else { 0 };
+            let reclaim_cap = if max_ctx <= 16384 {
+                let f32_growth = (nkv * hd * 2 * 4 + idim * 4 + idim * 4 / cfg.idx_block.max(1))
+                    .saturating_mul(max_ctx.saturating_sub(kv_ctx))
+                    .saturating_mul(qsa_n);
+                f32_growth.min(256 * 1024 * 1024)
+            } else {
+                0
+            };
             let avail_est = budget
                 .saturating_sub(dense_bytes as u64 + extra)
-                .saturating_add(kv_saved as u64)
                 .saturating_add(reclaim_cap as u64);
             let want_est = (avail_est / slot_bytes as u64) as usize;
             if want_est > 0 && slot_bytes > 0 {
@@ -3189,10 +3216,16 @@ impl GpuModel {
         // at 18K+ MTP the unrepaid part pushed the process over the WDDM
         // budget (device-lost during draft decode). Keep the credit for the
         // common <=16K case only.
-        let reclaim_credit = if max_ctx <= 16384 { kv_reclaim.min(256 * 1024 * 1024) } else { 0 };
+        let reclaim_credit = if max_ctx <= 16384 {
+            let f32_growth = (nkv * hd * 2 * 4 + idim * 4 + idim * 4 / cfg.idx_block.max(1))
+                .saturating_mul(max_ctx.saturating_sub(kv_ctx))
+                .saturating_mul(qsa_n);
+            f32_growth.min(256 * 1024 * 1024)
+        } else {
+            0
+        };
         let avail = budget
             .saturating_sub(dense_bytes as u64 + extra)
-            .saturating_add(kv_saved as u64)
             .saturating_add(reclaim_credit as u64);
         // Finer granularity (16 slots) recovers the slack the old 256-slot
         // rounding discarded (up to ~18% of the cache at the 6500 MiB budget).
@@ -4748,6 +4781,8 @@ impl GpuModel {
             nkv * hd * 2 + nkv * (hd / 64) * 2 * 2
         } else if self.kv_quant == 2 {
             nkv * hd + nkv * (hd / 64) * 2 * 2 + nkv * (hd / 32) * 18
+        } else if self.kv_quant == 3 {
+            nkv * (hd + (hd / 64) * 2 + (hd / 32) * 2)
         } else {
             nkv * hd * 2 * 4
         } + idim * 4
@@ -4793,6 +4828,12 @@ impl GpuModel {
                 let slot_b = nkv * hd * 4;
                 nq.k_cache = copy_grow(qd.k_cache, slot_b, "k_cache")?;
                 nq.v_cache = copy_grow(qd.v_cache, slot_b, "v_cache")?;
+            } else if self.kv_quant == 3 {
+                let code_b = nkv * (hd / 2);
+                nq.k_q = copy_grow(qd.k_q, code_b, "k_q")?;
+                nq.k_s = copy_grow(qd.k_s, nkv * (hd / 64) * 2, "k_s")?;
+                nq.v_q = copy_grow(qd.v_q, code_b, "v_q")?;
+                nq.v_s = copy_grow(qd.v_s, nkv * (hd / 32) * 2, "v_s")?;
             } else {
                 let ngrp = hd / 64;
                 let code_b = nkv * hd;
@@ -4954,7 +4995,41 @@ impl GpuModel {
             )
             .map_err(|e| format!("hm_qsa_norm_rope_m: {e}"))?;
         self.bar()?;
-        if self.kv_quant != 0 {
+        if self.kv_quant == 3 {
+            self.be
+                .launch_wg(
+                    "hm_qsa_kv_quant_rk4",
+                    &[
+                        KernelArg::Ptr(ws.qsa_kf),
+                        KernelArg::Ptr(ws.qsa_vf),
+                        KernelArg::Ptr(qd.k_q),
+                        KernelArg::Ptr(qd.k_s),
+                        KernelArg::Ptr(qd.v_q),
+                        KernelArg::Ptr(qd.v_s),
+                        KernelArg::U32(nkv as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(pos as u32),
+                    ],
+                    [nkv as u32, 1, 1],
+                    256,
+                )
+                .map_err(|e| format!("hm_qsa_kv_quant_rk4: {e}"))?;
+            self.be
+                .launch_wg(
+                    "hm_qsa_q_rot_rk4",
+                    &[
+                        KernelArg::Ptr(ws.qsa_qn),
+                        KernelArg::Ptr(ws.qsa_qn),
+                        KernelArg::U32(nh as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(hd as u32),
+                    ],
+                    [nh as u32, 1, 1],
+                    256,
+                )
+                .map_err(|e| format!("hm_qsa_q_rot_rk4: {e}"))?;
+            self.bar()?;
+        } else if self.kv_quant != 0 {
             self.be
                 .launch_wg(
                     "hm_qsa_kv_quant",
@@ -5015,7 +5090,30 @@ impl GpuModel {
         let old_attn = std::env::var_os("HAOMANA_QSA_ATTN_OLD").is_some();
         if width_cap >= n_kv {
             // Every cell is attended: contiguous ids, no host round trip.
-            if self.kv_quant != 0 {
+            if self.kv_quant == 3 {
+                let args = [
+                    KernelArg::Ptr(ws.qsa_attn),
+                    KernelArg::Ptr(ws.qsa_logits),
+                    KernelArg::Ptr(ws.qsa_qn),
+                    KernelArg::Ptr(ws.qsa_qfull),
+                    KernelArg::Ptr(qd.k_q),
+                    KernelArg::Ptr(qd.k_s),
+                    KernelArg::Ptr(qd.v_q),
+                    KernelArg::Ptr(qd.v_s),
+                    KernelArg::Ptr(ws.qsa_ids),
+                    KernelArg::U32(0),
+                    KernelArg::U32(n_kv as u32),
+                    KernelArg::U32(n_kv as u32),
+                    KernelArg::U32(nkv as u32),
+                    KernelArg::U32(hd as u32),
+                    KernelArg::U32(group as u32),
+                    KernelArg::U32(lstride),
+                    KernelArg::F32(scale),
+                ];
+                self.be
+                    .launch_wg("hm_qsa_attn_v2_rk4", &args, [nh as u32, 1, 1], 256)
+                    .map_err(|e| format!("hm_qsa_attn_v2_rk4 (all): {e}"))?;
+            } else if self.kv_quant != 0 {
                 let args = [
                     KernelArg::Ptr(ws.qsa_attn),
                     KernelArg::Ptr(ws.qsa_logits),
@@ -5172,7 +5270,30 @@ impl GpuModel {
                 .copy_h2d_async(ws.qsa_ids, ids.as_ptr() as *const u8, width * 4)
                 .map_err(|e| format!("upload qsa ids: {e}"))?;
             self.bar()?;
-            if self.kv_quant != 0 {
+            if self.kv_quant == 3 {
+                let args = [
+                    KernelArg::Ptr(ws.qsa_attn),
+                    KernelArg::Ptr(ws.qsa_logits),
+                    KernelArg::Ptr(ws.qsa_qn),
+                    KernelArg::Ptr(ws.qsa_qfull),
+                    KernelArg::Ptr(qd.k_q),
+                    KernelArg::Ptr(qd.k_s),
+                    KernelArg::Ptr(qd.v_q),
+                    KernelArg::Ptr(qd.v_s),
+                    KernelArg::Ptr(ws.qsa_ids),
+                    KernelArg::U32(1),
+                    KernelArg::U32(n_kv as u32),
+                    KernelArg::U32(width as u32),
+                    KernelArg::U32(nkv as u32),
+                    KernelArg::U32(hd as u32),
+                    KernelArg::U32(group as u32),
+                    KernelArg::U32(lstride),
+                    KernelArg::F32(scale),
+                ];
+                self.be
+                    .launch_wg("hm_qsa_attn_v2_rk4", &args, [nh as u32, 1, 1], 256)
+                    .map_err(|e| format!("hm_qsa_attn_v2_rk4 (selected): {e}"))?;
+            } else if self.kv_quant != 0 {
                 let args = [
                     KernelArg::Ptr(ws.qsa_attn),
                     KernelArg::Ptr(ws.qsa_logits),
