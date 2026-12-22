@@ -27,6 +27,8 @@ use std::time::Instant;
 
 mod mtp;
 mod dflash;
+mod hydrate;
+pub use hydrate::HydrationStats;
 
 const WG: usize = 64;
 /// Default device KV/indexer cache capacity (tokens) for `GpuModel::load`.
@@ -6406,7 +6408,11 @@ impl GpuModel {
         let mut hit_bases: Vec<u64> = Vec::with_capacity(sel.len());
         let mut hit_weights: Vec<f32> = Vec::with_capacity(sel.len());
         let mut misses: Vec<(usize, f32)> = Vec::new();
-        let mut admit_left = admit_cell.get();
+        let mut admit_left = if std::env::var_os("HAOMANA_CACHE_FREEZE").is_some() {
+            0
+        } else {
+            admit_cell.get()
+        };
         let mut pending = Vec::new();
         for (i, &e) in sel.iter().enumerate() {
             let key = ((layer as u32) << 8) | e as u32;
@@ -9360,7 +9366,10 @@ impl GpuModel {
         // VRAM bank; copy the prompt's most-routed ones into the persistent
         // expert cache with device-to-device copies so decode starts with a
         // cache shaped by the prompt instead of the generic hot list.
-        if prompt_fill && self.cache_pool_pct_enabled() {
+        if prompt_fill
+            && self.cache_pool_pct_enabled()
+            && std::env::var("HAOMANA_PFILL_NO_FILL").ok().as_deref() != Some("1")
+        {
             self.prompt_fill_layer_cache(layer, vram_gu, vram_up, vram_dn);
         }
         Ok(())

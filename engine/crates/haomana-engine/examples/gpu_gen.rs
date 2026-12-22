@@ -91,6 +91,8 @@ fn main() {
     let mut mtp_drafts: Option<usize> = None;
     let mut dflash_dir_arg: Option<String> = None;
     let mut dflash_eval: usize = 0;
+    let mut save_session: Option<String> = None;
+    let mut load_session: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -113,6 +115,8 @@ fn main() {
             "--mtp-drafts" => { i += 1; mtp_drafts = Some(args[i].parse().unwrap()); }
             "--dflash" => { i += 1; dflash_dir_arg = Some(args[i].clone()); }
             "--dflash-eval" => { i += 1; dflash_eval = args[i].parse().unwrap(); }
+            "--save-session" => { i += 1; save_session = Some(args[i].clone()); }
+            "--load-session" => { i += 1; load_session = Some(args[i].clone()); }
             other => { eprintln!("unknown arg {other}"); std::process::exit(2); }
         }
         i += 1;
@@ -161,7 +165,28 @@ fn main() {
     let mut decode_s = 0f64;
     let mut decode_n = 0usize;
     let mut logits = Vec::new();
-    if !prompt_ids.is_empty() {
+    let mut hydrated = false;
+    if let Some(ref p) = load_session {
+        let ts = Instant::now();
+        match model.load_session(&mut sess, std::path::Path::new(p)) {
+            Ok((l, st)) => {
+                logits = l;
+                prefill_s = ts.elapsed().as_secs_f64();
+                hydrated = true;
+                eprintln!(
+                    "[gpu_gen] hydrated {} tokens from {p} in {:.1} ms ({:.1} MiB, {:.2} s wall)",
+                    st.tokens,
+                    st.io_ms,
+                    st.bytes as f64 / 1048576.0,
+                    prefill_s
+                );
+            }
+            Err(e) => {
+                eprintln!("[gpu_gen] hydration failed ({e}); falling back to full prefill");
+            }
+        }
+    }
+    if !prompt_ids.is_empty() && !hydrated {
         let ts = Instant::now();
         logits = model.prefill_tokens(&mut sess, &prompt_ids).expect("prefill");
         prefill_s = ts.elapsed().as_secs_f64();
@@ -170,6 +195,20 @@ fn main() {
             let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
             f.write_all(&bytes).unwrap();
             println!("[gpu_gen] dumped last prefill logits -> {p}");
+        }
+    }
+    if let Some(ref p) = save_session {
+        if sess.pos > 0 && !logits.is_empty() {
+            let ts = Instant::now();
+            match model.save_session(&sess, &logits, std::path::Path::new(p)) {
+                Ok(st) => eprintln!(
+                    "[gpu_gen] saved session {} tokens to {p} in {:.1} ms ({:.1} MiB)",
+                    st.tokens,
+                    ts.elapsed().as_secs_f64() * 1e3,
+                    st.bytes as f64 / 1048576.0
+                ),
+                Err(e) => eprintln!("[gpu_gen] save session failed: {e}"),
+            }
         }
     }
     if dflash_eval > 0 && model.dflash_loaded() && !logits.is_empty() {

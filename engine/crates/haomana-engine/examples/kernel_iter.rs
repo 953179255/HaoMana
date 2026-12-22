@@ -28,6 +28,8 @@
 //!   --rounds <n>           ABBA 轮数（默认 3；快筛用 1）
 //!   --gate <toksfile>      参考 token 序列（逐 token 精确门）
 //!   --json <path>          写机器可读结果（简单 JSON 文本）
+//!   --etk                  输出 ETK kernel-iter 协议行 `KI ...` / `KI_PAIR ...`
+//!   --metric <m>           KI us 取 decode（us/token，默认）/prefill/total
 
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -159,6 +161,11 @@ struct Spec {
     extra: Vec<String>,
     common_env: Vec<(String, String)>,
     rounds: usize,
+    /// ETK kernel-iter protocol (`KI ...` / `KI_PAIR ...` lines on stdout).
+    etk: bool,
+    /// Which timing feeds the KI `us` field: decode (us/token), prefill (us)
+    /// or total (us).
+    metric: String,
 }
 
 fn run_once(spec: &Spec, arm: &Arm) -> RunOutcome {
@@ -249,6 +256,26 @@ fn median(mut v: Vec<f64>) -> f64 {
     }
 }
 
+/// Timing (in microseconds) of one run for the ETK KI protocol.
+fn metric_us(p: &Parsed, metric: &str) -> Option<f64> {
+    match metric {
+        "prefill" => p.prefill_s.map(|v| v * 1e6),
+        "total" => p.total_s.map(|v| v * 1e6),
+        _ => p.ms_per_tok().map(|v| v * 1000.0),
+    }
+}
+
+fn percentile(mut v: Vec<f64>, q: f64) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    let pos = q.clamp(0.0, 1.0) * (v.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    v[lo] + (v[hi] - v[lo]) * (pos - lo as f64)
+}
+
 fn usage() -> ! {
     eprintln!(
         "usage: kernel_iter --arm base --arm cand:K=V --tokens-file <f> --max-new N [...]\n\
@@ -275,6 +302,8 @@ fn main() {
         extra: Vec::new(),
         common_env: Vec::new(),
         rounds: 3,
+        etk: false,
+        metric: "decode".to_string(),
     };
     let mut bad = false;
     let mut i = 1;
@@ -292,6 +321,8 @@ fn main() {
             "--tokens-file" => { i += 1; spec.tokens_file = args.get(i).cloned().unwrap_or_default(); }
             "--max-new" => { i += 1; spec.max_new = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0); }
             "--mtp" => spec.mtp = true,
+            "--etk" => spec.etk = true,
+            "--metric" => { i += 1; if let Some(v) = args.get(i) { spec.metric = v.clone(); } }
             "--extra" => { i += 1; if let Some(v) = args.get(i) { spec.extra.push(v.clone()); } }
             "--env" => {
                 i += 1;
@@ -451,15 +482,18 @@ fn main() {
 
     let mut all_runs: Vec<RunOutcome> = Vec::new();
     let mut gate_failed = false;
+    let mut pair_id = 0usize;
 
     for r in 0..spec.rounds {
         println!("[kernel_iter] === round {}/{} ===", r + 1, spec.rounds);
         for acc in accs.iter_mut() {
             let cand = arms[acc.idx].clone();
+            pair_id += 1;
             // ABBA: base, cand, cand, base
             let seq = [&arms[base_idx], &cand, &cand, &arms[base_idx]];
+            let roles = ["base1", "cand", "cand", "base2"];
             let mut outs: Vec<RunOutcome> = Vec::with_capacity(4);
-            for a in seq {
+            for (si, a) in seq.iter().enumerate() {
                 eprint!("[kernel_iter] round {} arm {} ... ", r + 1, a.name);
                 let o = run_once(&spec, a);
                 eprintln!(
@@ -474,17 +508,80 @@ fn main() {
                 if !o.exit_ok {
                     eprintln!("    stderr: {}", o.stderr_tail);
                 }
+                let mut exact = o.exit_ok;
                 if let Some(ref_toks) = &reference {
                     let (ok, msg) = gate_check(&o.parsed.tokens, ref_toks);
                     if !ok {
                         gate_failed = true;
+                        exact = false;
                         eprintln!("    gate FAIL ({}): {msg}", a.name);
                     }
                     acc.gates.push((ok, format!("{}: {msg}", a.name)));
                 }
+                if spec.etk {
+                    let us = metric_us(&o.parsed, &spec.metric).unwrap_or(f64::NAN);
+                    let stall = if o.exit_ok { 0 } else { 1 };
+                    println!(
+                        "KI v=1 L={} P={} arm={} us={:.3} p10={:.3} p90={:.3} exact={} role={} metric={} stall={}",
+                        r + 1,
+                        pair_id,
+                        a.name,
+                        us,
+                        us,
+                        us,
+                        if exact { 1 } else { 0 },
+                        roles[si],
+                        spec.metric,
+                        stall
+                    );
+                }
                 outs.push(o);
             }
             all_runs.extend(outs.iter().cloned());
+
+            if spec.etk {
+                let b_us: Vec<f64> = [&outs[0], &outs[3]]
+                    .iter()
+                    .filter_map(|o| metric_us(&o.parsed, &spec.metric))
+                    .collect();
+                let c_us: Vec<f64> = [&outs[1], &outs[2]]
+                    .iter()
+                    .filter_map(|o| metric_us(&o.parsed, &spec.metric))
+                    .collect();
+                let pair_exact = reference
+                    .as_ref()
+                    .map(|ref_toks| {
+                        [&outs[0], &outs[1], &outs[2], &outs[3]]
+                            .iter()
+                            .all(|o| o.exit_ok && gate_check(&o.parsed.tokens, ref_toks).0)
+                    })
+                    .unwrap_or(false);
+                if b_us.len() == 2 && c_us.len() == 2 {
+                    let bm = 0.5 * (b_us[0] + b_us[1]);
+                    let cm = 0.5 * (c_us[0] + c_us[1]);
+                    println!(
+                        "KI_PAIR v=1 L={} P={} arm={} base={} us_base={:.3} us_cand={:.3} ratio={:.6} exact={} metric={}",
+                        r + 1,
+                        pair_id,
+                        cand.name,
+                        arms[base_idx].name,
+                        bm,
+                        cm,
+                        cm / bm,
+                        if pair_exact { 1 } else { 0 },
+                        spec.metric
+                    );
+                } else {
+                    println!(
+                        "KI_PAIR v=1 L={} P={} arm={} base={} us_base=nan us_cand=nan ratio=nan exact=0 metric={} failed=1",
+                        r + 1,
+                        pair_id,
+                        cand.name,
+                        arms[base_idx].name,
+                        spec.metric
+                    );
+                }
+            }
 
             // Pair summary: base = mean(outs[0], outs[3]); cand = mean(outs[1], outs[2]).
             let b_dec: Vec<f64> = [&outs[0], &outs[3]]
