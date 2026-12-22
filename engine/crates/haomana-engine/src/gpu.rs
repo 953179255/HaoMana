@@ -1864,6 +1864,25 @@ impl GpuModel {
         if dflash_dir.is_some() && mtp_dir.is_none() {
             mtp_dir = Some(mtp::default_mtp_dir(trunk.as_ref()));
         }
+        // P1-8: long prompts / long contexts run plain decode: do not load the
+        // ~0.98 GiB MTP draft weights (they cost ~600 expert-cache slots) and
+        // skip the per-token draft prefill pass (2 s on a 7.8K prompt).
+        // `HAOMANA_MTP_FORCE=1` keeps MTP for those cases.
+        let mtp_force = std::env::var("HAOMANA_MTP_FORCE")
+            .map(|v| !matches!(v.trim(), "0" | "false" | "off" | ""))
+            .unwrap_or(false);
+        let long_prompt = prefill_hint.map_or(false, |n| n >= 4096);
+        let long_ctx = max_ctx_req >= 16384;
+        if mtp_dir.is_some() && dflash_dir.is_none() && !mtp_force && (long_prompt || long_ctx) {
+            eprintln!(
+                "[gpu] long {} (ctx={}, prompt_hint={:?}): MTP draft weights not loaded (auto drafts=0; +~600 cache slots; HAOMANA_MTP_FORCE=1 overrides)",
+                if long_prompt { "prompt" } else { "context" },
+                max_ctx_req,
+                prefill_hint
+            );
+            mtp_dir = None;
+            max_drafts = 0;
+        }
         // DFlash verify windows can hold up to MTP_MAX_ROWS-1 drafts; the MTP
         // snapshot buffer must cover the whole window.
         if dflash_dir.is_some() {
@@ -2730,7 +2749,7 @@ impl GpuModel {
                 None => PREFILL_MAX_BATCH,
             },
         }
-        .clamp(1, 4096);
+        .clamp(1, 8192);
         let wsb_base = be
             .alloc_device(ws_off.total * prefill_batch * 4)
             .map_err(|e| format!("alloc prefill workspace ({} KiB): {e}", ws_off.total * prefill_batch * 4 / 1024))?;
