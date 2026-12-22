@@ -1620,8 +1620,8 @@ pub struct GpuModel {
     moe_up_dev: u64,
     /// Double-buffered band scratch (VRAM + pinned host) for streaming routed
     /// experts into the GPU-only large-chunk prefill MoE path.
-    stream_vram: u64,
-    stream_pinned: u64,
+    stream_vram: Cell<u64>,
+    stream_pinned: Cell<u64>,
     stream_layer_bytes: usize,
     /// Background streaming-prefetch worker (layer, handle). Copies the layer's
     /// expert slices mmap -> pinned and issues the copy-engine DMA while the
@@ -2871,27 +2871,11 @@ impl GpuModel {
         let stream_layer_bytes = cfg.n_expert * (stream_gu_max + stream_dn_max);
         // Two VRAM banks and two pinned staging banks (ping-pong by layer
         // parity so the next layer's prefetch overlaps the previous layer's
-        // MoE kernels and this layer's dense compute).
-        let stream_vram_bytes = 2 * stream_layer_bytes;
-        let (stream_vram, stream_pinned) = if stream_layer_bytes > 0 {
-            match (
-                be.alloc_device(stream_vram_bytes),
-                be.alloc_host_pinned(2 * stream_layer_bytes),
-            ) {
-                (Ok(v), Ok(h)) => (v, h),
-                (v, h) => {
-                    if let Ok(p) = v {
-                        let _ = be.free(p);
-                    }
-                    if let Ok(p) = h {
-                        let _ = be.free(p);
-                    }
-                    (0u64, 0u64)
-                }
-            }
-        } else {
-            (0u64, 0u64)
-        };
+        // MoE kernels and this layer's dense compute). They are allocated
+        // lazily on the first large prefill chunk and released when prefill
+        // finishes (see stream_alloc / stream_free), so a load that only
+        // decodes does not hold the ~0.9 GiB VRAM + ~0.9 GiB pinned staging.
+        let (stream_vram, stream_pinned) = (0u64, 0u64);
 
         // P1.2 batch descriptors (static per layer; QSA K/V/raw use y_pos_stride*pos).
         // y pointers are also kept host-side: the kernel receives them as pointer
@@ -3423,8 +3407,8 @@ impl GpuModel {
             moe_base_b_dev,
             moe_up_pinned,
             moe_up_dev,
-            stream_vram,
-            stream_pinned,
+            stream_vram: Cell::new(stream_vram),
+            stream_pinned: Cell::new(stream_pinned),
             stream_layer_bytes,
             stream_job: RefCell::new(None),
             stream_res_slots: RefCell::new(Vec::new()),
@@ -7882,6 +7866,57 @@ impl GpuModel {
     }
 
     /// Whether the GPU-only streaming MoE path applies to a chunk/layer.
+    /// Allocate the streaming MoE banks on first use (large prefill chunks).
+    /// Safe no-op when already allocated or when streaming is not configured.
+    fn stream_alloc(&self) -> Result<(), String> {
+        if self.stream_layer_bytes == 0
+            || self.stream_vram.get() != 0
+            || self.stream_pinned.get() != 0
+        {
+            return Ok(());
+        }
+        let bytes = 2 * self.stream_layer_bytes;
+        let v = self
+            .be
+            .alloc_device(bytes)
+            .map_err(|e| format!("alloc stream vram ({bytes} B): {e}"))?;
+        let h = match self.be.alloc_host_pinned(bytes) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = self.be.free(v);
+                return Err(format!("alloc stream pinned ({bytes} B): {e}"));
+            }
+        };
+        self.stream_vram.set(v);
+        self.stream_pinned.set(h);
+        if std::env::var_os("HAOMANA_STREAM_PROF").is_some() {
+            eprintln!("[stream-prof] stream_alloc {} MiB vram + pinned", bytes / 1048576);
+        }
+        Ok(())
+    }
+
+    /// Release the streaming MoE banks (after prefill; no worker may still
+    /// reference them).
+    fn stream_free(&self) {
+        let v = self.stream_vram.replace(0);
+        let h = self.stream_pinned.replace(0);
+        if v != 0 {
+            let _ = self.be.free(v);
+        }
+        if h != 0 {
+            let _ = self.be.free(h);
+        }
+        *self.stream_job.borrow_mut() = None;
+        *self.spec_job.borrow_mut() = None;
+        *self.stream_res_slots.borrow_mut() = Vec::new();
+        *self.stream_bank_slot.borrow_mut() = Vec::new();
+        *self.stream_copy_ids.borrow_mut() = Vec::new();
+        self.stream_bank_count.set(0);
+        self.spec_layer.set(usize::MAX);
+        self.spec_dma_layer.set(usize::MAX);
+        self.bank_spec_layer.set(usize::MAX);
+    }
+
     fn stream_eligible(&self, layer: usize, m: usize) -> bool {
         let cfg = &self.model.cfg;
         let info = &self.expert_info[layer];
@@ -7898,8 +7933,8 @@ impl GpuModel {
             && info.gate_rb == info.up_rb
             && info.gate_bytes == info.up_bytes
             && cfg.hidden_size % 512 == 0
-            && self.stream_vram != 0
-            && self.stream_pinned != 0
+            && self.stream_vram.get() != 0
+            && self.stream_pinned.get() != 0
     }
 
     /// Stage all routed experts of `layer` into the layer buffer (layout:
@@ -8004,7 +8039,7 @@ impl GpuModel {
         let up_off = n_exp * gb;
         let dn_off = n_exp * (gb + ub);
         let parity = layer & 1;
-        let pin_base = self.stream_pinned + (parity * self.stream_layer_bytes) as u64;
+        let pin_base = self.stream_pinned.get() + (parity * self.stream_layer_bytes) as u64;
         let gate_p = info.gate_addr;
         let up_p = info.up_addr;
         let down_p = info.down_addr;
@@ -8100,8 +8135,8 @@ impl GpuModel {
         let up_off = n_exp * gb;
         let dn_off = n_exp * (gb + ub);
         let parity = layer & 1;
-        let pin_base = self.stream_pinned + (parity * self.stream_layer_bytes) as u64;
-        let vram_base = self.stream_vram + (parity * self.stream_layer_bytes) as u64;
+        let pin_base = self.stream_pinned.get() + (parity * self.stream_layer_bytes) as u64;
+        let vram_base = self.stream_vram.get() + (parity * self.stream_layer_bytes) as u64;
         self.be
             .copy_h2d_async_copyq(vram_base, pin_base as *const u8, up_off)
             .map_err(|e| format!("stream spec dma gate L{layer}: {e}"))?;
@@ -8240,8 +8275,8 @@ impl GpuModel {
         let up_off = n_exp * gb;
         let dn_off = n_exp * (gb + ub);
         let parity = layer & 1;
-        let pin_base = self.stream_pinned + (parity * self.stream_layer_bytes) as u64;
-        let vram_base = self.stream_vram + (parity * self.stream_layer_bytes) as u64;
+        let pin_base = self.stream_pinned.get() + (parity * self.stream_layer_bytes) as u64;
+        let vram_base = self.stream_vram.get() + (parity * self.stream_layer_bytes) as u64;
         let do_gu = phase == 0 || phase == 1;
         let do_dn = phase == 0 || phase == 2;
         const CHUNK_E: usize = 32;
@@ -8384,7 +8419,7 @@ impl GpuModel {
         let up_off = n_exp * gb;
         let dn_off = n_exp * (gb + ub);
         let parity = layer & 1;
-        let pin_base = self.stream_pinned + (parity * self.stream_layer_bytes) as u64;
+        let pin_base = self.stream_pinned.get() + (parity * self.stream_layer_bytes) as u64;
         let do_gu = phase_gu == 0 || phase_gu == 1;
         let do_dn = phase_dn == 0 || phase_dn == 2;
         let ready = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -8527,7 +8562,7 @@ impl GpuModel {
         let gu_bytes = gate_bytes + up_bytes;
         let dn_bytes = info.down_bytes;
         let k_bank = self.stream_bank_count.get();
-        let vram_gu = self.stream_vram + ((layer & 1) * self.stream_layer_bytes) as u64;
+        let vram_gu = self.stream_vram.get() + ((layer & 1) * self.stream_layer_bytes) as u64;
         let vram_up = vram_gu + (n_exp * gate_bytes) as u64;
         let vram_dn = vram_up + (n_exp * up_bytes) as u64;
         let spec_k = if routed_copy && self.bank_spec_layer.get() == layer {
@@ -8823,7 +8858,7 @@ impl GpuModel {
                 let db = info2.down_bytes;
                 let up_off = n_exp * gb;
                 let dn_off = n_exp * (gb + ub);
-                let pin_base = self.stream_pinned + ((layer & 1) * self.stream_layer_bytes) as u64;
+                let pin_base = self.stream_pinned.get() + ((layer & 1) * self.stream_layer_bytes) as u64;
                 let vram_base = vram_gu;
                 let gate_p = info2.gate_addr;
                 let up_p = info2.up_addr;
@@ -8887,7 +8922,7 @@ impl GpuModel {
                 // they overlap the GU tail and the activation kernel.
                 let (ready, _ready_dn, hcopy) =
                     self.stream_host_copy_start_2(layer, 1, 1, CHUNK_GU)?;
-                let pin_base = self.stream_pinned + ((layer & 1) * self.stream_layer_bytes) as u64;
+                let pin_base = self.stream_pinned.get() + ((layer & 1) * self.stream_layer_bytes) as u64;
                 let vram_base = vram_gu;
                 let up_off = n_exp * gate_bytes;
                 let dn_off = n_exp * (gate_bytes + up_bytes);
@@ -11943,6 +11978,15 @@ impl GpuModel {
         let cfg = &self.model.cfg;
         let pos0 = s.pos;
         let m = chunk.len();
+        if m >= 128
+            && !self.quiet.get()
+            && self.stream_vram.get() == 0
+            && std::env::var_os("HAOMANA_XMX_STREAM").map_or(true, |v| v != "0")
+        {
+            if let Err(e) = self.stream_alloc() {
+                eprintln!("[gpu] stream banks unavailable ({e}); using cache path");
+            }
+        }
         self.pf_recency.borrow_mut().reset(m);
         let n = cfg.hidden_size;
         let hc = cfg.hc;
@@ -12335,6 +12379,14 @@ impl GpuModel {
             off += m;
         }
         mem_prof("prefill done");
+        // Release the streaming MoE staging banks once the prompt is processed
+        // (decode does not use them): frees ~0.87 GiB VRAM + ~0.87 GiB pinned
+        // host memory for long-context decode. HAOMANA_STREAM_KEEP=1 keeps
+        // them for back-to-back prompts.
+        if !env_on("HAOMANA_STREAM_KEEP") && self.stream_vram.get() != 0 {
+            let _ = self.be.sync_inner();
+            self.stream_free();
+        }
         // Optional working-set trim after a long prefill (file-backed mmap
         // pages move to the standby list; they re-fault cheaply on reuse).
         if env_on("HAOMANA_TRIM_WS") {
