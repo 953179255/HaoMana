@@ -2019,6 +2019,10 @@ __kernel void hm_qsa_attn_v2_sel_grp8b(__global float *attn, __global const uint
         barrier(CLK_LOCAL_MEM_FENCE);
         float invh[HM_QSA_HG8];
         for (uint h = 0; h < HM_QSA_HG8; h++) invh[h] = 1.0f / lls[h];
+        for (uint t = tid; t < ns; t += HM_QSA_ATTN_WG) {
+            for (uint h = 0; h < HM_QSA_HG8; h++) lgl[h][t] *= invh[h];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
 
         // Phase 4: weighted sum of V rows over the pass (d contiguous across
         // work-items; one V row read serves all heads), then the online merge.
@@ -2039,7 +2043,7 @@ __kernel void hm_qsa_attn_v2_sel_grp8b(__global float *attn, __global const uint
                 for (uint c = 0; c < HM_QSA_PF; c++) {
                     if (t + c >= te) break;
                     float v = vv[c];
-                    for (uint h = 0; h < HM_QSA_HG8; h++) acc[h] += (lgl[h][t + c] * invh[h]) * v;
+                    for (uint h = 0; h < HM_QSA_HG8; h++) acc[h] += lgl[h][t + c] * v;
                 }
             }
             for (uint h = 0; h < HM_QSA_HG8; h++) {
