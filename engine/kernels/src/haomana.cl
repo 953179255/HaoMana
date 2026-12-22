@@ -2099,26 +2099,48 @@ __kernel void hm_qsa_idx_score_mt(__global float *scores,
         for (uint h = 0; h < ikh; h++) {
             __global const float *qr = qb + (ulong)h * idim;
             float t[HM_WG / 2];
-            for (uint l = 0; l < HM_WG / 2; l++) {
-                // lane l partial over dims (l, l + 64); lane l + 32 over (l + 32, l + 96)
-                float pl = 0.0f;
-                float ph = 0.0f;
+            #pragma unroll
+            for (uint l4 = 0; l4 < 32u; l4 += 4u) {
+                // lane l partial over dims (l, l + 64); lane l + 32 over (l + 32, l + 96).
+                // 4 lanes per iteration share float4/ushort4 loads; arithmetic
+                // order per lane is unchanged.
+                float4 qa = *(__global const float4 *)(qr + l4);
+                float4 qb4 = *(__global const float4 *)(qr + l4 + 32u);
+                float4 qc = *(__global const float4 *)(qr + l4 + 64u);
+                float4 qd = *(__global const float4 *)(qr + l4 + 96u);
+                float4 ka, kb, kc, kd;
                 if (is_pooled) {
-                    pl += qr[l] * bf16_to_f32(key[l]);
-                    pl += qr[l + 64u] * bf16_to_f32(key[l + 64u]);
-                    ph += qr[l + 32u] * bf16_to_f32(key[l + 32u]);
-                    ph += qr[l + 96u] * bf16_to_f32(key[l + 96u]);
+                    ushort4 ha = *(__global const ushort4 *)(key + l4);
+                    ushort4 hb = *(__global const ushort4 *)(key + l4 + 32u);
+                    ushort4 hc = *(__global const ushort4 *)(key + l4 + 64u);
+                    ushort4 hd = *(__global const ushort4 *)(key + l4 + 96u);
+                    ka = (float4)(bf16_to_f32(ha.x), bf16_to_f32(ha.y), bf16_to_f32(ha.z), bf16_to_f32(ha.w));
+                    kb = (float4)(bf16_to_f32(hb.x), bf16_to_f32(hb.y), bf16_to_f32(hb.z), bf16_to_f32(hb.w));
+                    kc = (float4)(bf16_to_f32(hc.x), bf16_to_f32(hc.y), bf16_to_f32(hc.z), bf16_to_f32(hc.w));
+                    kd = (float4)(bf16_to_f32(hd.x), bf16_to_f32(hd.y), bf16_to_f32(hd.z), bf16_to_f32(hd.w));
                 } else {
-                    pl += qr[l] * dkey[l];
-                    pl += qr[l + 64u] * dkey[l + 64u];
-                    ph += qr[l + 32u] * dkey[l + 32u];
-                    ph += qr[l + 96u] * dkey[l + 96u];
+                    ka = *(__global const float4 *)(dkey + l4);
+                    kb = *(__global const float4 *)(dkey + l4 + 32u);
+                    kc = *(__global const float4 *)(dkey + l4 + 64u);
+                    kd = *(__global const float4 *)(dkey + l4 + 96u);
                 }
-                t[l] = pl + ph;
+                float pl, ph;
+                pl = 0.0f; ph = 0.0f; pl += qa.x * ka.x; pl += qc.x * kc.x; ph += qb4.x * kb.x; ph += qd.x * kd.x; t[l4 + 0u] = pl + ph;
+                pl = 0.0f; ph = 0.0f; pl += qa.y * ka.y; pl += qc.y * kc.y; ph += qb4.y * kb.y; ph += qd.y * kd.y; t[l4 + 1u] = pl + ph;
+                pl = 0.0f; ph = 0.0f; pl += qa.z * ka.z; pl += qc.z * kc.z; ph += qb4.z * kb.z; ph += qd.z * kd.z; t[l4 + 2u] = pl + ph;
+                pl = 0.0f; ph = 0.0f; pl += qa.w * ka.w; pl += qc.w * kc.w; ph += qb4.w * kb.w; ph += qd.w * kd.w; t[l4 + 3u] = pl + ph;
             }
-            for (uint s = HM_WG / 4; s > 0; s >>= 1) {
-                for (uint l = 0; l < s; l++) t[l] = t[l] + t[l + s];
-            }
+            // Fixed-order reduction tree, fully unrolled so `t` stays in
+            // registers instead of spilling to private memory.
+            #pragma unroll
+            for (uint l = 0; l < 16u; l++) t[l] = t[l] + t[l + 16u];
+            #pragma unroll
+            for (uint l = 0; l < 8u; l++) t[l] = t[l] + t[l + 8u];
+            #pragma unroll
+            for (uint l = 0; l < 4u; l++) t[l] = t[l] + t[l + 4u];
+            #pragma unroll
+            for (uint l = 0; l < 2u; l++) t[l] = t[l] + t[l + 2u];
+            t[0] = t[0] + t[1];
             if (t[0] > 0.0f) total += t[0];
         }
         out[j] = total;
