@@ -4864,6 +4864,13 @@ impl GpuModel {
                 Ok("0") | Ok("false")
             );
             if gdn_split {
+                // nsplit=4 (4 WGs per head, 32 state columns each) exposes
+                // 128 work-groups for 32 heads; `HAOMANA_GDN_SPLIT_N=4` opts in
+                // (default 2).
+                let nsplit: u32 = match std::env::var("HAOMANA_GDN_SPLIT_N").ok().as_deref() {
+                    Some("4") => 4,
+                    _ => 2,
+                };
                 self.be
                     .launch_wg(
                         "hm_gdn_step5_split_mt",
@@ -4878,10 +4885,10 @@ impl GpuModel {
                             KernelArg::U32(hv),
                             KernelArg::U32(m),
                             KernelArg::U32(stride),
-                            KernelArg::U32(2),
+                            KernelArg::U32(nsplit),
                         ],
-                        [hv * 2, 1, 1],
-                        256,
+                        [(hv * nsplit), 1, 1],
+                        if nsplit == 4 { 128 } else { 256 },
                     )
                     .map_err(|e| format!("hm_gdn_step5_split_mt: {e}"))?;
             } else {
@@ -9050,6 +9057,20 @@ impl GpuModel {
         // ~12-15% faster than the BK=16 ones in moe_tq_bench;
         // `HAOMANA_MOE_TQ32=0` restores BK=16.
         let tq32 = std::env::var("HAOMANA_MOE_TQ32").ok().as_deref() != Some("0");
+        // Adaptive per-expert tile class (P1-9 tail padding): small expert row
+        // batches and <=64-row tails run on the matching 16/32/64-row kernel
+        // instead of a padded 128-row tile. `HAOMANA_MOE_TAIL=0` or an explicit
+        // HAOMANA_MOE_TQ_BM keeps the old single-BM behaviour.
+        let bm_env = std::env::var("HAOMANA_MOE_TQ_BM")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&b| matches!(b, 16 | 32 | 64 | 128));
+        // Default off: the mixed 128+{16,32,64} tail jobs were measured
+        // +0.30 s slower on f400 (extra launches + low-efficiency small tiles
+        // outweigh the saved padded DPAS rows); `HAOMANA_MOE_TAIL=1` opts in.
+        let tail_split = tq
+            && bm_env.is_none()
+            && std::env::var("HAOMANA_MOE_TAIL").ok().as_deref() == Some("1");
         let (gu_name_16, gu_name_32, gu_name_64, gu_name_128) = if tq32 {
             (
                 "xmx_moe_t16_gu32",
@@ -9080,12 +9101,73 @@ impl GpuModel {
                 "xmx_moe_t128_down",
             )
         };
+        let gu_names = [gu_name_16, gu_name_32, gu_name_64, gu_name_128];
+        let dn_names = [dn_name_16, dn_name_32, dn_name_64, dn_name_128];
         // A tiled job lays its ceil(rows / BM) M tiles end to end in the
         // pointer tables; `job_m` then holds (rows, tile offset in rows) per
         // job. The 16-row jobs keep one 16-slot block per job and rows only.
-        let grid_m = if tq { max_rows.div_ceil(bm) } else { 1 };
+        let mut grid_ms = [1usize; 4];
+        let mut job_bm: Vec<u8> = Vec::with_capacity(n_exp * 2);
+        let bm_cls = |b: usize| -> usize {
+            match b {
+                16 => 0,
+                32 => 1,
+                64 => 2,
+                _ => 3,
+            }
+        };
         let mut job_idx = 0usize;
         let mut entry_off = 0usize;
+        let mut push_job = |piece: &[(usize, usize)],
+                            bm_job: usize,
+                            nslots: usize,
+                            ea: u64,
+                            eup: u64,
+                            eb: u64,
+                            job_idx: &mut usize,
+                            entry_off: &mut usize|
+         -> Result<(), String> {
+            let jidx = *job_idx;
+            if jidx >= max_uses {
+                return Err(format!("stream moe jobs > {max_uses}"));
+            }
+            if *entry_off + nslots > ptr_entries {
+                return Err(format!("stream moe job table full ({ptr_entries} slots)"));
+            }
+            unsafe {
+                if tq {
+                    *meta_ptr.add(2 * jidx) = piece.len() as u32;
+                    *meta_ptr.add(2 * jidx + 1) = *entry_off as u32;
+                } else {
+                    *meta_ptr.add(jidx) = piece.len() as u32;
+                }
+                *base_a.add(jidx) = ea;
+                *base_up.add(jidx) = eup;
+                *base_b.add(jidx) = eb;
+            }
+            for si in 0..nslots {
+                let (b, i) = if si < piece.len() { piece[si] } else { piece[0] };
+                let wsb = &wsbs[b];
+                unsafe {
+                    *parr(0).add(*entry_off + si) = wsb.mixed;
+                    *parr(1).add(*entry_off + si) = wsb.gu + (i * ff) as u64 * 4;
+                    *parr(2).add(*entry_off + si) = wsb.gu + ((topk + i) * ff) as u64 * 4;
+                    *parr(3).add(*entry_off + si) = wsb.acts + (i * ff) as u64 * 4;
+                    *parr(4).add(*entry_off + si) = wsb.downs + (i * n) as u64 * 4;
+                }
+            }
+            *entry_off += nslots;
+            if tq {
+                let cls = bm_cls(bm_job);
+                job_bm.push(cls as u8);
+                let tiles = piece.len().div_ceil(bm_job).max(1);
+                if tiles > grid_ms[cls] {
+                    grid_ms[cls] = tiles;
+                }
+            }
+            *job_idx = jidx + 1;
+            Ok(())
+        };
         // Expert job order: in routed-only mode the copied (bank) experts come
         // first in bank index order so each copy chunk maps to a contiguous
         // job range (chunked copy + launch pipeline); resident experts follow.
@@ -9155,50 +9237,55 @@ impl GpuModel {
                     )
                 }
             };
-            let pieces: Vec<&[(usize, usize)]> = if tq {
-                vec![rows.as_slice()]
-            } else {
-                rows.chunks(job_slots).collect()
-            };
-            for piece in pieces {
-                if job_idx >= max_uses {
-                    return Err(format!("stream moe jobs > {max_uses}"));
-                }
-                let nslots = if tq {
-                    piece.len().div_ceil(bm) * bm
-                } else {
-                    job_slots
-                };
-                if entry_off + nslots > ptr_entries {
-                    return Err(format!("stream moe job table full ({ptr_entries} slots)"));
-                }
-                unsafe {
-                    if tq {
-                        *meta_ptr.add(2 * job_idx) = piece.len() as u32;
-                        *meta_ptr.add(2 * job_idx + 1) = entry_off as u32;
+            if tq {
+                if tail_split {
+                    let r = rows.len();
+                    let mut specs: Vec<(usize, usize, usize)> = Vec::new(); // (bm, start, count)
+                    if r <= 128 {
+                        let b = if r <= 16 {
+                            16
+                        } else if r <= 32 {
+                            32
+                        } else if r <= 64 {
+                            64
+                        } else {
+                            128
+                        };
+                        specs.push((b, 0, r));
                     } else {
-                        *meta_ptr.add(job_idx) = piece.len() as u32;
+                        let full = (r / 128) * 128;
+                        let tail = r - full;
+                        if tail > 64 {
+                            // 65..127 tail: a 128 tile is cheaper than two
+                            // weight-decoding tiles; keep one job.
+                            specs.push((128, 0, r));
+                        } else {
+                            specs.push((128, 0, full));
+                            if tail > 0 {
+                                let b = if tail <= 16 {
+                                    16
+                                } else if tail <= 32 {
+                                    32
+                                } else {
+                                    64
+                                };
+                                specs.push((b, full, tail));
+                            }
+                        }
                     }
-                    *base_a.add(job_idx) = ea;
-                    *base_up.add(job_idx) = eup;
-                    *base_b.add(job_idx) = eb;
-                }
-                for s in 0..nslots {
-                    let (b, i) = if s < piece.len() { piece[s] } else { piece[0] };
-                    let wsb = &wsbs[b];
-                    unsafe {
-                        *parr(0).add(entry_off + s) = wsb.mixed;
-                        *parr(1).add(entry_off + s) = wsb.gu + (i * ff) as u64 * 4;
-                        *parr(2).add(entry_off + s) =
-                            wsb.gu + ((topk + i) * ff) as u64 * 4;
-                        *parr(3).add(entry_off + s) =
-                            wsb.acts + (i * ff) as u64 * 4;
-                        *parr(4).add(entry_off + s) =
-                            wsb.downs + (i * n) as u64 * 4;
+                    for (bj, st, cnt) in specs {
+                        let piece = &rows[st..st + cnt];
+                        let nslots = cnt.div_ceil(bj) * bj;
+                        push_job(piece, bj, nslots, ea, eup, eb, &mut job_idx, &mut entry_off)?;
                     }
+                } else {
+                    let nslots = rows.len().div_ceil(bm) * bm;
+                    push_job(rows, bm, nslots, ea, eup, eb, &mut job_idx, &mut entry_off)?;
                 }
-                entry_off += nslots;
-                job_idx += 1;
+            } else {
+                for piece in rows.chunks(job_slots) {
+                    push_job(piece, 0, job_slots, ea, eup, eb, &mut job_idx, &mut entry_off)?;
+                }
             }
             if routed_copy && pos < n_bank_exps {
                 bank_job.push(job_idx);
@@ -9244,34 +9331,45 @@ impl GpuModel {
             let nj = jh - jl;
             if tq {
                 // (M tile, 256-column tile, gate|up) per work-group; each
-                // matrix is [ff][n]
-                let name = match bm {
-                    16 => gu_name_16,
-                    32 => gu_name_32,
-                    64 => gu_name_64,
-                    _ => gu_name_128,
-                };
+                // matrix is [ff][n]. Jobs in [jl, jh) are split into contiguous
+                // runs of the same tile class (adaptive per-expert BM).
                 let tiles = ff / 256;
-                self.be
-                    .launch_wg(
-                        name,
-                        &[
-                            KernelArg::Ptr(self.moe_use_dev[0]),
-                            KernelArg::Ptr(self.moe_use_dev[1]),
-                            KernelArg::Ptr(self.moe_use_dev[2]),
-                            KernelArg::Ptr(self.moe_use_dev[5] + (jl * 8) as u64),
-                            KernelArg::Ptr(self.moe_up_dev + (jl * 8) as u64),
-                            KernelArg::Ptr(self.moe_use_dev[6] + (jl * 8) as u64),
-                            KernelArg::I32(n as i32),
-                            KernelArg::I32(tiles as i32),
-                            KernelArg::I32(grid_m as i32),
-                            KernelArg::I32(info.gate_rb as i32),
-                            KernelArg::I32(1),
-                        ],
-                        [(nj * grid_m * tiles * 2) as u32, 1, 1],
-                        32,
-                    )
-                    .map_err(|e| format!("stream {name}: {e}"))?;
+                let mut r0 = jl;
+                while r0 < jh {
+                    let cls = if tail_split || bm_env.is_none() {
+                        job_bm[r0] as usize
+                    } else {
+                        bm_cls(bm)
+                    };
+                    let mut r1 = r0 + 1;
+                    while r1 < jh && job_bm[r1] as usize == cls {
+                        r1 += 1;
+                    }
+                    let nrun = r1 - r0;
+                    let gm = grid_ms[cls].max(1);
+                    let name = gu_names[cls];
+                    self.be
+                        .launch_wg(
+                            name,
+                            &[
+                                KernelArg::Ptr(self.moe_use_dev[0]),
+                                KernelArg::Ptr(self.moe_use_dev[1]),
+                                KernelArg::Ptr(self.moe_use_dev[2]),
+                                KernelArg::Ptr(self.moe_use_dev[5] + (r0 * 8) as u64),
+                                KernelArg::Ptr(self.moe_up_dev + (r0 * 8) as u64),
+                                KernelArg::Ptr(self.moe_use_dev[6] + (r0 * 8) as u64),
+                                KernelArg::I32(n as i32),
+                                KernelArg::I32(tiles as i32),
+                                KernelArg::I32(gm as i32),
+                                KernelArg::I32(info.gate_rb as i32),
+                                KernelArg::I32(1),
+                            ],
+                            [(nrun * gm * tiles * 2) as u32, 1, 1],
+                            32,
+                        )
+                        .map_err(|e| format!("stream {name}: {e}"))?;
+                    r0 = r1;
+                }
             } else {
                 self.be
                     .launch_wg(
@@ -9499,34 +9597,44 @@ impl GpuModel {
         self.pts(layer * PTS_PER_LAYER + 10);
         if n_jobs > 0 {
             if tq {
-                let name = match bm {
-                    16 => dn_name_16,
-                    32 => dn_name_32,
-                    64 => dn_name_64,
-                    _ => dn_name_128,
-                };
-                // down is [n][ff]
+                // down is [n][ff]; same per-class run splitting as gate/up.
                 let tiles = n / 256;
-                self.be
-                    .launch_wg(
-                        name,
-                        &[
-                            KernelArg::Ptr(self.moe_use_dev[3]),
-                            KernelArg::Ptr(self.moe_use_dev[4]),
-                            KernelArg::Ptr(self.moe_use_dev[4]),
-                            KernelArg::Ptr(self.moe_base_b_dev),
-                            KernelArg::Ptr(self.moe_up_dev),
-                            KernelArg::Ptr(self.moe_use_dev[6]),
-                            KernelArg::I32(ff as i32),
-                            KernelArg::I32(tiles as i32),
-                            KernelArg::I32(grid_m as i32),
-                            KernelArg::I32(info.down_rb as i32),
-                            KernelArg::I32(0),
-                        ],
-                        [(n_jobs * grid_m * tiles) as u32, 1, 1],
-                        32,
-                    )
-                    .map_err(|e| format!("stream {name}: {e}"))?;
+                let mut r0 = 0usize;
+                while r0 < n_jobs {
+                    let cls = if tail_split || bm_env.is_none() {
+                        job_bm[r0] as usize
+                    } else {
+                        bm_cls(bm)
+                    };
+                    let mut r1 = r0 + 1;
+                    while r1 < n_jobs && job_bm[r1] as usize == cls {
+                        r1 += 1;
+                    }
+                    let nrun = r1 - r0;
+                    let gm = grid_ms[cls].max(1);
+                    let name = dn_names[cls];
+                    self.be
+                        .launch_wg(
+                            name,
+                            &[
+                                KernelArg::Ptr(self.moe_use_dev[3]),
+                                KernelArg::Ptr(self.moe_use_dev[4]),
+                                KernelArg::Ptr(self.moe_use_dev[4]),
+                                KernelArg::Ptr(self.moe_base_b_dev + (r0 * 8) as u64),
+                                KernelArg::Ptr(self.moe_up_dev + (r0 * 8) as u64),
+                                KernelArg::Ptr(self.moe_use_dev[6] + (r0 * 8) as u64),
+                                KernelArg::I32(ff as i32),
+                                KernelArg::I32(tiles as i32),
+                                KernelArg::I32(gm as i32),
+                                KernelArg::I32(info.down_rb as i32),
+                                KernelArg::I32(0),
+                            ],
+                            [(nrun * gm * tiles) as u32, 1, 1],
+                            32,
+                        )
+                        .map_err(|e| format!("stream {name}: {e}"))?;
+                    r0 = r1;
+                }
             } else {
                 self.be
                     .launch_wg(
