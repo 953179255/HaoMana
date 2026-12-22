@@ -1631,6 +1631,11 @@ pub struct GpuModel {
     qsa_width_cap: usize,
     // per-window staging for merged cross-token MoE
     pinned_router_mt: u64,
+    /// Contiguous device router-logits buffer [prefill_batch][n_expert] f32:
+    /// the router projection writes here with y_stride = n_expert so the
+    /// whole chunk's logits move to the host in one D2H copy instead of m
+    /// separate per-slot copies.
+    router_mt_dev: u64,
     pinned_mixed_mt: u64,
     pinned_bases_mt: u64,
     pinned_weights_mt: u64,
@@ -2841,6 +2846,9 @@ impl GpuModel {
         let pinned_router_mt = be
             .alloc_host_pinned(prefill_batch * cfg.n_expert * 4)
             .map_err(|e| format!("alloc pinned_router_mt: {e}"))?;
+        let router_mt_dev = be
+            .alloc_device(prefill_batch * cfg.n_expert * 4)
+            .map_err(|e| format!("alloc router_mt_dev: {e}"))?;
         let pinned_mixed_mt = be
             .alloc_host_pinned(prefill_batch * n * 4)
             .map_err(|e| format!("alloc pinned_mixed_mt: {e}"))?;
@@ -3469,6 +3477,7 @@ impl GpuModel {
             qsa_score_sb,
             qsa_width_cap,
             pinned_router_mt,
+            router_mt_dev,
             pinned_mixed_mt,
             pinned_bases_mt,
             pinned_weights_mt,
@@ -9366,12 +9375,18 @@ impl GpuModel {
         // 1. one host round trip for all router logits (+ mixed on the CPU path)
         let ts_ptr = (self.pinned_seq + (ROUTER_TS_SLOT as u64) * 8) as *const u64;
         let ts_prev = if defer_shared { unsafe { std::ptr::read_volatile(ts_ptr) } } else { 0 };
-        for b in 0..m {
-            let dst = self.pinned_router_mt + (b * n_exp * 4) as u64;
-            self.be
-                .copy_d2h_async(dst as *mut u8, wsbs[b].router, n_exp * 4)
-                .map_err(|e| format!("mt copy router logits: {e}"))?;
-            if cpu_path && !stream_moe {
+        // Router logits live contiguously in router_mt_dev (written by
+        // moe_pre_router_mt with y_stride = n_expert): one D2H copy per layer
+        // instead of m per-slot 1 KiB copies.
+        self.be
+            .copy_d2h_async(
+                self.pinned_router_mt as *mut u8,
+                self.router_mt_dev,
+                m * n_exp * 4,
+            )
+            .map_err(|e| format!("mt copy router logits: {e}"))?;
+        if cpu_path && !stream_moe {
+            for b in 0..m {
                 let dstm = self.pinned_mixed_mt + (b * n * 4) as u64;
                 self.be
                     .copy_d2h_async(dstm as *mut u8, wsbs[b].mixed, n * 4)
@@ -11948,6 +11963,7 @@ impl GpuModel {
     fn moe_pre_router_mt(&self, layer: usize, m: usize) -> Result<(), String> {
         let cfg = &self.model.cfg;
         let mw = self.layers[layer].moe;
+        let n_exp = cfg.n_expert;
         let stride = self.ws_off.total;
         let o = &self.ws_off;
         // Large chunks route the BF16 router through the grouped BF16 GEMM
@@ -11960,14 +11976,14 @@ impl GpuModel {
         {
             return self.launch_gemv_mt(
                 mw.router.ty,
-                self.ws_field0(o.router),
+                self.router_mt_dev,
                 self.ws_field0(o.mixed),
                 &mw.router,
                 0,
                 0.0,
                 m,
                 stride,
-                stride,
+                n_exp,
             );
         }
         // Small verify windows: one multi-token GEMV launch with K-split so
@@ -11975,14 +11991,14 @@ impl GpuModel {
         if m <= 8 && self.sycl_dense {
             return self.launch_gemv_mt(
                 mw.router.ty,
-                self.ws_field0(o.router),
+                self.router_mt_dev,
                 self.ws_field0(o.mixed),
                 &mw.router,
                 0,
                 0.0,
                 m,
                 stride,
-                stride,
+                n_exp,
             );
         }
         let layer_desc = self.prefill_router_desc
@@ -11993,7 +12009,7 @@ impl GpuModel {
             let desc_buf = layer_desc + (g * std::mem::size_of::<BatchDesc>()) as u64;
             let mut ys = [0u64; 8];
             for b in 0..mm {
-                ys[b] = self.ws_field0(o.router) + ((g + b) * stride) as u64 * 4;
+                ys[b] = self.router_mt_dev + ((g + b) * n_exp) as u64 * 4;
             }
             for b in mm..8 {
                 ys[b] = ys[0];
@@ -12138,23 +12154,56 @@ impl GpuModel {
         self.ensure_device_state(s)?;
         let wsbs: Vec<Ws> = (0..m).map(|b| self.ws_view(b)).collect();
         let emb_w = Weight::new(&self.model.g, "token_embd.weight")?;
-        let mut emb = vec![0f32; n];
-        let mut r_hosts: Vec<Vec<f32>> = Vec::with_capacity(m);
-        for b in 0..m {
-            let token = chunk[b];
+        for &token in chunk.iter() {
             if token < 0 || token as usize >= emb_w.nrows {
                 return Err(format!("token {token} outside vocab {}", emb_w.nrows));
             }
-            emb_w.dequant_row(token as usize, &mut emb)?;
-            round_bf16_inplace(&mut emb);
-            let mut r_host = vec![0f32; hc_dim];
-            for c in 0..hc {
-                r_host[c * n..(c + 1) * n].copy_from_slice(&emb);
+        }
+        // Stage the hc-replicated embedding rows in the pinned PLE staging
+        // buffer (free until the PLE layer) in batches of prefill_batch/hc
+        // tokens: dequantise in parallel into pinned memory, then DMA each
+        // row from pinned (the old per-token pageable copy + 4096 heap Vecs
+        // cost 98-130 ms per chunk).
+        {
+            use rayon::prelude::*;
+            let stage = self.pinned_ple_mt;
+            let batch = (self.prefill_batch / hc.max(1)).max(1);
+            let mut b0 = 0usize;
+            while b0 < m {
+                let bn = (m - b0).min(batch);
+                let bad = std::sync::atomic::AtomicBool::new(false);
+                (0..bn).into_par_iter().for_each(|j| {
+                    let token = chunk[b0 + j] as usize;
+                    let row = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (stage + ((j * hc_dim) as u64) * 4) as *mut f32,
+                            hc_dim,
+                        )
+                    };
+                    let mut emb = vec![0f32; n];
+                    if emb_w.dequant_row(token, &mut emb).is_err() {
+                        bad.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                    round_bf16_inplace(&mut emb);
+                    for c in 0..hc {
+                        row[c * n..(c + 1) * n].copy_from_slice(&emb);
+                    }
+                });
+                if bad.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("embedding dequant failed".to_string());
+                }
+                for j in 0..bn {
+                    let src = (stage + ((j * hc_dim) as u64) * 4) as *const u8;
+                    self.be
+                        .copy_h2d_async(wsbs[b0 + j].r, src, hc_dim * 4)
+                        .map_err(|e| format!("upload r (slot {}): {e}", b0 + j))?;
+                }
+                b0 += bn;
+                // The host rewrites the shared pinned staging buffer (next
+                // batch, or the PLE layer later): wait for these DMAs.
+                self.be.sync_inner().map_err(|e| e.to_string())?;
             }
-            r_hosts.push(r_host);
-            self.be
-                .copy_h2d_async(wsbs[b].r, r_hosts[b].as_ptr() as *const u8, hc_dim * 4)
-                .map_err(|e| format!("upload r (slot {b}): {e}"))?;
         }
         self.bar()?;
         if moe_prof_on {
