@@ -4719,25 +4719,56 @@ impl GpuModel {
                 )
                 .map_err(|e| format!("hm_gdn_qk_norm_mt: {e}"))?;
             self.bar()?;
-            self.be
-                .launch_wg(
-                    "hm_gdn_step5_mt",
-                    &[
-                        KernelArg::Ptr(ws0.gy),
-                        KernelArg::Ptr(gd.state),
-                        KernelArg::Ptr(ws0.h),
-                        KernelArg::Ptr(ws0.dec),
-                        KernelArg::Ptr(ws0.beta),
-                        KernelArg::U32(s_dim),
-                        KernelArg::U32(hk),
-                        KernelArg::U32(hv),
-                        KernelArg::U32(m),
-                        KernelArg::U32(stride),
-                    ],
-                    [hv, 1, 1],
-                    512,
-                )
-                .map_err(|e| format!("hm_gdn_step5_mt: {e}"))?;
+            // Split-column step5 (2 WGs per head, 256 threads each): same
+            // per-column arithmetic (bitwise verified by gdn_step_check), twice
+            // the work-groups -> 32 heads x 512 threads fits the B570 better.
+            // HAOMANA_GDN_SPLIT=0 keeps the single-WG-per-head kernel.
+            let gdn_split = !matches!(
+                std::env::var("HAOMANA_GDN_SPLIT").as_deref(),
+                Ok("0") | Ok("false")
+            );
+            if gdn_split {
+                self.be
+                    .launch_wg(
+                        "hm_gdn_step5_split_mt",
+                        &[
+                            KernelArg::Ptr(ws0.gy),
+                            KernelArg::Ptr(gd.state),
+                            KernelArg::Ptr(ws0.h),
+                            KernelArg::Ptr(ws0.dec),
+                            KernelArg::Ptr(ws0.beta),
+                            KernelArg::U32(s_dim),
+                            KernelArg::U32(hk),
+                            KernelArg::U32(hv),
+                            KernelArg::U32(m),
+                            KernelArg::U32(stride),
+                            KernelArg::U32(2),
+                        ],
+                        [hv * 2, 1, 1],
+                        256,
+                    )
+                    .map_err(|e| format!("hm_gdn_step5_split_mt: {e}"))?;
+            } else {
+                self.be
+                    .launch_wg(
+                        "hm_gdn_step5_mt",
+                        &[
+                            KernelArg::Ptr(ws0.gy),
+                            KernelArg::Ptr(gd.state),
+                            KernelArg::Ptr(ws0.h),
+                            KernelArg::Ptr(ws0.dec),
+                            KernelArg::Ptr(ws0.beta),
+                            KernelArg::U32(s_dim),
+                            KernelArg::U32(hk),
+                            KernelArg::U32(hv),
+                            KernelArg::U32(m),
+                            KernelArg::U32(stride),
+                        ],
+                        [hv, 1, 1],
+                        512,
+                    )
+                    .map_err(|e| format!("hm_gdn_step5_mt: {e}"))?;
+            }
             self.bar()?;
             self.be
                 .launch_wg(

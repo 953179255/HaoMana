@@ -96,6 +96,7 @@ pub const KERNEL_NAMES: &[&str] = &[
     "hm_gdn_step3_mt",
     "hm_gdn_qk_norm_mt",
     "hm_gdn_step5_mt",
+    "hm_gdn_step5_split_mt",
     "hm_gdn_step5_slm_mt",
     "hm_gdn_out_norm_mt",
     "hm_gdn_conv_gate",

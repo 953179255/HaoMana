@@ -195,6 +195,111 @@ fn main() {
         }
     }
     println!("AB recur: shuffle {:.2} ms vs slm {:.2} ms", ta / 4.0, tb / 4.0);
+    // Split-column twin (2 WGs per head, 8 columns each): same per-column
+    // arithmetic, twice the work-groups.
+    let ab_split = |nsplit: u32| -> f64 {
+        let t = std::time::Instant::now();
+        be.launch_wg(
+            "hm_gdn_step5_split_mt",
+            &[
+                KernelArg::Ptr(d_y5),
+                KernelArg::Ptr(d_s5),
+                KernelArg::Ptr(d_h5),
+                KernelArg::Ptr(d_dec),
+                KernelArg::Ptr(d_beta),
+                u32(s_dim),
+                u32(hk),
+                u32(hv),
+                u32(m),
+                u32(stride),
+                KernelArg::U32(nsplit),
+            ],
+            [hv as u32 * nsplit, 1, 1],
+            512 / nsplit,
+        )
+        .unwrap();
+        be.synchronize().unwrap();
+        t.elapsed().as_secs_f64() * 1e3
+    };
+    for ns in [2u32, 4u32] {
+        let mut ts = 0f64;
+        let mut tb2 = 0f64;
+        for r in 0..4 {
+            if r % 2 == 0 {
+                tb2 += ab("hm_gdn_step5_mt");
+                ts += ab_split(ns);
+            } else {
+                ts += ab_split(ns);
+                tb2 += ab("hm_gdn_step5_mt");
+            }
+        }
+        println!("AB split ns={ns}: split {:.2} ms vs single {:.2} ms", ts / 4.0, tb2 / 4.0);
+    }
+    // Bitwise check: reset state, run split ns=2 into separate buffers.
+    let d_s2 = alloc(&state0);
+    let d_y2 = be.alloc_device(bytes).unwrap();
+    let d_h2 = alloc(&h);
+    be.launch_wg(
+        "hm_gdn_qk_norm_mt",
+        &[
+            KernelArg::Ptr(d_h2),
+            KernelArg::F32(eps),
+            u32(qk),
+            u32(hk),
+            KernelArg::F32(q_scale),
+            u32(m),
+            u32(stride),
+        ],
+        [m as u32, 1, 1],
+        16 * hk as u32,
+    )
+    .unwrap();
+    be.synchronize().unwrap();
+    be.launch_wg(
+        "hm_gdn_step5_split_mt",
+        &[
+            KernelArg::Ptr(d_y2),
+            KernelArg::Ptr(d_s2),
+            KernelArg::Ptr(d_h2),
+            KernelArg::Ptr(d_dec),
+            KernelArg::Ptr(d_beta),
+            u32(s_dim),
+            u32(hk),
+            u32(hv),
+            u32(m),
+            u32(stride),
+            KernelArg::U32(2),
+        ],
+        [hv as u32 * 2, 1, 1],
+        256,
+    )
+    .unwrap();
+    be.synchronize().unwrap();
+    be.launch_wg(
+        "hm_gdn_out_norm_mt",
+        &[
+            KernelArg::Ptr(d_y2),
+            KernelArg::Ptr(d_z),
+            KernelArg::Ptr(d_norm),
+            KernelArg::F32(eps),
+            u32(s_dim),
+            u32(hv),
+            u32(m),
+            u32(stride),
+        ],
+        [m as u32, (hv / 32).max(1) as u32, 1],
+        256,
+    )
+    .unwrap();
+    be.synchronize().unwrap();
+    let mut y2 = vec![0f32; n];
+    let mut st2 = vec![0f32; state0.len()];
+    be.copy_d2h(y2.as_mut_ptr() as *mut u8, d_y2, bytes).unwrap();
+    be.copy_d2h(st2.as_mut_ptr() as *mut u8, d_s2, sb).unwrap();
+    be.synchronize().unwrap();
+    let nbit_y2 = y5.iter().zip(&y2).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    let nbit_s2 = st5.iter().zip(&st2).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    println!("split ns=2 vs single: y differs {nbit_y2}, state differs {nbit_s2}");
 
     // f64 CPU reference
     let mut yr = vec![0f64; n];

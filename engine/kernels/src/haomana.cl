@@ -4072,16 +4072,42 @@ __kernel void hm_gdn_conv_gate_mt(__global float *h, __global const float *qkv,
     if (gid < ncg) {
         uint c = gid * HM_WG + lid;
         if (c >= conv_c) return;
-        for (uint tok = 0; tok < M; tok++) {
-            __global const float *qkvt = qkv + (ulong)tok * stride;
-            float acc = 0.0f;
-            for (uint i = 0; i + 1 < dc; i++)
-                acc += conv_state[(ulong)i * conv_c + c] * conv_w[(ulong)c * dc + i];
-            acc += qkvt[c] * conv_w[(ulong)c * dc + (dc - 1)];
-            for (uint i = 0; i + 2 < dc; i++)
-                conv_state[(ulong)i * conv_c + c] = conv_state[(ulong)(i + 1) * conv_c + c];
-            conv_state[(ulong)(dc - 2) * conv_c + c] = qkvt[c];
-            h[(ulong)tok * stride + c] = silu_f(acc);
+        if (dc <= 9u) {
+            // The state stays in registers across all tokens (it used to be
+            // read/shifted/written in global memory on every token: ~6 floats
+            // x 8192 channels x 4096 tokens per layer); the weights are
+            // hoisted out of the token loop. Arithmetic order is unchanged.
+            float wv[8];
+            uint nst = (dc > 1u) ? (dc - 1u) : 0u;
+            for (uint i = 0; i < nst; i++) wv[i] = conv_w[(ulong)c * dc + i];
+            float wlast = conv_w[(ulong)c * dc + (dc - 1u)];
+            float st[8];
+            for (uint i = 0; i < nst; i++) st[i] = conv_state[(ulong)i * conv_c + c];
+            for (uint tok = 0; tok < M; tok++) {
+                __global const float *qkvt = qkv + (ulong)tok * stride;
+                float acc = 0.0f;
+                for (uint i = 0; i + 1 < dc; i++)
+                    acc += st[i] * wv[i];
+                float x = qkvt[c];
+                acc += x * wlast;
+                for (uint i = 0; i + 2 < dc; i++)
+                    st[i] = st[i + 1];
+                if (nst > 0u) st[nst - 1u] = x;
+                h[(ulong)tok * stride + c] = silu_f(acc);
+            }
+            for (uint i = 0; i < nst; i++) conv_state[(ulong)i * conv_c + c] = st[i];
+        } else {
+            for (uint tok = 0; tok < M; tok++) {
+                __global const float *qkvt = qkv + (ulong)tok * stride;
+                float acc = 0.0f;
+                for (uint i = 0; i + 1 < dc; i++)
+                    acc += conv_state[(ulong)i * conv_c + c] * conv_w[(ulong)c * dc + i];
+                acc += qkvt[c] * conv_w[(ulong)c * dc + (dc - 1)];
+                for (uint i = 0; i + 2 < dc; i++)
+                    conv_state[(ulong)i * conv_c + c] = conv_state[(ulong)(i + 1) * conv_c + c];
+                conv_state[(ulong)(dc - 2) * conv_c + c] = qkvt[c];
+                h[(ulong)tok * stride + c] = silu_f(acc);
+            }
         }
     } else {
         uint i = lid;
@@ -4755,6 +4781,89 @@ __kernel void hm_gdn_step5_mt(__global float *y, __global float *state, __global
     uint c = w >> 2;     // state column (4 per sub-group)
     uint r = w & 3u;     // row group 32r .. 32r+31 (hm_gdn_step3_mt's teams)
     uint col = sg * 4u + c;
+    uint kh = head % hk;
+    uint qk_dim = hk * s_dim;
+    __global float *colp = state + ((ulong)head * 128u) * 128u + col;
+    float s[32];
+    #pragma unroll
+    for (uint ii = 0; ii < 32u; ii++) s[ii] = colp[(ulong)(r * 32u + ii) * 128u];
+    for (uint tok = 0; tok < M; tok++) {
+        // The resident sub-groups move through the tokens in lockstep, so a
+        // load latency that is not covered is paid once per token by the whole
+        // GPU: warm the caches with the next token's rows (results unused; the
+        // volatile loads cannot be dropped) and issue every operand of the
+        // current token before the first arithmetic.
+        if (tok + 1u < M) {
+            __global const volatile float *hn = h + (ulong)(tok + 1u) * stride + (ulong)kh * 128u;
+            // One line per lane (the four row-group lanes cover the rows).
+            uint wl = (w & 3u) * 16u;
+            float warm = hn[wl];
+            warm += hn[wl + 64u];
+            warm += hn[qk_dim + wl];
+            warm += hn[qk_dim + wl + 64u];
+            warm += *(const __global volatile float *)(dec + (ulong)(tok + 1u) * stride + head);
+            warm += *(const __global volatile float *)(beta + (ulong)(tok + 1u) * stride + head);
+            if (warm == 1.0e37f) y[0] = warm;
+        }
+        __global const float *ht = h + (ulong)tok * stride;
+        __global const float *krow = ht + qk_dim + (ulong)kh * 128u + r * 32u;
+        __global const float *qrow = ht + (ulong)kh * 128u + r * 32u;
+        float dec_h = dec[(ulong)tok * stride + head];
+        float beta_h = beta[(ulong)tok * stride + head];
+        float vj = ht[2u * (ulong)qk_dim + (ulong)head * s_dim + col];
+        float4 kn4[8];
+        float sv[32];
+        float sk = 0.0f;
+        #pragma unroll
+        for (uint g = 0; g < 8u; g++) kn4[g] = *(__global const float4 *)(krow + g * 4u);
+        #pragma unroll
+        for (uint g = 0; g < 8u; g++) {
+            #pragma unroll
+            for (uint q = 0; q < 4u; q++) {
+                float v = s[g * 4u + q] * dec_h;
+                sv[g * 4u + q] = v;
+                sk += v * kn4[g][q];
+            }
+        }
+        // Sum the 4 row-group lanes (r = 0..3 of this column group) in the
+        // exact order (r0+r1)+(r2+r3) of hm_gdn_step3_mt's SLM exchange, using
+        // subgroup shuffles so the token loop needs no SLM access or barrier.
+        float sk1 = sub_group_shuffle_xor(sk, 1u);
+        float ska = sk + sk1;
+        float skj = ska + sub_group_shuffle_xor(ska, 2u);
+        float d = (vj - skj) * beta_h;
+        float o = 0.0f;
+        #pragma unroll
+        for (uint g = 0; g < 8u; g++) {
+            float4 q4 = *(__global const float4 *)(qrow + g * 4u);
+            #pragma unroll
+            for (uint q = 0; q < 4u; q++) {
+                uint ii = g * 4u + q;
+                float nv = sv[ii] + kn4[g][q] * d;
+                s[ii] = nv;
+                o += nv * q4[q];
+            }
+        }
+        float o1 = sub_group_shuffle_xor(o, 1u);
+        float oa = o + o1;
+        float oj = oa + sub_group_shuffle_xor(oa, 2u);
+        y[(ulong)tok * stride + (ulong)head * s_dim + col] = oj;
+    }
+    #pragma unroll
+    for (uint ii = 0; ii < 32u; ii++) colp[(ulong)(r * 32u + ii) * 128u] = s[ii];
+}
+
+__kernel void hm_gdn_step5_split_mt(__global float *y, __global float *state, __global const float *h,
+                                    __global const float *dec, __global const float *beta,
+                                    uint s_dim, uint hk, uint hv, uint M, uint stride, uint nsplit) {
+    uint gid = get_group_id(0);
+    uint head = gid / nsplit;
+    if (head >= hv) return;
+    uint sg = get_sub_group_id();
+    uint w = get_sub_group_local_id();
+    uint c = w >> 2;     // state column (4 per sub-group)
+    uint r = w & 3u;     // row group 32r .. 32r+31 (hm_gdn_step3_mt's teams)
+    uint col = (gid % nsplit) * (128u / nsplit) + sg * 4u + c;
     uint kh = head % hk;
     uint qk_dim = hk * s_dim;
     __global float *colp = state + ((ulong)head * 128u) * 128u + col;
