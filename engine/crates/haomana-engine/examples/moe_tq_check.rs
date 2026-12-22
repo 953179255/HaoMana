@@ -271,9 +271,10 @@ fn main() {
         .unwrap();
         be.sync_inner().unwrap();
     };
+    let suffix = std::env::var("MOE_TQ_SUFFIX").unwrap_or_default();
     let run_new_gu = || {
         zero_rows(&gu_ranges);
-        let name = format!("xmx_moe_t{bm}_gu");
+        let name = format!("xmx_moe_t{bm}_gu{suffix}");
         be.launch_wg(
             &name,
             &[
@@ -319,7 +320,7 @@ fn main() {
     };
     let run_new_dn = || {
         zero_rows(&dn_ranges);
-        let name = format!("xmx_moe_t{bm}_down");
+        let name = format!("xmx_moe_t{bm}_down{suffix}");
         be.launch_wg(
             &name,
             &[

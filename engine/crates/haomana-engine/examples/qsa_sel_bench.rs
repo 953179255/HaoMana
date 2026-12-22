@@ -18,7 +18,7 @@ fn main() {
     let (nh, nkv, hd) = (16usize, 2usize, 256usize);
     let group = nh / nkv;
     let max_ctx = pos0 + m + 64;
-    let stride = 4096usize; // ws slot floats (>= nh*2*hd etc.)
+    let stride = 8192usize; // ws slot floats (>= nh*2*hd = 8192)
     let scale = 1.0f32 / (hd as f32).sqrt();
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut rnd = move || {
@@ -53,17 +53,42 @@ fn main() {
     let d_qf = alloc(&q_full);
     let d_k = alloc(&k_cache);
     let d_v = alloc(&v_cache);
+    // bf16 variant: K/V rounded to bf16 on the host (so the f32 and bf16
+    // kernels must agree bitwise) and stored as ushort rows.
+    let to_bf16 = |v: &[f32]| -> Vec<u16> {
+        v.iter()
+            .map(|&x| {
+                let b = x.to_bits();
+                let r = 0x7fffu32.wrapping_add((b >> 16) & 1);
+                ((b + r) >> 16) as u16
+            })
+            .collect()
+    };
+    let is_xmx = kname.starts_with("xmx_");
+    let is16 = kname.contains("16") || is_xmx;
+    let (d_k16, d_v16) = if is16 {
+        let k16 = to_bf16(&k_cache);
+        let v16 = to_bf16(&v_cache);
+        let a = be.alloc_device(k16.len() * 2).unwrap();
+        let b = be.alloc_device(v16.len() * 2).unwrap();
+        be.copy_h2d(a, k16.as_ptr() as *const u8, k16.len() * 2).unwrap();
+        be.copy_h2d(b, v16.as_ptr() as *const u8, v16.len() * 2).unwrap();
+        (a, b)
+    } else {
+        (0, 0)
+    };
     let d_ids = be.alloc_device(ids.len() * 4).unwrap();
     be.copy_h2d(d_ids, ids.as_ptr() as *const u8, ids.len() * 4).unwrap();
     let d_attn = be.alloc_device(m * stride * 4).unwrap();
     be.synchronize().unwrap();
+    let (pk, pv) = if is16 { (d_k16, d_v16) } else { (d_k, d_v) };
     let args = vec![
         KernelArg::Ptr(d_attn),
         KernelArg::Ptr(d_ids),
         KernelArg::Ptr(d_qn),
         KernelArg::Ptr(d_qf),
-        KernelArg::Ptr(d_k),
-        KernelArg::Ptr(d_v),
+        KernelArg::Ptr(pk),
+        KernelArg::Ptr(pv),
         KernelArg::U32(pos0 as u32),
         KernelArg::U32(nkv as u32),
         KernelArg::U32(hd as u32),
@@ -73,13 +98,15 @@ fn main() {
         KernelArg::U32(stride as u32),
     ];
     let gx = if kname.contains("sel_mt") && !kname.contains("grp") { nh } else { nkv };
+    let grid = if is_xmx { [(nkv * m) as u32, 1, 1] } else { [gx as u32, m as u32, 1] };
+    let wgsz = if is_xmx { 32 } else { 256 };
     for _ in 0..2 {
-        be.launch_wg(&kname, &args, [gx as u32, m as u32, 1], 256).unwrap();
+        be.launch_wg(&kname, &args, grid, wgsz).unwrap();
     }
     be.synchronize().unwrap();
     let t = std::time::Instant::now();
     for _ in 0..iters {
-        be.launch_wg(&kname, &args, [gx as u32, m as u32, 1], 256).unwrap();
+        be.launch_wg(&kname, &args, grid, wgsz).unwrap();
     }
     be.synchronize().unwrap();
     let ms = t.elapsed().as_secs_f64() * 1e3 / iters as f64;
@@ -91,4 +118,56 @@ fn main() {
         bytes as f64 / (ms * 1e-3) / 1e9,
         ms / m as f64
     );
+    if is16 {
+        // Bitwise check vs the f32 kernel on bf16-rounded K/V.
+        let k16: Vec<u16> = to_bf16(&k_cache);
+        let v16: Vec<u16> = to_bf16(&v_cache);
+        let kf: Vec<f32> = k16.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
+        let vf: Vec<f32> = v16.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
+        let dkf = alloc(&kf);
+        let dvf = alloc(&vf);
+        let d_ref = be.alloc_device(m * stride * 4).unwrap();
+        let d_bf = be.alloc_device(m * stride * 4).unwrap();
+        let a_ref = vec![
+            KernelArg::Ptr(d_ref), KernelArg::Ptr(d_ids), KernelArg::Ptr(d_qn),
+            KernelArg::Ptr(d_qf), KernelArg::Ptr(dkf), KernelArg::Ptr(dvf),
+            KernelArg::U32(pos0 as u32), KernelArg::U32(nkv as u32), KernelArg::U32(hd as u32),
+            KernelArg::U32(group as u32), KernelArg::U32(width as u32), KernelArg::F32(scale),
+            KernelArg::U32(stride as u32),
+        ];
+        let a_bf = vec![
+            KernelArg::Ptr(d_bf), KernelArg::Ptr(d_ids), KernelArg::Ptr(d_qn),
+            KernelArg::Ptr(d_qf), KernelArg::Ptr(d_k16), KernelArg::Ptr(d_v16),
+            KernelArg::U32(pos0 as u32), KernelArg::U32(nkv as u32), KernelArg::U32(hd as u32),
+            KernelArg::U32(group as u32), KernelArg::U32(width as u32), KernelArg::F32(scale),
+            KernelArg::U32(stride as u32),
+        ];
+        be.launch_wg("hm_qsa_attn_v2_sel_grp8b", &a_ref, [nkv as u32, m as u32, 1], 256).unwrap();
+        be.launch_wg(&kname, &a_bf, grid, wgsz).unwrap();
+        be.synchronize().unwrap();
+        let mut r = vec![0u8; m * stride * 4];
+        let mut b = vec![0u8; m * stride * 4];
+        be.copy_d2h(r.as_mut_ptr(), d_ref, r.len()).unwrap();
+        be.copy_d2h(b.as_mut_ptr(), d_bf, b.len()).unwrap();
+        let rf: &[f32] = unsafe { std::slice::from_raw_parts(r.as_ptr() as *const f32, m * stride) };
+        let bf: &[f32] = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const f32, m * stride) };
+        let mut diff = 0usize;
+        let mut maxd = 0f32;
+        for i in 0..m * stride {
+            if rf[i].to_bits() != bf[i].to_bits() {
+                diff += 1;
+                let d = (rf[i] - bf[i]).abs();
+                if d > maxd { maxd = d; }
+            }
+        }
+        println!("  vs f32 kernel (bf16-rounded KV): {diff} differing floats, max_abs={maxd:e}");
+        if std::env::var_os("QSA_BENCH_DBG").is_some() {
+            for h in 0..2 {
+                let o = h * hd;
+                let r = rf[o];
+                let b = bf[o];
+                println!("   head{h}: ref={r:e} bf={b:e} ratio={:.4}", if r.abs() > 0.0 { b / r } else { 0.0 });
+            }
+        }
+    }
 }

@@ -704,6 +704,10 @@ struct QsaDev {
     raw_cache: u64, // [max_ctx][idim] raw indexer keys (bf16, 2 B/elem)
     pooled: u64,    // [max_bid][idim] pooled+normed+roped indexer keys (bf16)
     dead: u64,      // [idim] normed+roped key of token 0 (spare for tail cells)
+    /// bf16 K/V copies for the long-context sparse attention kernel (lazily
+    /// allocated by `ensure_qsa_kv16`, grown with the f32 cache).
+    k16: u64,
+    v16: u64,
 }
 
 struct ExpertInfo {
@@ -1561,6 +1565,8 @@ pub struct GpuModel {
     /// `qsa_max_ctx`. Short sessions allocate only a fraction of the max context
     /// and the freed VRAM becomes expert cache slots.
     qsa_kv_ctx: Cell<usize>,
+    /// Per-layer position up to which `k16`/`v16` are packed (`qsa_sparse_mt`).
+    qsa_kv16_upto: RefCell<Vec<usize>>,
     rope_inv: u64, // [n_rot/2] f64 RoPE inverse frequencies
     rope_tab: u64, // [max_ctx][2*(n_rot/2)] f32 precomputed RoPE cos/sin
     expert_info: Vec<ExpertInfo>,
@@ -2168,6 +2174,8 @@ impl GpuModel {
                         raw_cache,
                         pooled,
                         dead,
+                        k16: 0,
+                        v16: 0,
                     }),
                 )
             };
@@ -3428,6 +3436,7 @@ impl GpuModel {
             prefill_qsa_ok,
             qsa_devs: RefCell::new(qsa_devs),
             qsa_kv_ctx: Cell::new(kv_ctx),
+            qsa_kv16_upto: RefCell::new(vec![0usize; cfg.n_layer]),
             rope_inv,
             rope_tab,
             expert_info,
@@ -4220,9 +4229,16 @@ impl GpuModel {
             };
             let grid_n = w.n.div_ceil(256);
             let grid_m = m / 128 + 1;
+            // BK=32 variant of the grouped BF16 GEMM (one staging barrier per
+            // 32 k instead of two); `HAOMANA_XMX_GG32=0` restores BK=16.
+            let gg_name = if std::env::var("HAOMANA_XMX_GG32").ok().as_deref() != Some("0") {
+                "xmx_gg_bf16_32"
+            } else {
+                "xmx_gg_bf16"
+            };
             self.be
                 .launch_wg(
-                    "xmx_gg_bf16",
+                    gg_name,
                     &[
                         KernelArg::Ptr(x),
                         KernelArg::Ptr(wsrc),
@@ -4860,6 +4876,60 @@ impl GpuModel {
     /// Grow the lazy QSA KV/raw caches to cover `need` tokens (doubling up to
     /// `qsa_max_ctx`), copying existing rows per layer and freeing the old
     /// buffers. Peak extra memory is one layer's new buffer.
+    /// Lazily allocate the bf16 K/V copies for the long-context sparse
+    /// attention kernel at the current KV capacity, releasing expert-cache pool
+    /// slots for them (they are grown together with the f32 cache).
+    fn ensure_qsa_kv16(&self) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        let nkv = cfg.n_head_kv;
+        let hd = cfg.head_dim;
+        let cap = self.qsa_kv_ctx.get();
+        let qsa_layers = self.qsa_devs.borrow().iter().filter(|d| d.is_some()).count();
+        if qsa_layers == 0 {
+            return Ok(());
+        }
+        let any = self
+            .qsa_devs
+            .borrow()
+            .iter()
+            .any(|d| d.as_ref().map_or(false, |q| q.k16 != 0));
+        if any {
+            return Ok(());
+        }
+        let per_layer = cap * nkv * hd * 2;
+        let total = per_layer.saturating_mul(2).saturating_mul(qsa_layers);
+        self.release_cache_pool_bytes(total)?;
+        let n_layers = self.qsa_devs.borrow().len();
+        for layer in 0..n_layers {
+            let qd = match self.qsa_devs.borrow().get(layer).and_then(|d| *d) {
+                Some(q) => q,
+                None => continue,
+            };
+            let k16 = self
+                .be
+                .alloc_device(per_layer.max(1))
+                .map_err(|e| format!("alloc qsa k16 L{layer}: {e}"))?;
+            let v16 = self
+                .be
+                .alloc_device(per_layer.max(1))
+                .map_err(|e| format!("alloc qsa v16 L{layer}: {e}"))?;
+            let mut nq = qd;
+            nq.k16 = k16;
+            nq.v16 = v16;
+            if let Some(slot) = self.qsa_devs.borrow_mut().get_mut(layer) {
+                *slot = Some(nq);
+            }
+        }
+        eprintln!(
+            "[gpu] QSA bf16 KV copies allocated: {} layers x {} tokens, {:.1} MiB (pool_end {} slots)",
+            qsa_layers,
+            cap,
+            total as f64 / 1048576.0,
+            self.cache_pool_end.get()
+        );
+        Ok(())
+    }
+
     fn ensure_qsa_kv_capacity(&self, need: usize) -> Result<(), String> {
         let old_cap = self.qsa_kv_ctx.get();
         if need <= old_cap {
@@ -4886,6 +4956,11 @@ impl GpuModel {
         let n_layer = self.qsa_devs.borrow().len();
         // Release pool chunks sized to the extra KV/raw bytes first so the
         // total VRAM footprint stays within the budget after growth.
+        let has16 = self
+            .qsa_devs
+            .borrow()
+            .iter()
+            .any(|d| d.as_ref().map_or(false, |q| q.k16 != 0));
         let per_tok = if self.kv_quant == 1 {
             nkv * hd * 2 + nkv * (hd / 64) * 2 * 2
         } else if self.kv_quant == 2 {
@@ -4895,7 +4970,8 @@ impl GpuModel {
         } else {
             nkv * hd * 2 * 4
         } + idim * 2
-            + idim * 2 / cfg.idx_block.max(1);
+            + idim * 2 / cfg.idx_block.max(1)
+            + if has16 { nkv * hd * 2 * 2 } else { 0 };
         let qsa_layers = self.qsa_devs.borrow().iter().filter(|d| d.is_some()).count();
         let growth_bytes = per_tok
             .saturating_mul(new_cap.saturating_sub(old_cap))
@@ -4937,6 +5013,11 @@ impl GpuModel {
                 let slot_b = nkv * hd * 4;
                 nq.k_cache = copy_grow(qd.k_cache, slot_b, "k_cache")?;
                 nq.v_cache = copy_grow(qd.v_cache, slot_b, "v_cache")?;
+                if qd.k16 != 0 {
+                    let slot_b16 = nkv * hd * 2;
+                    nq.k16 = copy_grow(qd.k16, slot_b16, "k16")?;
+                    nq.v16 = copy_grow(qd.v16, slot_b16, "v16")?;
+                }
             } else if self.kv_quant == 3 {
                 let code_b = nkv * (hd / 2);
                 nq.k_q = copy_grow(qd.k_q, code_b, "k_q")?;
@@ -7511,6 +7592,11 @@ impl GpuModel {
         self.perf.enabled
     }
 
+    /// Drain per-kernel launch counters (only populated with HAOMANA_LAUNCH_PROF=1).
+    pub fn launch_prof_take(&self) -> Vec<(String, u64)> {
+        self.be.launch_prof_take()
+    }
+
     /// Human/JSON stats line for the tokens since the last call (resets the
     /// accumulators so `haomana-native` can report per request). `None` when
     /// stats are disabled.
@@ -8739,6 +8825,40 @@ impl GpuModel {
                 std::env::var("HAOMANA_MOE_TQ").as_deref(),
                 Ok("0") | Ok("false")
             );
+        // BK=32 tiled kernels (one staging barrier per 32 k instead of two):
+        // ~12-15% faster than the BK=16 ones in moe_tq_bench;
+        // `HAOMANA_MOE_TQ32=0` restores BK=16.
+        let tq32 = std::env::var("HAOMANA_MOE_TQ32").ok().as_deref() != Some("0");
+        let (gu_name_16, gu_name_32, gu_name_64, gu_name_128) = if tq32 {
+            (
+                "xmx_moe_t16_gu32",
+                "xmx_moe_t32_gu32",
+                "xmx_moe_t64_gu32",
+                "xmx_moe_t128_gu32",
+            )
+        } else {
+            (
+                "xmx_moe_t16_gu",
+                "xmx_moe_t32_gu",
+                "xmx_moe_t64_gu",
+                "xmx_moe_t128_gu",
+            )
+        };
+        let (dn_name_16, dn_name_32, dn_name_64, dn_name_128) = if tq32 {
+            (
+                "xmx_moe_t16_down32",
+                "xmx_moe_t32_down32",
+                "xmx_moe_t64_down32",
+                "xmx_moe_t128_down32",
+            )
+        } else {
+            (
+                "xmx_moe_t16_down",
+                "xmx_moe_t32_down",
+                "xmx_moe_t64_down",
+                "xmx_moe_t128_down",
+            )
+        };
         // A tiled job lays its ceil(rows / BM) M tiles end to end in the
         // pointer tables; `job_m` then holds (rows, tile offset in rows) per
         // job. The 16-row jobs keep one 16-slot block per job and rows only.
@@ -8905,10 +9025,10 @@ impl GpuModel {
                 // (M tile, 256-column tile, gate|up) per work-group; each
                 // matrix is [ff][n]
                 let name = match bm {
-                    16 => "xmx_moe_t16_gu",
-                    32 => "xmx_moe_t32_gu",
-                    64 => "xmx_moe_t64_gu",
-                    _ => "xmx_moe_t128_gu",
+                    16 => gu_name_16,
+                    32 => gu_name_32,
+                    64 => gu_name_64,
+                    _ => gu_name_128,
                 };
                 let tiles = ff / 256;
                 self.be
@@ -9159,10 +9279,10 @@ impl GpuModel {
         if n_jobs > 0 {
             if tq {
                 let name = match bm {
-                    16 => "xmx_moe_t16_down",
-                    32 => "xmx_moe_t32_down",
-                    64 => "xmx_moe_t64_down",
-                    _ => "xmx_moe_t128_down",
+                    16 => dn_name_16,
+                    32 => dn_name_32,
+                    64 => dn_name_64,
+                    _ => dn_name_128,
                 };
                 // down is [n][ff]
                 let tiles = n / 256;
@@ -11264,7 +11384,7 @@ impl GpuModel {
         let mut tp = std::time::Instant::now();
         let (mut t_norm, mut t_sk, mut t_sel, mut t_h2d, mut nsel) = (0f64, 0f64, 0f64, 0f64, 0usize);
 
-        if self.kv_quant == 3 {
+        if self.kv_quant == 3 || self.kv_quant == 1 || self.kv_quant == 2 {
             self.be
                 .launch_wg(
                     "hm_qsa_norm_rope_mt_q",
@@ -11299,6 +11419,29 @@ impl GpuModel {
                 )
                 .map_err(|e| format!("hm_qsa_norm_rope_mt_q: {e}"))?;
             self.bar()?;
+            if self.kv_quant != 3 {
+                self.be
+                    .launch_wg(
+                        "hm_qsa_kv_quant_q8_mt",
+                        &[
+                            KernelArg::Ptr(self.ws_field0(o.qsa_kf)),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_vf)),
+                            KernelArg::Ptr(qd.k_q),
+                            KernelArg::Ptr(qd.k_s),
+                            KernelArg::Ptr(qd.v_q),
+                            KernelArg::Ptr(qd.v_s),
+                            KernelArg::U32(nkv as u32),
+                            KernelArg::U32(hd as u32),
+                            KernelArg::U32(pos0 as u32),
+                            KernelArg::U32(self.kv_quant as u32),
+                            KernelArg::U32(stride as u32),
+                        ],
+                        [nkv as u32, m as u32, 1],
+                        256,
+                    )
+                    .map_err(|e| format!("hm_qsa_kv_quant_q8_mt (sparse): {e}"))?;
+                self.bar()?;
+            } else {
             self.be
                 .launch_wg(
                     "hm_qsa_kv_quant_rk4_mt",
@@ -11335,6 +11478,7 @@ impl GpuModel {
                 )
                 .map_err(|e| format!("hm_qsa_q_rot_rk4_mt: {e}"))?;
             self.bar()?;
+            }
         } else {
             self.be
                 .launch_wg(
@@ -11575,6 +11719,36 @@ impl GpuModel {
         // kernel, while n_sel <= 1088) is the default; HAOMANA_QSA_ATTN_GRP=4
         // takes 4 heads per pass-free work-group (bit-identical output) and
         // =0 one work-group per query head.
+        if self.kv_quant == 1 || self.kv_quant == 2 {
+            self.be
+                .launch_wg(
+                    "hm_qsa_attn_v2_q8_mt",
+                    &[
+                        KernelArg::Ptr(self.ws_field0(o.qsa_attn)),
+                        KernelArg::Ptr(self.qsa_ids_mt),
+                        KernelArg::Ptr(qn0),
+                        KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
+                        KernelArg::Ptr(qd.k_q),
+                        KernelArg::Ptr(qd.k_s),
+                        KernelArg::Ptr(qd.v_q),
+                        KernelArg::Ptr(qd.v_s),
+                        KernelArg::U32(pos0 as u32),
+                        KernelArg::U32(nkv as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(group as u32),
+                        KernelArg::U32(width_cap as u32),
+                        KernelArg::F32(scale),
+                        KernelArg::U32(stride as u32),
+                        KernelArg::U32(self.kv_quant as u32),
+                        KernelArg::U32(1),
+                    ],
+                    [nh as u32, m as u32, 1],
+                    256,
+                )
+                .map_err(|e| format!("hm_qsa_attn_v2_q8_mt (sparse): {e}"))?;
+            self.bar()?;
+            return Ok(());
+        }
         if self.kv_quant == 3 {
             let grp8 = group == 8 && hd % 128 == 0;
             let (kname, gx) = if grp8 {
@@ -11606,6 +11780,109 @@ impl GpuModel {
                     256,
                 )
                 .map_err(|e| format!("{kname}: {e}"))?;
+            self.bar()?;
+            return Ok(());
+        }
+        // Long-context sparse tokens (n_kv > width_cap) read bf16 K/V copies
+        // and run the ESIMD DPAS attention kernel (~2.3x the f32 grouped
+        // kernel); tokens still inside the top-k width keep the f32 grouped
+        // kernel so short-context results stay bitwise identical.
+        // `HAOMANA_QSA_SPARSE_XMX=0` falls back to the f32 kernel for all rows.
+        let xmx_on = self.kv_quant == 0
+            && group == 8
+            && hd == 256
+            && std::env::var("HAOMANA_QSA_SPARSE_XMX").ok().as_deref() != Some("0");
+        if xmx_on {
+            let qd0 = self.qsa_devs.borrow()[layer]
+                .ok_or_else(|| format!("L{layer}: missing QSA device state"))?;
+            self.ensure_qsa_kv16()?;
+            let need = pos0 + m;
+            let upto = self.qsa_kv16_upto.borrow()[layer];
+            if upto < need {
+                let qd = self.qsa_devs.borrow()[layer]
+                    .ok_or_else(|| format!("L{layer}: missing QSA device state"))?;
+                self.be
+                    .launch_wg(
+                        "hm_qsa_kv16_pack",
+                        &[
+                            KernelArg::Ptr(qd.k16),
+                            KernelArg::Ptr(qd.v16),
+                            KernelArg::Ptr(qd.k_cache),
+                            KernelArg::Ptr(qd.v_cache),
+                            KernelArg::U32(upto as u32),
+                            KernelArg::U32(nkv as u32),
+                            KernelArg::U32(hd as u32),
+                            KernelArg::U32((need - upto) as u32),
+                        ],
+                        [(need - upto) as u32, nkv as u32, 1],
+                        256,
+                    )
+                    .map_err(|e| format!("hm_qsa_kv16_pack: {e}"))?;
+                self.bar()?;
+                self.qsa_kv16_upto.borrow_mut()[layer] = need;
+            }
+            // All rows of a sparse chunk run the bf16 kernel by default: even
+            // the tokens inside the top-k width pass the sky530 plain/MTP gate
+            // with bf16 K/V, and skipping the f32 split removes ~16 ms/layer
+            // from the first chunk. `HAOMANA_QSA_SPARSE_XMX_DENSE=0` keeps the
+            // f32 grouped kernel for the dense rows.
+            let dense = if std::env::var("HAOMANA_QSA_SPARSE_XMX_DENSE").ok().as_deref() == Some("0") {
+                width_cap.saturating_sub(pos0).min(m)
+            } else {
+                0
+            };
+            if dense > 0 {
+                self.be
+                    .launch_wg(
+                        "hm_qsa_attn_v2_sel_grp8b",
+                        &[
+                            KernelArg::Ptr(self.ws_field0(o.qsa_attn)),
+                            KernelArg::Ptr(self.qsa_ids_mt),
+                            KernelArg::Ptr(qn0),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
+                            KernelArg::Ptr(qd0.k_cache),
+                            KernelArg::Ptr(qd0.v_cache),
+                            KernelArg::U32(pos0 as u32),
+                            KernelArg::U32(nkv as u32),
+                            KernelArg::U32(hd as u32),
+                            KernelArg::U32(group as u32),
+                            KernelArg::U32(width_cap as u32),
+                            KernelArg::F32(scale),
+                            KernelArg::U32(stride as u32),
+                        ],
+                        [nkv as u32, dense as u32, 1],
+                        256,
+                    )
+                    .map_err(|e| format!("hm_qsa_attn_v2_sel_grp8b: {e}"))?;
+            }
+            let ns = m - dense;
+            if ns > 0 {
+                let qd = self.qsa_devs.borrow()[layer]
+                    .ok_or_else(|| format!("L{layer}: missing QSA device state"))?;
+                let off_f = dense * stride;
+                self.be
+                    .launch_wg(
+                        "xmx_qsa_sparse16",
+                        &[
+                            KernelArg::Ptr(self.ws_field0(o.qsa_attn) + off_f as u64 * 4),
+                            KernelArg::Ptr(self.qsa_ids_mt + (dense * width_cap) as u64 * 4),
+                            KernelArg::Ptr(qn0 + off_f as u64 * 4),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_qfull) + off_f as u64 * 4),
+                            KernelArg::Ptr(qd.k16),
+                            KernelArg::Ptr(qd.v16),
+                            KernelArg::U32((pos0 + dense) as u32),
+                            KernelArg::U32(nkv as u32),
+                            KernelArg::U32(hd as u32),
+                            KernelArg::U32(group as u32),
+                            KernelArg::U32(width_cap as u32),
+                            KernelArg::F32(scale),
+                            KernelArg::U32(stride as u32),
+                        ],
+                        [(nkv * ns) as u32, 1, 1],
+                        32,
+                    )
+                    .map_err(|e| format!("xmx_qsa_sparse16: {e}"))?;
+            }
             self.bar()?;
             return Ok(());
         }
@@ -11792,7 +12069,7 @@ impl GpuModel {
         // Prefill chunks (m > 4, all cells attended, f32 KV): batch the norm+RoPE
         // per token, then run one attention launch for all tokens (grid [nh, m])
         // and one multi-token O-projection launch (weights shared across tokens).
-        let quant_batch = self.kv_quant == 0 || self.kv_quant == 3;
+        let quant_batch = true; // f32, rk4v4, int8 and k8v4 all batch now
         let use_mt_attn =
             m > 4 && quant_batch && !old_attn && !attn_mt_off && width_cap >= pos0 + m;
         // Chunks that reach past the top-k width keep the batched path: one
@@ -11858,9 +12135,9 @@ impl GpuModel {
                 }
             }
         } else if use_mt_attn {
-            if self.kv_quant == 3 {
-                // Batched rk4v4 prefill: norm+RoPE K/Q/IQ (+pool), encode K/V
-                // rows into the 4-bit cache, rotate Q with the same Hadamard.
+            if self.kv_quant == 3 || self.kv_quant == 1 || self.kv_quant == 2 {
+                // Batched quantised prefill: norm+RoPE K/Q/IQ (+pool), encode
+                // K/V rows into the quantised cache (rk4v4 also rotates Q).
                 let rblk = cfg.idx_block.max(1);
                 let ikh = cfg.idx_heads;
                 let jobs = (nkv + cfg.n_head + ikh + 1) as u32;
@@ -11898,6 +12175,29 @@ impl GpuModel {
                     )
                     .map_err(|e| format!("hm_qsa_norm_rope_mt_q: {e}"))?;
                 self.bar()?;
+                if self.kv_quant != 3 {
+                    self.be
+                        .launch_wg(
+                            "hm_qsa_kv_quant_q8_mt",
+                            &[
+                                KernelArg::Ptr(self.ws_field0(o.qsa_kf)),
+                                KernelArg::Ptr(self.ws_field0(o.qsa_vf)),
+                                KernelArg::Ptr(qd.k_q),
+                                KernelArg::Ptr(qd.k_s),
+                                KernelArg::Ptr(qd.v_q),
+                                KernelArg::Ptr(qd.v_s),
+                                KernelArg::U32(nkv as u32),
+                                KernelArg::U32(hd as u32),
+                                KernelArg::U32(pos0 as u32),
+                                KernelArg::U32(self.kv_quant as u32),
+                                KernelArg::U32(stride as u32),
+                            ],
+                            [nkv as u32, m as u32, 1],
+                            256,
+                        )
+                        .map_err(|e| format!("hm_qsa_kv_quant_q8_mt: {e}"))?;
+                    self.bar()?;
+                } else {
                 self.be
                     .launch_wg(
                         "hm_qsa_kv_quant_rk4_mt",
@@ -11934,6 +12234,7 @@ impl GpuModel {
                     )
                     .map_err(|e| format!("hm_qsa_q_rot_rk4_mt: {e}"))?;
                 self.bar()?;
+                }
             } else {
                 for (b, ws) in wsbs.iter().enumerate() {
                     self.qsa_norm_rope_dev(layer, pos0 + b, ws)?;
@@ -11966,6 +12267,33 @@ impl GpuModel {
                         256,
                     )
                     .map_err(|e| format!("hm_qsa_attn_v2_rk4_mt: {e}"))?;
+            } else if self.kv_quant == 1 || self.kv_quant == 2 {
+                self.be
+                    .launch_wg(
+                        "hm_qsa_attn_v2_q8_mt",
+                        &[
+                            KernelArg::Ptr(self.ws_field0(o.qsa_attn)),
+                            KernelArg::Ptr(self.qsa_ids_mt),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_qn)),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
+                            KernelArg::Ptr(qd.k_q),
+                            KernelArg::Ptr(qd.k_s),
+                            KernelArg::Ptr(qd.v_q),
+                            KernelArg::Ptr(qd.v_s),
+                            KernelArg::U32(pos0 as u32),
+                            KernelArg::U32(cfg.n_head_kv as u32),
+                            KernelArg::U32(cfg.head_dim as u32),
+                            KernelArg::U32(group as u32),
+                            KernelArg::U32(self.qsa_width_cap as u32),
+                            KernelArg::F32(scale),
+                            KernelArg::U32(stride as u32),
+                            KernelArg::U32(self.kv_quant as u32),
+                            KernelArg::U32(0),
+                        ],
+                        [cfg.n_head as u32, m as u32, 1],
+                        256,
+                    )
+                    .map_err(|e| format!("hm_qsa_attn_v2_q8_mt: {e}"))?;
             } else {
                 self.be
                     .launch_wg(

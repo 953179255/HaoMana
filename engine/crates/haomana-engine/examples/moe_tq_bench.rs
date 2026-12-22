@@ -141,8 +141,9 @@ fn main() {
     be.copy_h2d(d_jm, jm.as_ptr() as *const u8, 2 * nj * 4).unwrap();
     be.synchronize().unwrap();
 
-    let gu_name = format!("xmx_moe_t{bm}_gu");
-    let dn_name = format!("xmx_moe_t{bm}_down");
+    let suffix = std::env::var("MOE_TQ_SUFFIX").unwrap_or_default();
+    let gu_name = format!("xmx_moe_t{bm}_gu{suffix}");
+    let dn_name = format!("xmx_moe_t{bm}_down{suffix}");
     let gu_args = vec![
         KernelArg::Ptr(d_xp),
         KernelArg::Ptr(d_y0),

@@ -248,6 +248,10 @@ python scripts\test_session.py --rounds 20 --port 8814
 | `HAOMANA_PRELOAD_HOT` | 开 | 加载后按热度预载专家（`=0` 关闭） |
 | `HAOMANA_STAGE_PUMP` | 开 | 暂存泵：把专家拷贝藏进下一层计算窗口，DMA 由后台线程异步提交（`=0` 关闭） |
 | `HAOMANA_MOE_TQ_BM` | 自动 | 预填充 MoE tiled 内核的 M 分块（16/32/64/128；默认按平均 rows/expert 自动选，≥48 用 128） |
+| `HAOMANA_MOE_TQ32` | 开 | 预填充 MoE tiled 用 BK=32 内核（每 32 k 一次屏障，+12~15%；`=0` 回退 BK=16） |
+| `HAOMANA_XMX_GG32` | 开 | dense BF16 grouped GEMM（m≥128 的所有投影，含 hc down/inject/up）用 BK=32（`=0` 回退 BK=16） |
+| `HAOMANA_QSA_SPARSE_XMX` | 开 | 长上下文稀疏 QSA 注意力用 ESIMD DPAS + bf16 K/V 核（`=0` 回退 f32 分组核） |
+| `HAOMANA_QSA_SPARSE_XMX_DENSE` | 1 | `=0` 时稀疏块内 top-k 宽度内的行仍走 f32 核（默认整块走 bf16 核） |
 | `HAOMANA_QSA_ATTN_OLD` | 关 | `=1` 回退旧 64 线程 QSA attention 内核 |
 | `HAOMANA_PREFAULT_MB` | 2048 | 加载时预触的热表前 N MiB 专家页（降低常驻工作集）；`all` 预触全部 ~16 GiB 专家页（旧行为），`0` 不预触 |
 | `HAOMANA_PREFILL_RECENCY` | 开 | 预填充结束时按近期加权（holdout 自选 uniform/hl16/hl8）选专家填缓存；`=0` 回退按整块频率 |

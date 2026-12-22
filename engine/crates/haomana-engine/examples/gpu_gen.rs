@@ -231,6 +231,9 @@ fn main() {
         return;
     }
     let use_spec = (model.dflash_loaded() || model.mtp_loaded()) && (greedy || temp <= 0.0) && !prompt_ids.is_empty() && !logits.is_empty();
+    if std::env::var_os("HAOMANA_LAUNCH_PROF").is_some() {
+        let _ = model.launch_prof_take();
+    }
     if use_spec {
         let use_dflash = model.dflash_loaded();
         if use_dflash {
@@ -331,6 +334,15 @@ fn main() {
     println!("[gpu_gen] expert cache: {} hits / {} misses ({:.1}% hit)", h, m, 100.0 * h as f64 / (h + m).max(1) as f64);
     if let Some(line) = model.stats_take() {
         println!("[gpu-stats] {line}");
+    }
+    if std::env::var_os("HAOMANA_LAUNCH_PROF").is_some() {
+        let v = model.launch_prof_take();
+        let tot: u64 = v.iter().map(|x| x.1).sum();
+        let n = decode_n.max(1) as f64;
+        println!("[launch-prof] decode tokens={} total={} per_tok={:.1}", decode_n, tot, tot as f64 / n);
+        for (name, cnt) in v {
+            println!("[launch-prof]   {:24} {:8} ({:.2}/tok)", name, cnt, cnt as f64 / n);
+        }
     }
     let _ = cfg;
 }

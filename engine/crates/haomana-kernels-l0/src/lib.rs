@@ -115,6 +115,9 @@ pub const KERNEL_NAMES: &[&str] = &[
     "hm_qsa_attn_v2_sel_grp",
     "hm_qsa_attn_v2_sel_grp8",
     "hm_qsa_attn_v2_sel_grp8b",
+    "hm_qsa_kv16_pack",
+    "hm_qsa_kv_quant_q8_mt",
+    "hm_qsa_attn_v2_q8_mt",
     "hm_qsa_idx_score_mt",
     "hm_qsa_norm_rope_mt",
     // prefill multi-token GEMV / GR up-mix
@@ -217,10 +220,20 @@ mod imp {
         ("_ZTSN5hmxmx18HmMoeT32DownQ4KXmxE", "xmx_moe_t32_down"),
         ("_ZTSN5hmxmx18HmMoeT64DownQ4KXmxE", "xmx_moe_t64_down"),
         ("_ZTSN5hmxmx19HmMoeT128DownQ4KXmxE", "xmx_moe_t128_down"),
+        ("_ZTSN5hmxmx18HmMoeT16GuIq4Xmx32E", "xmx_moe_t16_gu32"),
+        ("_ZTSN5hmxmx18HmMoeT32GuIq4Xmx32E", "xmx_moe_t32_gu32"),
+        ("_ZTSN5hmxmx18HmMoeT64GuIq4Xmx32E", "xmx_moe_t64_gu32"),
+        ("_ZTSN5hmxmx19HmMoeT128GuIq4Xmx32E", "xmx_moe_t128_gu32"),
+        ("_ZTSN5hmxmx20HmMoeT16DownQ4KXmx32E", "xmx_moe_t16_down32"),
+        ("_ZTSN5hmxmx20HmMoeT32DownQ4KXmx32E", "xmx_moe_t32_down32"),
+        ("_ZTSN5hmxmx20HmMoeT64DownQ4KXmx32E", "xmx_moe_t64_down32"),
+        ("_ZTSN5hmxmx21HmMoeT128DownQ4KXmx32E", "xmx_moe_t128_down32"),
         ("_ZTSN5hmxmx12HmSplitQ8XmxE", "xmx_split_q8"),
         ("_ZTSN5hmxmx13HmTile32Q8XmxE", "xmx_tile32_q8"),
         ("_ZTSN5hmxmx11HmGgBf16XmxE", "xmx_gg_bf16"),
         ("_ZTSN5hmxmx12HmDequantXmxE", "xmx_dequant"),
+        ("_ZTSN5hmxmx13HmGgBf16Xmx32E", "xmx_gg_bf16_32"),
+        ("_ZTSN5hmxmx16HmQsaSparse16XmxE", "xmx_qsa_sparse16"),
     ];
 
     pub type ZeResult = u32;
@@ -462,6 +475,9 @@ mod imp {
         launches: AtomicU64,
         barriers: AtomicU64,
         group_sizes: Mutex<HashMap<String, u32>>,
+        /// Per-kernel launch counters (opt-in via HAOMANA_LAUNCH_PROF=1).
+        launch_prof: bool,
+        launch_counts: Mutex<HashMap<String, u64>>,
     }
     unsafe impl Send for L0Backend {}
     unsafe impl Sync for L0Backend {}
@@ -826,6 +842,8 @@ mod imp {
                     launches: AtomicU64::new(0),
                     barriers: AtomicU64::new(0),
                     group_sizes: Mutex::new(group_sizes),
+                    launch_prof: std::env::var_os("HAOMANA_LAUNCH_PROF").is_some(),
+                    launch_counts: Mutex::new(HashMap::new()),
                 })
             }
         }
@@ -942,6 +960,15 @@ mod imp {
             (self.launches.load(Ordering::Relaxed), self.barriers.load(Ordering::Relaxed))
         }
 
+        /// Drain the per-kernel launch counters (sorted descending); empty when
+        /// HAOMANA_LAUNCH_PROF is not set.
+        pub fn launch_prof_take(&self) -> Vec<(String, u64)> {
+            let mut m = self.launch_counts.lock().unwrap();
+            let mut v: Vec<(String, u64)> = m.drain().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            v
+        }
+
         /// Raw Level Zero handles (context, device, immediate compute command list)
         /// for native kernel DLLs that attach a SYCL queue to this command stream.
         pub fn native_handles(&self) -> (u64, u64, u64) {
@@ -978,6 +1005,9 @@ mod imp {
         /// Append a kernel launch (asynchronous; call `sync_inner` before reusing buffers).
         pub fn launch(&self, name: &str, args: &[KernelArg], groups: [u32; 3]) -> Result<()> {
             self.launches.fetch_add(1, Ordering::Relaxed);
+            if self.launch_prof {
+                *self.launch_counts.lock().unwrap().entry(name.to_string()).or_insert(0) += 1;
+            }
             let kernel = *self
                 .kernels
                 .get(name)
@@ -1287,6 +1317,9 @@ impl L0Backend {
     }
     pub fn launch_counters(&self) -> (u64, u64) {
         (0, 0)
+    }
+    pub fn launch_prof_take(&self) -> Vec<(String, u64)> {
+        Vec::new()
     }
     pub fn native_handles(&self) -> (u64, u64, u64) {
         (0, 0, 0)

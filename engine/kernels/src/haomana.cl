@@ -2070,6 +2070,22 @@ __kernel void hm_qsa_attn_v2_sel_grp8b(__global float *attn, __global const uint
     }
 }
 
+// Pack f32 K/V cache rows [pos0, pos0 + m) into the bf16 copies used by the
+// sparse attention kernel. grid = [m, nkv], 256 threads per (token, kv head).
+__kernel void hm_qsa_kv16_pack(__global ushort *k16, __global ushort *v16,
+                               __global const float *k_cache, __global const float *v_cache,
+                               uint pos0, uint nkv, uint hd, uint m) {
+    uint b = get_group_id(0);
+    uint kv = get_group_id(1);
+    if (b >= m) return;
+    uint tid = get_local_id(0);
+    ulong off = ((ulong)(pos0 + b) * nkv + kv) * hd;
+    for (uint d = tid; d < hd; d += 256u) {
+        k16[off + d] = (ushort)(as_uint(round_bf16_f32(k_cache[off + d])) >> 16);
+        v16[off + d] = (ushort)(as_uint(round_bf16_f32(v_cache[off + d])) >> 16);
+    }
+}
+
 // Batched indexer block scores for a prefill chunk: thread = (token b, a
 // strip of HM_QSA_IS_BPT consecutive block slots), grid = [ceil(nb /
 // (64 * HM_QSA_IS_BPT)), m]. Each block's per-lane partials and the 64-lane
@@ -6398,6 +6414,124 @@ __kernel void hm_qsa_kv_quant(__global const float *kf, __global const float *vf
     }
 }
 
+// Batched hm_qsa_kv_quant for prefill chunks: grid = [nkv, m], 256 threads.
+// Reads the per-token f32 scratch rows (kf/vf at +b*stride) and writes the
+// quantised cache cells at pos0+b (mode 1 = int8 K/V, mode 2 = int8 K + FWHT
+// q4_0 V). Identical arithmetic to the per-token kernel.
+__kernel void hm_qsa_kv_quant_q8_mt(__global const float *kf, __global const float *vf,
+                                    __global char *k_q, __global ushort *k_s,
+                                    __global uchar *v_q, __global ushort *v_s,
+                                    uint nkv, uint hd, uint pos0, uint mode, uint stride) {
+    uint kv = get_group_id(0);
+    uint b = get_group_id(1);
+    uint tid = get_local_id(0);
+    uint pos = pos0 + b;
+    __local float sg[256];
+    __local uchar lcode[256];
+    __local float bscale[8];
+    uint ngrp = hd >> 6;
+    __global const float *kr = kf + (ulong)b * (ulong)stride + (ulong)kv * hd;
+    __global const float *vr = vf + (ulong)b * (ulong)stride + (ulong)kv * hd;
+    ulong cell = (ulong)pos * nkv + kv;
+    __global char *krow = k_q + cell * hd;
+    __global ushort *kss = k_s + cell * ngrp;
+    sg[tid] = (tid < hd) ? fabs(kr[tid]) : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint off = 32u; off > 0u; off >>= 1) {
+        if ((tid & 63u) < off && tid < hd) sg[tid] = fmax(sg[tid], sg[tid + off]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid < hd && (tid & 63u) == 0u) {
+        float d = sg[tid] > 0.0f ? sg[tid] / 127.0f : 0.0f;
+        kss[tid >> 6] = hm_f32_to_f16(d);
+        bscale[tid >> 6] = d;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < hd) {
+        float d = bscale[tid >> 6];
+        int q = 0;
+        if (d > 0.0f) {
+            q = (int)round(kr[tid] / d);
+            q = q > 127 ? 127 : (q < -127 ? -127 : q);
+        }
+        krow[tid] = (char)q;
+    }
+    if (mode == 1u) {
+        __global char *vrow = (__global char *)v_q + cell * hd;
+        __global ushort *vss = v_s + cell * ngrp;
+        sg[tid] = (tid < hd) ? fabs(vr[tid]) : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint off = 32u; off > 0u; off >>= 1) {
+            if ((tid & 63u) < off && tid < hd) sg[tid] = fmax(sg[tid], sg[tid + off]);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (tid < hd && (tid & 63u) == 0u) {
+            float d = sg[tid] > 0.0f ? sg[tid] / 127.0f : 0.0f;
+            vss[tid >> 6] = hm_f32_to_f16(d);
+            bscale[tid >> 6] = d;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (tid < hd) {
+            float d = bscale[tid >> 6];
+            int q = 0;
+            if (d > 0.0f) {
+                q = (int)round(vr[tid] / d);
+                q = q > 127 ? 127 : (q < -127 ? -127 : q);
+            }
+            vrow[tid] = (char)q;
+        }
+    } else {
+        sg[tid] = (tid < hd) ? vr[tid] : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint len = 1u; len < 256u; len <<= 1) {
+            if (tid < 128u) {
+                uint blk = tid / len;
+                uint j = tid - blk * len;
+                uint i0 = (blk * len << 1) + j;
+                uint i1 = i0 + len;
+                float a = sg[i0];
+                float bv = sg[i1];
+                sg[i0] = a + bv;
+                sg[i1] = a - bv;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (tid < 256u) sg[tid] *= 0.0625f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint nblk = hd >> 5;
+        if (tid < nblk) {
+            uint b0 = tid * 32u;
+            float amax = 0.0f;
+            for (uint j = 0; j < 32u; j++) amax = fmax(amax, fabs(sg[b0 + j]));
+            float d = amax / 8.0f;
+            bscale[tid] = d;
+            __global uchar *blk = v_q + (cell * nblk + tid) * 18u;
+            ushort dh = hm_f32_to_f16(d);
+            blk[0] = (uchar)(dh & 0xffu);
+            blk[1] = (uchar)(dh >> 8);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (tid < hd) {
+            float d = bscale[tid >> 5];
+            int q = 0;
+            if (d > 0.0f) {
+                q = (int)round(sg[tid] / d);
+                q = q > 7 ? 7 : (q < -8 ? -8 : q);
+            }
+            lcode[tid] = (uchar)(q + 8);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (tid < hd && (tid & 31u) < 16u) {
+            uint bb = tid >> 5;
+            uint j = tid & 31u;
+            uchar lo = lcode[bb * 32u + j] & 15u;
+            uchar hi = lcode[bb * 32u + j + 16u] & 15u;
+            __global uchar *blk = v_q + (cell * nblk + bb) * 18u;
+            blk[2u + j] = (uchar)(lo | (hi << 4));
+        }
+    }
+}
+
 // QSA attention over the quantized KV cache (see hm_qsa_kv_quant).
 __kernel void hm_qsa_attn_v2_q8(__global float *attn, __global float *logits_buf,
                                 __global const float *qn, __global const float *q_full,
@@ -7119,6 +7253,237 @@ __kernel void hm_qsa_attn_v2_rk4_mt(__global float *attn, __global const float *
     } else if (tid < hd) {
         __global const float *gate = qfull_b + (ulong)h * 2u * (ulong)hd + hd;
         attn_b[(ulong)h * (ulong)hd + tid] = round_bf16_f32((o_run / l_run) * sigmoid_f(gate[tid]));
+    }
+}
+
+// Batched int8 / k8v4 attention (prefill chunks and sparse prefill): grid =
+// [nh, m], one 256-thread work-group per (head, token); online block softmax
+// over 256-key blocks. `use_ids` = 0 attends cells 0..n_kv-1 (dense chunk),
+// 1 attends the selected cells ids[b*id_stride + t], n_sel = min(n_kv, id_stride).
+// K is int8 with a fp16 scale per 64 values; V is int8 per 64 (mode 1) or
+// FWHT + q4_0-style 32-blocks (mode 2). Arithmetic matches hm_qsa_attn_v2_q8.
+__kernel void hm_qsa_attn_v2_q8_mt(__global float *attn, __global const uint *ids,
+                                   __global const float *qn, __global const float *q_full,
+                                   __global const char *k_q, __global const ushort *k_s,
+                                   __global const uchar *v_q, __global const ushort *v_s,
+                                   uint pos0, uint nkv, uint hd, uint group, uint id_stride,
+                                   float scale, uint stride, uint mode, uint use_ids) {
+    uint h = get_group_id(0);
+    uint b = get_group_id(1);
+    uint tid = get_local_id(0);
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint nwarps = get_local_size(0) >> 5;
+    uint n_kv = pos0 + b + 1u;
+    uint n_sel = use_ids ? min(n_kv, id_stride) : n_kv;
+    uint kv = h / group;
+    uint ngrp = hd >> 6;
+    uint nblk = hd >> 5;
+    __global const float *qn_b = qn + (ulong)b * (ulong)stride;
+    __global const float *qfull_b = q_full + (ulong)b * (ulong)stride;
+    __global float *attn_b = attn + (ulong)b * (ulong)stride;
+    __global const float *qh = qn_b + (ulong)h * (ulong)hd;
+    __global const uint *idb = ids + (ulong)b * (ulong)id_stride;
+    __local float sc[256];
+    __local float red[HM_QSA_ATTN_WG];
+    __local float ovred[(HM_QSA_ATTN_WG / 32) * 256];
+    __local float ov[256];
+    int fast = ((hd & 127u) == 0u) && (hd <= 256u);
+    float4 qv0 = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 qv1 = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+    if (fast) {
+        qv0 = *(__global const float4 *)(qh + (lane << 2));
+        if (hd > 128u) qv1 = *(__global const float4 *)(qh + (lane << 2) + 128u);
+    }
+    float m_run = -3.402823466e+38f;
+    float l_run = 0.0f;
+    float o_run = 0.0f;
+    float4 va0 = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 va1 = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint base = 0; base < n_sel; base += 256u) {
+        uint nb = min(256u, n_sel - base);
+        uint niter = (nb + nwarps - 1u) / nwarps;
+        for (uint it = 0; it < niter; it++) {
+            uint t = it * nwarps + warp;
+            float a = 0.0f;
+            if (t < nb) {
+                uint id = use_ids ? idb[base + t] : (base + t);
+                ulong cell = (ulong)id * nkv + kv;
+                __global const char *kr = k_q + cell * hd;
+                __global const ushort *ksr = k_s + cell * ngrp;
+                if (fast) {
+                    uint d0 = lane << 2;
+                    float s0 = fp16_to_f32((ushort)ksr[d0 >> 6]);
+                    char4 k0 = *(__global const char4 *)(kr + d0);
+                    a += (qv0.x * (float)k0.x + qv0.y * (float)k0.y + qv0.z * (float)k0.z +
+                          qv0.w * (float)k0.w) * s0;
+                    if (hd > 128u) {
+                        uint d1 = d0 + 128u;
+                        float s1 = fp16_to_f32((ushort)ksr[d1 >> 6]);
+                        char4 k1 = *(__global const char4 *)(kr + d1);
+                        a += (qv1.x * (float)k1.x + qv1.y * (float)k1.y + qv1.z * (float)k1.z +
+                              qv1.w * (float)k1.w) * s1;
+                    }
+                } else {
+                    for (uint d = lane; d < hd; d += 32u) {
+                        float scg = fp16_to_f32((ushort)ksr[d >> 6]);
+                        a += qh[d] * (float)kr[d] * scg;
+                    }
+                }
+            }
+            float s = hm_warp_sum(red, lane, warp, a);
+            if (lane == 0u && t < nb) sc[t] = s * scale;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float vmax = -3.402823466e+38f;
+        for (uint t = tid; t < nb; t += HM_QSA_ATTN_WG) vmax = max(vmax, sc[t]);
+        red[tid] = vmax;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+            if (tid < s) red[tid] = max(red[tid], red[tid + s]);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float nm = max(m_run, red[0]);
+        float rescale = (m_run > -1e30f) ? exp(m_run - nm) : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float psum = 0.0f;
+        for (uint t = tid; t < nb; t += HM_QSA_ATTN_WG) {
+            float e = exp(sc[t] - nm);
+            sc[t] = e;
+            psum += e;
+        }
+        red[tid] = psum;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = HM_QSA_ATTN_WG / 2; s > 0; s >>= 1) {
+            if (tid < s) red[tid] += red[tid + s];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        l_run = l_run * rescale + red[0];
+        m_run = nm;
+        if (fast) {
+            va0.x *= rescale; va0.y *= rescale; va0.z *= rescale; va0.w *= rescale;
+            va1.x *= rescale; va1.y *= rescale; va1.z *= rescale; va1.w *= rescale;
+            for (uint t = warp; t < nb; t += nwarps) {
+                float w = sc[t];
+                uint id = use_ids ? idb[base + t] : (base + t);
+                ulong cell = (ulong)id * nkv + kv;
+                if (mode == 1u) {
+                    __global const char *vr = (__global const char *)v_q + cell * hd;
+                    __global const ushort *vsr = v_s + cell * ngrp;
+                    uint d0 = lane << 2;
+                    float s0 = fp16_to_f32((ushort)vsr[d0 >> 6]);
+                    char4 v0 = *(__global const char4 *)(vr + d0);
+                    va0.x += w * (float)v0.x * s0;
+                    va0.y += w * (float)v0.y * s0;
+                    va0.z += w * (float)v0.z * s0;
+                    va0.w += w * (float)v0.w * s0;
+                    if (hd > 128u) {
+                        uint d1 = d0 + 128u;
+                        float s1 = fp16_to_f32((ushort)vsr[d1 >> 6]);
+                        char4 v1 = *(__global const char4 *)(vr + d1);
+                        va1.x += w * (float)v1.x * s1;
+                        va1.y += w * (float)v1.y * s1;
+                        va1.z += w * (float)v1.z * s1;
+                        va1.w += w * (float)v1.w * s1;
+                    }
+                } else {
+                    uint d0 = lane << 2;
+                    __global const uchar *blk = v_q + (cell * nblk + (d0 >> 5)) * 18u;
+                    float dsc = fp16_to_f32((ushort)(blk[0] | ((ushort)blk[1] << 8)));
+                    uint off = d0 & 31u;
+                    uchar4 n4 = *(__global const uchar4 *)(blk + 2u + (off & 15u));
+                    float n0, n1, n2, n3;
+                    if (off < 16u) {
+                        n0 = (float)(int)(n4.x & 15u); n1 = (float)(int)(n4.y & 15u);
+                        n2 = (float)(int)(n4.z & 15u); n3 = (float)(int)(n4.w & 15u);
+                    } else {
+                        n0 = (float)(int)(n4.x >> 4); n1 = (float)(int)(n4.y >> 4);
+                        n2 = (float)(int)(n4.z >> 4); n3 = (float)(int)(n4.w >> 4);
+                    }
+                    va0.x += w * (n0 - 8.0f) * dsc;
+                    va0.y += w * (n1 - 8.0f) * dsc;
+                    va0.z += w * (n2 - 8.0f) * dsc;
+                    va0.w += w * (n3 - 8.0f) * dsc;
+                    if (hd > 128u) {
+                        uint d1 = d0 + 128u;
+                        __global const uchar *blk1 = v_q + (cell * nblk + (d1 >> 5)) * 18u;
+                        float dsc1 = fp16_to_f32((ushort)(blk1[0] | ((ushort)blk1[1] << 8)));
+                        uint off1 = d1 & 31u;
+                        uchar4 m4 = *(__global const uchar4 *)(blk1 + 2u + (off1 & 15u));
+                        float m0, m1, m2, m3;
+                        if (off1 < 16u) {
+                            m0 = (float)(int)(m4.x & 15u); m1 = (float)(int)(m4.y & 15u);
+                            m2 = (float)(int)(m4.z & 15u); m3 = (float)(int)(m4.w & 15u);
+                        } else {
+                            m0 = (float)(int)(m4.x >> 4); m1 = (float)(int)(m4.y >> 4);
+                            m2 = (float)(int)(m4.z >> 4); m3 = (float)(int)(m4.w >> 4);
+                        }
+                        va1.x += w * (m0 - 8.0f) * dsc1;
+                        va1.y += w * (m1 - 8.0f) * dsc1;
+                        va1.z += w * (m2 - 8.0f) * dsc1;
+                        va1.w += w * (m3 - 8.0f) * dsc1;
+                    }
+                }
+            }
+        } else {
+            o_run *= rescale;
+            if (tid < hd) {
+                for (uint t = 0; t < nb; t++) {
+                    uint id = use_ids ? idb[base + t] : (base + t);
+                    ulong cell = (ulong)id * nkv + kv;
+                    float w = sc[t];
+                    if (mode == 1u) {
+                        __global const char *vr = (__global const char *)v_q + cell * hd;
+                        float s0 = fp16_to_f32((ushort)v_s[cell * ngrp + (tid >> 6)]);
+                        o_run += w * (float)vr[tid] * s0;
+                    } else {
+                        __global const uchar *blk = v_q + (cell * nblk + (tid >> 5)) * 18u;
+                        float dsc = fp16_to_f32((ushort)(blk[0] | ((ushort)blk[1] << 8)));
+                        uint j = tid & 31u;
+                        uchar bb = blk[2u + (j & 15u)];
+                        uchar nib = (j < 16u) ? (bb & 15u) : (bb >> 4);
+                        o_run += w * (((float)nib - 8.0f) * dsc);
+                    }
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (fast) {
+        uint d0 = lane << 2;
+        *(__local float4 *)(ovred + warp * 256u + d0) = va0;
+        if (hd > 128u) *(__local float4 *)(ovred + warp * 256u + d0 + 128u) = va1;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint d = tid; d < hd; d += HM_QSA_ATTN_WG) {
+            float acc = 0.0f;
+            for (uint w = 0; w < nwarps; w++) acc += ovred[w * 256u + d];
+            ov[d] = acc;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (mode == 2u) {
+            for (uint len = 1u; len < 256u; len <<= 1) {
+                if (tid < 128u) {
+                    uint blk = tid / len;
+                    uint j = tid - blk * len;
+                    uint i0 = (blk * len << 1) + j;
+                    uint i1 = i0 + len;
+                    float a = ov[i0];
+                    float bv = ov[i1];
+                    ov[i0] = a + bv;
+                    ov[i1] = a - bv;
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            for (uint d = tid; d < hd; d += HM_QSA_ATTN_WG) ov[d] *= 0.0625f;
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        __global const float *gate = qfull_b + (ulong)h * 2u * (ulong)hd + hd;
+        for (uint d = tid; d < hd; d += HM_QSA_ATTN_WG)
+            attn_b[(ulong)h * (ulong)hd + d] = round_bf16_f32((ov[d] / l_run) * sigmoid_f(gate[d]));
+    } else if (tid < hd) {
+        __global const float *gate = qfull_b + (ulong)h * 2u * (ulong)hd + hd;
+        attn_b[(ulong)h * (ulong)hd + tid] =
+            round_bf16_f32((o_run / l_run) * sigmoid_f(gate[tid]));
     }
 }
 
