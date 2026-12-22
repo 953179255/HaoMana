@@ -384,4 +384,10 @@ fn main() {
         }
     }
     let _ = cfg;
+    if let Ok(ms) = std::env::var("HAOMANA_GEN_HOLD_MS") {
+        if let Ok(ms) = ms.trim().parse::<u64>() {
+            eprintln!("[gpu_gen] holding process for {ms} ms (idle trimmer test)");
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
 }

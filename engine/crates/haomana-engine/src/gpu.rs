@@ -20,7 +20,7 @@ use haomana_kernels::KernelBackend;
 use haomana_kernels_l0::{KernelArg, L0Backend};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::io::Write;
 use std::time::Instant;
@@ -1545,6 +1545,18 @@ impl PumpWorker {
     }
 }
 
+pub struct OpGuard {
+    active: Arc<AtomicUsize>,
+    activity: Arc<AtomicU64>,
+}
+
+impl Drop for OpGuard {
+    fn drop(&mut self) {
+        self.activity.store(GpuModel::now_ms(), AtomicOrdering::SeqCst);
+        self.active.fetch_sub(1, AtomicOrdering::SeqCst);
+    }
+}
+
 pub struct GpuModel {
     pub model: Model,
     be: Box<L0Backend>,
@@ -1595,26 +1607,29 @@ pub struct GpuModel {
     // activation / state workspace for the device pipeline
     ws: Ws,
     // per-token workspace arena for batched prefill (PREFILL_MAX_BATCH slots)
-    wsb_base: u64,
+    wsb_base: Cell<u64>,
     ws_off: WsOff,
     /// Prefill chunk slot capacity (HAOMANA_PREFILL_BATCH at load time).
     prefill_batch: usize,
     /// Split-K partial slices scratch for the SLM Q8_0 tile (16 slices x
     /// prefill_batch x 256 f32).
-    split_partial: u64,
+    split_partial: Cell<u64>,
     /// BF16 weight scratch for the ported grouped-GEMM prefill path
     /// (dequant quantised rows -> bf16, run xmx_gg_bf16).
-    gg_scratch: u64,
+    gg_scratch: Cell<u64>,
     gg_scratch_bytes: u64,
-    gg_off_dev: u64,
-    gg_off_pinned: u64,
+    gg_off_dev: Cell<u64>,
+    gg_off_pinned: Cell<u64>,
     gg_off_m: Cell<usize>,
     /// Compact per-token routing weights for the prefill MoE combine kernel
     /// ([m][topk] f32), uploaded in one copy per layer.
-    moe_w_dev: u64,
+    moe_w_dev: Cell<u64>,
     /// Persistent pinned PLE embedding staging ([prefill_batch][n] f32) so the
     /// async H2D copy of a token's embedding no longer needs a host sync.
-    pinned_ple_mt: u64,
+    pinned_ple_mt: Cell<u64>,
+    /// One-token PLE staging slot used by single-token decode (kept allocated
+    /// after the batched-prefill buffers are released).
+    pinned_ple_dec: u64,
     batch_mode: Cell<bool>,
     batch_route_slot: Cell<usize>,
     batch_routes: RefCell<Vec<Vec<u8>>>,
@@ -1629,25 +1644,25 @@ pub struct GpuModel {
     // Batched sparse QSA (chunks that reach past the indexer top-k width):
     // block scores [prefill_batch][qsa_score_row] and the selected cell ids of
     // every token [prefill_batch][qsa_width_cap], with pinned host mirrors.
-    qsa_scores_mt: u64,
-    qsa_ids_mt: u64,
+    qsa_scores_mt: Cell<u64>,
+    qsa_ids_mt: Cell<u64>,
     qsa_dec_part: u64,
-    pinned_scores_mt: u64,
-    pinned_ids_mt: u64,
+    pinned_scores_mt: Cell<u64>,
+    pinned_ids_mt: Cell<u64>,
     qsa_score_row: usize,
     qsa_score_sb: usize,
     qsa_width_cap: usize,
     // per-window staging for merged cross-token MoE
-    pinned_router_mt: u64,
+    pinned_router_mt: Cell<u64>,
     /// Contiguous device router-logits buffer [prefill_batch][n_expert] f32:
     /// the router projection writes here with y_stride = n_expert so the
     /// whole chunk's logits move to the host in one D2H copy instead of m
     /// separate per-slot copies.
-    router_mt_dev: u64,
-    pinned_mixed_mt: u64,
-    pinned_bases_mt: u64,
-    pinned_weights_mt: u64,
-    pinned_partial_mt: u64,
+    router_mt_dev: Cell<u64>,
+    pinned_mixed_mt: Cell<u64>,
+    pinned_bases_mt: Cell<u64>,
+    pinned_weights_mt: Cell<u64>,
+    pinned_partial_mt: Cell<u64>,
     /// Verify multi-token MoE meta (416 B): bases[4*8] u64, hs[4] u32, use_cpu[4] u32, weights[4*8] f32.
     moe_mt_pin: u64,
     moe_mt_dev: u64,
@@ -1790,10 +1805,22 @@ pub struct GpuModel {
     /// Metadata for the telemetry payload: context size, MTP enabled.
     ctx_capacity: usize,
     mtp_enabled: bool,
+    /// Background working-set trimmer (HAOMANA_TRIM_WS=1): sleeps until the
+    /// model has been idle for HAOMANA_TRIM_IDLE_MS (default 3000 ms), then
+    /// trims the process working set without stalling any request.
+    trim_stop: Arc<AtomicBool>,
+    trim_activity: Arc<AtomicU64>,
+    trim_active: Arc<AtomicUsize>,
+    trim_flag: Arc<AtomicBool>,
+    trim_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for GpuModel {
     fn drop(&mut self) {
+        self.trim_stop.store(true, AtomicOrdering::SeqCst);
+        if let Some(h) = self.trim_thread.take() {
+            let _ = h.join();
+        }
         if let Some(mut w) = self.pump_worker.take() {
             w.shutdown();
         }
@@ -2843,6 +2870,9 @@ impl GpuModel {
         let pinned_ple_mt = be
             .alloc_host_pinned(prefill_batch * n * 4)
             .map_err(|e| format!("alloc pinned ple staging: {e}"))?;
+        let pinned_ple_dec = be
+            .alloc_host_pinned(n * 4)
+            .map_err(|e| format!("alloc pinned ple decode slot: {e}"))?;
         let pinned_router = be.alloc_host_pinned(cfg.n_expert * 4).map_err(|e| format!("alloc pinned_router: {e}"))?;
         let pinned_bases = be.alloc_host_pinned(topk * 8).map_err(|e| format!("alloc pinned_bases: {e}"))?;
         let pinned_cpu_partial = be.alloc_host_pinned(n * 4).map_err(|e| format!("alloc pinned_cpu_partial: {e}"))?;
@@ -3457,17 +3487,18 @@ impl GpuModel {
             out_hc_up,
             ple,
             ws,
-            wsb_base,
+            wsb_base: Cell::new(wsb_base),
             ws_off,
             prefill_batch,
-            split_partial,
-            gg_scratch,
+            split_partial: Cell::new(split_partial),
+            gg_scratch: Cell::new(gg_scratch),
             gg_scratch_bytes: gg_scratch_bytes as u64,
-            gg_off_dev,
-            gg_off_pinned,
+            gg_off_dev: Cell::new(gg_off_dev),
+            gg_off_pinned: Cell::new(gg_off_pinned),
             gg_off_m: Cell::new(usize::MAX),
-            moe_w_dev,
-            pinned_ple_mt,
+            moe_w_dev: Cell::new(moe_w_dev),
+            pinned_ple_mt: Cell::new(pinned_ple_mt),
+            pinned_ple_dec,
             batch_mode: Cell::new(false),
             batch_route_slot: Cell::new(0),
             batch_routes: RefCell::new(Vec::new()),
@@ -3479,20 +3510,20 @@ impl GpuModel {
             pinned_logits,
             pinned_seq,
             pinned_scores,
-            qsa_scores_mt,
-            qsa_ids_mt,
+            qsa_scores_mt: Cell::new(qsa_scores_mt),
+            qsa_ids_mt: Cell::new(qsa_ids_mt),
             qsa_dec_part,
-            pinned_scores_mt,
-            pinned_ids_mt,
+            pinned_scores_mt: Cell::new(pinned_scores_mt),
+            pinned_ids_mt: Cell::new(pinned_ids_mt),
             qsa_score_row,
             qsa_score_sb,
             qsa_width_cap,
-            pinned_router_mt,
-            router_mt_dev,
-            pinned_mixed_mt,
-            pinned_bases_mt,
-            pinned_weights_mt,
-            pinned_partial_mt,
+            pinned_router_mt: Cell::new(pinned_router_mt),
+            router_mt_dev: Cell::new(router_mt_dev),
+            pinned_mixed_mt: Cell::new(pinned_mixed_mt),
+            pinned_bases_mt: Cell::new(pinned_bases_mt),
+            pinned_weights_mt: Cell::new(pinned_weights_mt),
+            pinned_partial_mt: Cell::new(pinned_partial_mt),
             moe_mt_pin,
             moe_mt_dev,
             moe_use_pinned,
@@ -3606,6 +3637,11 @@ impl GpuModel {
             vram_budget: budget,
             ctx_capacity: max_ctx,
             mtp_enabled: mtp_enabled,
+            trim_stop: Arc::new(AtomicBool::new(false)),
+            trim_activity: Arc::new(AtomicU64::new(0)),
+            trim_active: Arc::new(AtomicUsize::new(0)),
+            trim_flag: Arc::new(AtomicBool::new(false)),
+            trim_thread: None,
             perf: PerfCounters::new(
                 std::env::var_os("HAOMANA_STATS").map(|v| !matches!(v.to_string_lossy().as_ref(), "0" | "false" | "")).unwrap_or(false),
                 std::env::var_os("HAOMANA_STATS_VERBOSE").map(|v| !matches!(v.to_string_lossy().as_ref(), "0" | "false" | "")).unwrap_or(false),
@@ -3664,7 +3700,89 @@ impl GpuModel {
         }
         mem_prof("load done");
         m.quiet.set(false);
+        if env_on("HAOMANA_TRIM_WS") {
+            m.start_idle_trimmer();
+        }
         Ok(m)
+    }
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Mark a request as active and wait for any in-progress idle trim.
+    /// Returns a guard that clears the active flag and refreshes activity.
+    fn op_begin(&self) -> OpGuard {
+        let active = Arc::clone(&self.trim_active);
+        let flag = Arc::clone(&self.trim_flag);
+        active.fetch_add(1, AtomicOrdering::SeqCst);
+        while flag.load(AtomicOrdering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        self.trim_activity.store(Self::now_ms(), AtomicOrdering::SeqCst);
+        OpGuard {
+            active: Arc::clone(&self.trim_active),
+            activity: Arc::clone(&self.trim_activity),
+        }
+    }
+
+    /// Start the background idle working-set trimmer (HAOMANA_TRIM_WS=1).
+    fn start_idle_trimmer(&mut self) {
+        if self.trim_thread.is_some() {
+            return;
+        }
+        let idle_ms = std::env::var("HAOMANA_TRIM_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(3000);
+        let stop = Arc::clone(&self.trim_stop);
+        let activity = Arc::clone(&self.trim_activity);
+        let active = Arc::clone(&self.trim_active);
+        let flag = Arc::clone(&self.trim_flag);
+        activity.store(Self::now_ms(), AtomicOrdering::SeqCst);
+        let h = std::thread::Builder::new()
+            .name("hm-idle-trim".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if stop.load(AtomicOrdering::SeqCst) {
+                    break;
+                }
+                let now = Self::now_ms();
+                if now.saturating_sub(activity.load(AtomicOrdering::SeqCst)) < idle_ms {
+                    continue;
+                }
+                if active.load(AtomicOrdering::SeqCst) != 0 {
+                    continue;
+                }
+                if flag
+                    .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+                    .is_err()
+                {
+                    continue;
+                }
+                if active.load(AtomicOrdering::SeqCst) != 0
+                    || Self::now_ms().saturating_sub(activity.load(AtomicOrdering::SeqCst)) < idle_ms
+                {
+                    flag.store(false, AtomicOrdering::SeqCst);
+                    continue;
+                }
+                let t = Instant::now();
+                #[cfg(windows)]
+                trim_working_set();
+                // One trim per idle period: next trim waits another idle_ms.
+                activity.store(Self::now_ms(), AtomicOrdering::SeqCst);
+                flag.store(false, AtomicOrdering::SeqCst);
+                eprintln!(
+                    "[trim] idle trim after {} ms idle took {:.2}s",
+                    idle_ms,
+                    t.elapsed().as_secs_f32()
+                );
+            })
+            .ok();
+        self.trim_thread = h;
     }
 
     #[inline]
@@ -4100,7 +4218,7 @@ impl GpuModel {
 
     /// Workspace view for prefill slot `b` (shared scratch buffers alias slot 0).
     fn ws_view(&self, b: usize) -> Ws {
-        let base = self.wsb_base + (b * self.ws_off.total) as u64 * 4;
+        let base = self.wsb_base.get() + (b * self.ws_off.total) as u64 * 4;
         let p = |off: usize| base + off as u64 * 4;
         let o = &self.ws_off;
         Ws {
@@ -4153,7 +4271,7 @@ impl GpuModel {
     /// Base device pointer of slot-0 field `off` (for multi-token kernels).
     #[inline]
     fn ws_field0(&self, off: usize) -> u64 {
-        self.wsb_base + off as u64 * 4
+        self.wsb_base.get() + off as u64 * 4
     }
 
     /// Launch a multi-token GEMV over `m` token slots (stride = slot floats).
@@ -4196,12 +4314,12 @@ impl GpuModel {
         {
             if self.gg_off_m.get() != m {
                 unsafe {
-                    let p = self.gg_off_pinned as *mut i32;
+                    let p = self.gg_off_pinned.get() as *mut i32;
                     *p = 0;
                     *p.add(1) = m as i32;
                 }
                 self.be
-                    .copy_h2d_async(self.gg_off_dev, self.gg_off_pinned as *const u8, 8)
+                    .copy_h2d_async(self.gg_off_dev.get(), self.gg_off_pinned.get() as *const u8, 8)
                     .map_err(|e| format!("gg upload offsets: {e}"))?;
                 self.bar()?;
                 self.gg_off_m.set(m);
@@ -4216,7 +4334,7 @@ impl GpuModel {
                         "xmx_dequant",
                         &[
                             KernelArg::Ptr(w.ptr),
-                            KernelArg::Ptr(self.gg_scratch),
+                            KernelArg::Ptr(self.gg_scratch.get()),
                             KernelArg::I32(w.n as i32),
                             KernelArg::I32((w.k / 32) as i32),
                             KernelArg::I32(w.row_bytes as i32),
@@ -4227,7 +4345,7 @@ impl GpuModel {
                     )
                     .map_err(|e| format!("launch xmx_dequant: {e}"))?;
                 self.bar()?;
-                self.gg_scratch
+                self.gg_scratch.get()
             };
             let grid_n = w.n.div_ceil(256);
             let grid_m = m / 128 + 1;
@@ -4244,7 +4362,7 @@ impl GpuModel {
                     &[
                         KernelArg::Ptr(x),
                         KernelArg::Ptr(wsrc),
-                        KernelArg::Ptr(self.gg_off_dev),
+                        KernelArg::Ptr(self.gg_off_dev.get()),
                         KernelArg::Ptr(y),
                         KernelArg::I32(1),
                         KernelArg::I32(m as i32),
@@ -4286,7 +4404,7 @@ impl GpuModel {
                     &[
                         KernelArg::Ptr(x),
                         KernelArg::Ptr(w.ptr),
-                        KernelArg::Ptr(self.split_partial),
+                        KernelArg::Ptr(self.split_partial.get()),
                         KernelArg::I32(m as i32),
                         KernelArg::I32(w.n as i32),
                         KernelArg::I32(w.k as i32),
@@ -4303,7 +4421,7 @@ impl GpuModel {
                     "hm_splitk_reduce",
                     &[
                         KernelArg::Ptr(y),
-                        KernelArg::Ptr(self.split_partial),
+                        KernelArg::Ptr(self.split_partial.get()),
                         KernelArg::U32(m as u32),
                         KernelArg::U32(w.n as u32),
                         KernelArg::U32(splits as u32),
@@ -8074,6 +8192,103 @@ impl GpuModel {
         Ok(())
     }
 
+    /// Allocate the batched-prefill buffers (arena, staging mirrors, score
+    /// and job buffers). They are loaded once and released after prefill when
+    /// no MTP/DFlash drafter needs the arena for verify windows (P0-6).
+    fn prefill_bufs_alloc(&self) -> Result<(), String> {
+        if self.wsb_base.get() != 0 {
+            return Ok(());
+        }
+        let cfg = &self.model.cfg;
+        let n = cfg.hidden_size;
+        let topk = cfg.n_expert_used;
+        let n_exp = cfg.n_expert;
+        let pb = self.prefill_batch;
+        let dev = |bytes: usize, what: &str| -> Result<u64, String> {
+            self.be
+                .alloc_device(bytes.max(1))
+                .map_err(|e| format!("alloc prefill {what}: {e}"))
+        };
+        let pin = |bytes: usize, what: &str| -> Result<u64, String> {
+            self.be
+                .alloc_host_pinned(bytes.max(1))
+                .map_err(|e| format!("alloc pinned prefill {what}: {e}"))
+        };
+        let t0 = std::time::Instant::now();
+        self.wsb_base.set(dev(self.ws_off.total * pb * 4, "workspace")?);
+        self.split_partial.set(dev(16 * pb * 256 * 4, "split partial")?);
+        self.gg_scratch.set(dev(48 * 1024 * 1024, "gg scratch")?);
+        self.gg_off_dev.set(dev(16, "gg offsets")?);
+        self.gg_off_pinned.set(pin(16, "gg offsets pin")?);
+        self.moe_w_dev.set(dev(pb * topk * 4, "moe routing weights")?);
+        self.pinned_ple_mt.set(pin(pb * n * 4, "ple staging")?);
+        self.pinned_router_mt.set(pin(pb * n_exp * 4, "router mt")?);
+        self.router_mt_dev.set(dev(pb * n_exp * 4, "router mt dev")?);
+        self.pinned_mixed_mt.set(pin(pb * n * 4, "mixed mt")?);
+        self.pinned_bases_mt.set(pin(pb * topk * 8, "bases mt")?);
+        self.pinned_weights_mt.set(pin(pb * topk * 4, "weights mt")?);
+        self.pinned_partial_mt.set(pin(pb * n * 4, "partial mt")?);
+        if self.qsa_width_cap > 0 {
+            let sb = self.qsa_score_sb * self.qsa_score_row * 4;
+            let ids = pb * self.qsa_width_cap * 4;
+            self.qsa_scores_mt.set(dev(sb, "qsa scores mt")?);
+            self.qsa_ids_mt.set(dev(ids, "qsa ids mt")?);
+            self.pinned_scores_mt.set(pin(sb, "qsa scores mt pin")?);
+            self.pinned_ids_mt.set(pin(ids, "qsa ids mt pin")?);
+        }
+        self.gg_off_m.set(0);
+        if std::env::var_os("HAOMANA_PREFILL_MEM_PROF").is_some() {
+            eprintln!(
+                "[prefill-mem] allocated prefill buffers in {:.1} ms",
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Ok(())
+    }
+
+    /// Release the batched-prefill buffers (after prefill; kept when
+    /// `HAOMANA_PREFILL_KEEP=1`). Only valid when no MTP/DFlash drafter uses the
+    /// multi-token arena for verify windows.
+    fn prefill_bufs_free(&self) {
+        if std::env::var("HAOMANA_PREFILL_KEEP").ok().as_deref() == Some("1") {
+            return;
+        }
+        let cells = [
+            &self.wsb_base,
+            &self.split_partial,
+            &self.gg_scratch,
+            &self.gg_off_dev,
+            &self.gg_off_pinned,
+            &self.moe_w_dev,
+            &self.pinned_ple_mt,
+            &self.pinned_router_mt,
+            &self.router_mt_dev,
+            &self.pinned_mixed_mt,
+            &self.pinned_bases_mt,
+            &self.pinned_weights_mt,
+            &self.pinned_partial_mt,
+            &self.qsa_scores_mt,
+            &self.qsa_ids_mt,
+            &self.pinned_scores_mt,
+            &self.pinned_ids_mt,
+        ];
+        let mut freed = 0u64;
+        let only = std::env::var("HAOMANA_FREE_ONLY").unwrap_or_default();
+        for (i, c) in cells.iter().enumerate() {
+            if !only.is_empty() && !only.split(',').any(|s| s == i.to_string()) {
+                continue;
+            }
+            let v = c.replace(0);
+            if v != 0 {
+                let _ = self.be.free(v);
+                freed += 1;
+            }
+        }
+        if freed > 0 && std::env::var_os("HAOMANA_PREFILL_MEM_PROF").is_some() {
+            eprintln!("[prefill-mem] released {freed} prefill buffers after prefill");
+        }
+    }
+
     /// Whether the GPU-only streaming MoE path applies to a chunk/layer.
     /// Allocate the streaming MoE banks on first use (large prefill chunks).
     /// Safe no-op when already allocated or when streaming is not configured.
@@ -8784,7 +8999,7 @@ impl GpuModel {
 
         // 1. compact routing weights + job tables for every active expert
         unsafe {
-            let pw = self.pinned_weights_mt as *mut f32;
+            let pw = self.pinned_weights_mt.get() as *mut f32;
             for b in 0..m {
                 for (i, &w) in wvecs[b].iter().enumerate() {
                     *pw.add(b * topk + i) = w;
@@ -8793,8 +9008,8 @@ impl GpuModel {
         }
         self.be
             .copy_h2d_async(
-                self.moe_w_dev,
-                self.pinned_weights_mt as *const u8,
+                self.moe_w_dev.get(),
+                self.pinned_weights_mt.get() as *const u8,
                 m * topk * 4,
             )
             .map_err(|e| format!("stream copy routing weights: {e}"))?;
@@ -9335,8 +9550,8 @@ impl GpuModel {
             }
         }
         self.pts(layer * PTS_PER_LAYER + 11);
-        let y_sh = self.wsb_base + (self.ws_off.downs + topk * n) as u64 * 4;
-        let x_sh = self.wsb_base + (self.ws_off.acts + topk * ff) as u64 * 4;
+        let y_sh = self.wsb_base.get() + (self.ws_off.downs + topk * n) as u64 * 4;
+        let x_sh = self.wsb_base.get() + (self.ws_off.acts + topk * ff) as u64 * 4;
         self.launch_gemv_mt(mw.down.ty, y_sh, x_sh, &mw.down, 0, 0.0, m, stride, stride)?;
         self.be
             .launch_wg(
@@ -9344,7 +9559,7 @@ impl GpuModel {
                 &[
                     KernelArg::Ptr(wsbs[0].block_out),
                     KernelArg::Ptr(wsbs[0].downs),
-                    KernelArg::Ptr(self.moe_w_dev),
+                    KernelArg::Ptr(self.moe_w_dev.get()),
                     KernelArg::Ptr(wsbs[0].g_gate),
                     KernelArg::Ptr(wsbs[0].cpu_partial),
                     KernelArg::Ptr(self.moe_meta_dev),
@@ -9540,14 +9755,14 @@ impl GpuModel {
         // instead of m per-slot 1 KiB copies.
         self.be
             .copy_d2h_async(
-                self.pinned_router_mt as *mut u8,
-                self.router_mt_dev,
+                self.pinned_router_mt.get() as *mut u8,
+                self.router_mt_dev.get(),
                 m * n_exp * 4,
             )
             .map_err(|e| format!("mt copy router logits: {e}"))?;
         if cpu_path && !stream_moe {
             for b in 0..m {
-                let dstm = self.pinned_mixed_mt + (b * n * 4) as u64;
+                let dstm = self.pinned_mixed_mt.get() + (b * n * 4) as u64;
                 self.be
                     .copy_d2h_async(dstm as *mut u8, wsbs[b].mixed, n * 4)
                     .map_err(|e| format!("mt copy mixed: {e}"))?;
@@ -9613,7 +9828,7 @@ impl GpuModel {
         // workers park makes the following CPU-miss parallel section pay the
         // thread wake-up cost, ~+3 ms/round vs ~-1.8 ms/round saved here.)
         use rayon::prelude::*;
-        let router_base = self.pinned_router_mt;
+        let router_base = self.pinned_router_mt.get();
         let n_exp_v = n_exp;
         let topk_v = topk;
         // Allocation-free routing (the old path allocated a 256-entry order
@@ -10015,7 +10230,7 @@ impl GpuModel {
                 let mixed_hosts: Vec<&[f32]> = (0..m)
                     .map(|b| unsafe {
                         std::slice::from_raw_parts(
-                            (self.pinned_mixed_mt + (b * n * 4) as u64) as *const f32,
+                            (self.pinned_mixed_mt.get() + (b * n * 4) as u64) as *const f32,
                             n,
                         )
                     })
@@ -10032,13 +10247,13 @@ impl GpuModel {
                         continue;
                     }
                     unsafe {
-                        let dst = (self.pinned_partial_mt + (b * n * 4) as u64) as *mut f32;
+                        let dst = (self.pinned_partial_mt.get() + (b * n * 4) as u64) as *mut f32;
                         std::ptr::copy_nonoverlapping(partials[b].as_ptr(), dst, n);
                     }
                     self.be
                         .copy_h2d_async(
                             wsbs[b].cpu_partial,
-                            (self.pinned_partial_mt + (b * n * 4) as u64) as *const u8,
+                            (self.pinned_partial_mt.get() + (b * n * 4) as u64) as *const u8,
                             n * 4,
                         )
                         .map_err(|e| format!("mt copy cpu partial: {e}"))?;
@@ -10143,7 +10358,7 @@ impl GpuModel {
         // per-token hit bases are only consumed via the job tables on this
         // path; per-token strided copies cost ~0.38 ms/layer on L0).
         unsafe {
-            let pw = self.pinned_weights_mt as *mut f32;
+            let pw = self.pinned_weights_mt.get() as *mut f32;
             for b in 0..m {
                 for (i, &w) in hit_weights[b].iter().enumerate() {
                     *pw.add(b * topk + i) = w;
@@ -10152,8 +10367,8 @@ impl GpuModel {
         }
         self.be
             .copy_h2d_async(
-                self.moe_w_dev,
-                self.pinned_weights_mt as *const u8,
+                self.moe_w_dev.get(),
+                self.pinned_weights_mt.get() as *const u8,
                 m * topk * 4,
             )
             .map_err(|e| format!("mt copy routing weights: {e}"))?;
@@ -10378,8 +10593,8 @@ impl GpuModel {
                     .map_err(|e| format!("mt hm_moe_down_grouped_q4k: {e}"))?;
             }
         }
-        let y_sh = self.wsb_base + (self.ws_off.downs + topk_cfg * n) as u64 * 4;
-        let x_sh = self.wsb_base + (self.ws_off.acts + topk_cfg * ff) as u64 * 4;
+        let y_sh = self.wsb_base.get() + (self.ws_off.downs + topk_cfg * n) as u64 * 4;
+        let x_sh = self.wsb_base.get() + (self.ws_off.acts + topk_cfg * ff) as u64 * 4;
         self.launch_gemv_mt(mw.down.ty, y_sh, x_sh, &mw.down, 0, 0.0, m, stride, stride)?;
         self.pts(layer * PTS_PER_LAYER + 11);
         if std::env::var_os("HAOMANA_MOE_GPU_PROF").is_some() {
@@ -10406,7 +10621,7 @@ impl GpuModel {
             let mixed_hosts: Vec<&[f32]> = (0..m)
                 .map(|b| unsafe {
                     std::slice::from_raw_parts(
-                        (self.pinned_mixed_mt + (b * n * 4) as u64) as *const f32,
+                        (self.pinned_mixed_mt.get() + (b * n * 4) as u64) as *const f32,
                         n,
                     )
                 })
@@ -10423,13 +10638,13 @@ impl GpuModel {
                     continue;
                 }
                 unsafe {
-                    let dst = (self.pinned_partial_mt + (b * n * 4) as u64) as *mut f32;
+                    let dst = (self.pinned_partial_mt.get() + (b * n * 4) as u64) as *mut f32;
                     std::ptr::copy_nonoverlapping(partials[b].as_ptr(), dst, n);
                 }
                 self.be
                     .copy_h2d_async(
                         wsbs[b].cpu_partial,
-                        (self.pinned_partial_mt + (b * n * 4) as u64) as *const u8,
+                        (self.pinned_partial_mt.get() + (b * n * 4) as u64) as *const u8,
                         n * 4,
                     )
                     .map_err(|e| format!("mt copy cpu partial: {e}"))?;
@@ -10473,7 +10688,7 @@ impl GpuModel {
                 &[
                     KernelArg::Ptr(wsbs[0].block_out),
                     KernelArg::Ptr(wsbs[0].downs),
-                    KernelArg::Ptr(self.moe_w_dev),
+                    KernelArg::Ptr(self.moe_w_dev.get()),
                     KernelArg::Ptr(wsbs[0].g_gate),
                     KernelArg::Ptr(wsbs[0].cpu_partial),
                     KernelArg::Ptr(self.moe_meta_dev),
@@ -10622,7 +10837,7 @@ impl GpuModel {
         if rows.len() != m {
             return Err(format!("PLE: {} row lists for {m} tokens", rows.len()));
         }
-        let pinned = self.pinned_ple_mt;
+        let pinned = self.pinned_ple_mt.get();
         let bad = std::sync::atomic::AtomicBool::new(false);
         use rayon::prelude::*;
         (0..m).into_par_iter().for_each(|b| {
@@ -10792,7 +11007,12 @@ impl GpuModel {
         // Each token slot owns its own slice of the persistent pinned staging
         // buffer, so the async H2D copy does not need a host sync before
         // returning (no per-token GPU drain).
-        let emb_ptr = (self.pinned_ple_mt + (slot * n * 4) as u64) as *mut f32;
+        let emb_base = if force_gemv && self.pinned_ple_mt.get() != 0 {
+            self.pinned_ple_mt.get() + (slot * n * 4) as u64
+        } else {
+            self.pinned_ple_dec
+        };
+        let emb_ptr = emb_base as *mut f32;
         let emb = unsafe { std::slice::from_raw_parts_mut(emb_ptr, n) };
         let mut buf = vec![0f32; head_dim];
         for h in 0..n_heads {
@@ -11543,7 +11763,7 @@ impl GpuModel {
                 .launch_wg(
                     "hm_qsa_idx_score_mt",
                     &[
-                        KernelArg::Ptr(self.qsa_scores_mt),
+                        KernelArg::Ptr(self.qsa_scores_mt.get()),
                         KernelArg::Ptr(self.ws_field0(o.qsa_iq) + (b0 * stride) as u64 * 4),
                         KernelArg::Ptr(qd.pooled),
                         KernelArg::Ptr(qd.dead),
@@ -11561,7 +11781,7 @@ impl GpuModel {
             self.bar()?;
             let score_bytes = sb * row * 4;
             self.be
-                .copy_d2h_async(self.pinned_scores_mt as *mut u8, self.qsa_scores_mt, score_bytes)
+                .copy_d2h_async(self.pinned_scores_mt.get() as *mut u8, self.qsa_scores_mt.get(), score_bytes)
                 .map_err(|e| format!("d2h indexer scores (mt): {e}"))?;
             self.be.sync_inner().map_err(|e| e.to_string())?;
             if sprof {
@@ -11574,8 +11794,8 @@ impl GpuModel {
             // blocks per token instead of a full sort over every cell.
             use rayon::prelude::*;
             let scores_host =
-                unsafe { std::slice::from_raw_parts(self.pinned_scores_mt as *const f32, sb * row) };
-            let ids_addr = self.pinned_ids_mt as usize;
+                unsafe { std::slice::from_raw_parts(self.pinned_scores_mt.get() as *const f32, sb * row) };
+            let ids_addr = self.pinned_ids_mt.get() as usize;
             wide_pool().install(|| {
                 (0..sb).into_par_iter().for_each_init(Vec::new, |buf, bb| {
                     let b = b0 + bb;
@@ -11603,7 +11823,7 @@ impl GpuModel {
         }
         let id_bytes = m * width_cap * 4;
         self.be
-            .copy_h2d_async(self.qsa_ids_mt, self.pinned_ids_mt as *const u8, id_bytes)
+            .copy_h2d_async(self.qsa_ids_mt.get(), self.pinned_ids_mt.get() as *const u8, id_bytes)
             .map_err(|e| format!("upload qsa ids (mt): {e}"))?;
         self.bar()?;
         if sprof {
@@ -11657,7 +11877,7 @@ impl GpuModel {
                             dec_name,
                             &[
                                 KernelArg::Ptr(parts[b]),
-                                KernelArg::Ptr(self.qsa_ids_mt + (b * width_cap) as u64 * 4),
+                                KernelArg::Ptr(self.qsa_ids_mt.get() + (b * width_cap) as u64 * 4),
                                 KernelArg::Ptr(qn0 + (b * stride) as u64 * 4),
                                 KernelArg::Ptr(qd.k_cache),
                                 KernelArg::Ptr(qd.v_cache),
@@ -11681,7 +11901,7 @@ impl GpuModel {
                             "hm_qsa_attn_dec_rk4",
                             &[
                                 KernelArg::Ptr(parts[b]),
-                                KernelArg::Ptr(self.qsa_ids_mt + (b * width_cap) as u64 * 4),
+                                KernelArg::Ptr(self.qsa_ids_mt.get() + (b * width_cap) as u64 * 4),
                                 KernelArg::Ptr(qn0 + (b * stride) as u64 * 4),
                                 KernelArg::Ptr(qd.k_q),
                                 KernelArg::Ptr(qd.k_s),
@@ -11734,7 +11954,7 @@ impl GpuModel {
                     "hm_qsa_attn_v2_q8_mt",
                     &[
                         KernelArg::Ptr(self.ws_field0(o.qsa_attn)),
-                        KernelArg::Ptr(self.qsa_ids_mt),
+                        KernelArg::Ptr(self.qsa_ids_mt.get()),
                         KernelArg::Ptr(qn0),
                         KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
                         KernelArg::Ptr(qd.k_q),
@@ -11770,7 +11990,7 @@ impl GpuModel {
                     kname,
                     &[
                         KernelArg::Ptr(self.ws_field0(o.qsa_attn)),
-                        KernelArg::Ptr(self.qsa_ids_mt),
+                        KernelArg::Ptr(self.qsa_ids_mt.get()),
                         KernelArg::Ptr(qn0),
                         KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
                         KernelArg::Ptr(qd.k_q),
@@ -11846,7 +12066,7 @@ impl GpuModel {
                         "hm_qsa_attn_v2_sel_grp8b",
                         &[
                             KernelArg::Ptr(self.ws_field0(o.qsa_attn)),
-                            KernelArg::Ptr(self.qsa_ids_mt),
+                            KernelArg::Ptr(self.qsa_ids_mt.get()),
                             KernelArg::Ptr(qn0),
                             KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
                             KernelArg::Ptr(qd0.k_cache),
@@ -11874,7 +12094,7 @@ impl GpuModel {
                         "xmx_qsa_sparse16",
                         &[
                             KernelArg::Ptr(self.ws_field0(o.qsa_attn) + off_f as u64 * 4),
-                            KernelArg::Ptr(self.qsa_ids_mt + (dense * width_cap) as u64 * 4),
+                            KernelArg::Ptr(self.qsa_ids_mt.get() + (dense * width_cap) as u64 * 4),
                             KernelArg::Ptr(qn0 + off_f as u64 * 4),
                             KernelArg::Ptr(self.ws_field0(o.qsa_qfull) + off_f as u64 * 4),
                             KernelArg::Ptr(qd.k16),
@@ -11914,7 +12134,7 @@ impl GpuModel {
                 name,
                 &[
                     KernelArg::Ptr(self.ws_field0(o.qsa_attn)),
-                    KernelArg::Ptr(self.qsa_ids_mt),
+                    KernelArg::Ptr(self.qsa_ids_mt.get()),
                     KernelArg::Ptr(qn0),
                     KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
                     KernelArg::Ptr(qd.k_cache),
@@ -12282,7 +12502,7 @@ impl GpuModel {
                         "hm_qsa_attn_v2_q8_mt",
                         &[
                             KernelArg::Ptr(self.ws_field0(o.qsa_attn)),
-                            KernelArg::Ptr(self.qsa_ids_mt),
+                            KernelArg::Ptr(self.qsa_ids_mt.get()),
                             KernelArg::Ptr(self.ws_field0(o.qsa_qn)),
                             KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
                             KernelArg::Ptr(qd.k_q),
@@ -12372,7 +12592,7 @@ impl GpuModel {
         {
             return self.launch_gemv_mt(
                 mw.router.ty,
-                self.router_mt_dev,
+                self.router_mt_dev.get(),
                 self.ws_field0(o.mixed),
                 &mw.router,
                 0,
@@ -12387,7 +12607,7 @@ impl GpuModel {
         if m <= 8 && self.sycl_dense {
             return self.launch_gemv_mt(
                 mw.router.ty,
-                self.router_mt_dev,
+                self.router_mt_dev.get(),
                 self.ws_field0(o.mixed),
                 &mw.router,
                 0,
@@ -12405,7 +12625,7 @@ impl GpuModel {
             let desc_buf = layer_desc + (g * std::mem::size_of::<BatchDesc>()) as u64;
             let mut ys = [0u64; 8];
             for b in 0..mm {
-                ys[b] = self.router_mt_dev + ((g + b) * n_exp) as u64 * 4;
+                ys[b] = self.router_mt_dev.get() + ((g + b) * n_exp) as u64 * 4;
             }
             for b in mm..8 {
                 ys[b] = ys[0];
@@ -12429,8 +12649,8 @@ impl GpuModel {
         let stride = self.ws_off.total;
         let o = &self.ws_off;
         let mixed0 = self.ws_field0(o.mixed);
-        let gu_sg = self.wsb_base + (o.gu + 2 * topk * ff) as u64 * 4;
-        let gu_su = self.wsb_base + (o.gu + (2 * topk + 1) * ff) as u64 * 4;
+        let gu_sg = self.wsb_base.get() + (o.gu + 2 * topk * ff) as u64 * 4;
+        let gu_su = self.wsb_base.get() + (o.gu + (2 * topk + 1) * ff) as u64 * 4;
         let fuse_gu = self.sycl_dense
             && m <= 8
             && std::env::var("HAOMANA_GEMV_FUSE").ok().as_deref() != Some("0")
@@ -12530,6 +12750,7 @@ impl GpuModel {
             ));
         }
         self.ensure_qsa_kv_capacity(pos0 + m)?;
+        self.prefill_bufs_alloc()?;
         self.ple_prefetch_chunk(s, pos0, chunk);
         let moe_prof_on = std::env::var_os("HAOMANA_MOE_PROF").is_some();
         if moe_prof_on {
@@ -12562,7 +12783,7 @@ impl GpuModel {
         // cost 98-130 ms per chunk).
         {
             use rayon::prelude::*;
-            let stage = self.pinned_ple_mt;
+            let stage = self.pinned_ple_mt.get();
             let batch = (self.prefill_batch / hc.max(1)).max(1);
             let mut b0 = 0usize;
             while b0 < m {
@@ -12906,10 +13127,6 @@ impl GpuModel {
             let ntok = self.token_count.get();
             if ntok % 64 == 0 {
                 mem_prof("decode");
-                if env_on("HAOMANA_TRIM_WS") {
-                    #[cfg(windows)]
-                    trim_working_set();
-                }
             }
         }
         Ok(logits)
@@ -12920,6 +13137,7 @@ impl GpuModel {
     /// token. `HAOMANA_PREFILL_BATCH=1` (or HAOMANA_TRACE=1) falls back to
     /// the single-token path.
     pub fn prefill_tokens(&self, s: &mut Session, tokens: &[i32]) -> Result<Vec<f32>, String> {
+        let _op = self.op_begin();
         if tokens.is_empty() {
             return Err("prefill_tokens: empty token list".into());
         }
@@ -12948,21 +13166,25 @@ impl GpuModel {
             let _ = self.be.sync_inner();
             self.stream_free();
         }
-        // Optional working-set trim after a long prefill (file-backed mmap
-        // pages move to the standby list; they re-fault cheaply on reuse).
-        if env_on("HAOMANA_TRIM_WS") {
-            let t_trim = Instant::now();
-            #[cfg(windows)]
-            trim_working_set();
-            eprintln!("[mem-prof] trim took {:.3}s", t_trim.elapsed().as_secs_f64());
-            mem_prof("after trim");
+        // Release the batched-prefill buffers (arena, staging mirrors, score
+        // and job buffers) unless a drafter needs the multi-token arena for
+        // verify windows. Reallocated lazily by prefill_bufs_alloc on the next
+        // batched prefill.
+        if self.mtp.is_none() && self.dflash.is_none() && self.wsb_base.get() != 0 {
+            let _ = self.be.sync_inner();
+            self.prefill_bufs_free();
+            mem_prof("prefill free");
         }
+        // Working-set trimming moved to the background idle trimmer started by
+        // HAOMANA_TRIM_WS=1 (HAOMANA_TRIM_IDLE_MS, default 3000 ms), so an
+        // active request never pays the ~1.6 s trim cost.
         Ok(last)
     }
 
     // ------------------------------------------------------------- forward
 
     pub fn forward_token(&self, s: &mut Session, token: i32) -> Result<Vec<f32>, String> {
+        let _op = self.op_begin();
         let cfg = &self.model.cfg;
         let pos = s.pos;
         // Single-token decode: switch the backend to the in-order compute list
