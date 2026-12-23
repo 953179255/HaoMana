@@ -192,7 +192,7 @@ impl GpuModel {
         // sees the same residents as the prefill that produced the snapshot
         // (the expert path is cache-placement sensitive; identical mapping is
         // required for bit-identical greedy output).
-        put_u32(&mut meta, self.cache_slots as u32);
+        put_u32(&mut meta, self.cache_slots.get() as u32);
         put_u32(&mut meta, self.cache_pool_start as u32);
         put_u32(&mut meta, self.cache_pool_end.get() as u32);
         put_u64(&mut meta, self.token_count.get());
@@ -457,8 +457,26 @@ impl GpuModel {
         let saved_hits = r.u64()?;
         let saved_misses = r.u64()?;
         let nsk = r.u32()? as usize;
-        if nsk != self.cache_slots {
-            return Err("hydration: cache slot count mismatch".into());
+        if nsk != self.cache_slots.get() {
+            // A snapshot taken after post-prefill cache growth carries extra
+            // pool slots: grow the same number of slots now (they are rebuilt
+            // from mmap below). Shrinking is not supported -> fallback prefill.
+            let cur = self.cache_slots.get();
+            if nsk < cur || !self.cache_lfu {
+                return Err("hydration: cache slot count mismatch".into());
+            }
+            let diff = nsk - cur;
+            if diff % CACHE_POOL_CHUNK != 0 {
+                return Err("hydration: cache slot growth not chunk aligned".into());
+            }
+            let added = self
+                .grow_cache_pool_chunks(diff)
+                .map_err(|e| format!("hydration cache grow: {e}"))?;
+            if added != diff {
+                return Err(format!(
+                    "hydration: cache grow short ({added} of {diff} slots)"
+                ));
+            }
         }
         let mut saved_slot_key: Vec<Option<u32>> = Vec::with_capacity(nsk);
         for _ in 0..nsk {
@@ -655,6 +673,22 @@ impl GpuModel {
         // so only the slot mapping needs to travel in the snapshot).
         let n_layer = cfg.n_layer;
         let n_exp = cfg.n_expert;
+        // The snapshot may have been taken after post-prefill cache growth
+        // (pool_end > prefill pool_end): grow back the pool chunks it had so
+        // the restored mapping's slots exist again.
+        let cur_pool_end = self.cache_pool_end.get();
+        if saved_pool_end > cur_pool_end {
+            let diff = saved_pool_end - cur_pool_end;
+            if diff % CACHE_POOL_CHUNK != 0 {
+                return Err("hydration: cache pool growth not chunk aligned".into());
+            }
+            let added = self
+                .grow_cache_pool_chunks(diff)
+                .map_err(|e| format!("hydration cache pool grow: {e}"))?;
+            if added != diff {
+                return Err("hydration: cache pool grow short".into());
+            }
+        }
         if saved_pool_start != self.cache_pool_start
             || saved_pool_end < self.cache_pool_start
             || saved_pool_end > self.cache_pool_end.get()
@@ -676,10 +710,11 @@ impl GpuModel {
             let excess = (cur_end - saved_pool_end) * self.slot_bytes;
             self.release_cache_pool_bytes(excess)?;
         }
-        if saved_ref_bytes.len() != self.cache_slots
+        let nslots = self.cache_slots.get();
+        if saved_ref_bytes.len() != nslots
             || saved_freq.len() != self.cache_freq.borrow().len()
-            || saved_prev.len() != self.cache_slots
-            || saved_next.len() != self.cache_slots
+            || saved_prev.len() != nslots
+            || saved_next.len() != nslots
             || saved_heat.len() != self.heat.borrow().len()
         {
             return Err("hydration: cache policy state size mismatch".into());
@@ -797,7 +832,7 @@ impl GpuModel {
             }
             *self.cache_slot_key.borrow_mut() = saved_slot_key;
             *self.cache_ref.borrow_mut() = saved_ref_bytes.iter().map(|&b| b != 0).collect();
-            *self.cache_inflight.borrow_mut() = vec![false; self.cache_slots];
+            *self.cache_inflight.borrow_mut() = vec![false; self.cache_slots.get()];
             *self.cache_freq.borrow_mut() = saved_freq;
             *self.cache_prev.borrow_mut() = saved_prev;
             *self.cache_next.borrow_mut() = saved_next;

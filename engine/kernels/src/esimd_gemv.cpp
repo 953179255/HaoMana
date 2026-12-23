@@ -1005,6 +1005,144 @@ struct DenseGemvMt2 {
 //   mixed[d].
 static inline float sigmoid_f(float x) { return 1.0f / (1.0f + esimd::exp(-x)); }
 
+// ---------------------------------------------------------------- GR up-mix R rows/thread (P1-5 "GR 大核")
+// Same arithmetic per row as DenseGrUpMix (Q6_K, K=256) but each thread
+// issues R independent weight-block loads up front and then computes the R
+// dots: R x more bytes in flight per thread and R x fewer waves of work-groups,
+// which is what limited the 1-row kernel to ~100 GB/s on the 1.7 MB up matrix.
+template <int J>
+static inline float gr_upmix_dot_q6k(esimd::simd<uint8_t, 256>& W, const uint8_t* blk,
+                                     const float* lo_t) {
+    esimd::simd<float, 32> acc = 0.0f;
+    q6k_block<J, 1>(W, blk, lo_t, 0, 1, &acc);
+    return reduce32(acc);
+}
+
+template <int R>
+struct GrUpMixR {
+    float* mixed;
+    const float* lo;
+    const uint8_t* w;
+    const float* xn;
+    int n, hc;
+    uint32_t ty;
+    int M, x_stride, y_stride;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<512>();
+        const int kgs = (n + 63) / 64;
+        const int per = (kgs + R - 1) / R;
+        const int wgs = 8 * per;
+        const int gt = (int)it.get_group(0);
+        const int tok = gt / wgs;
+        if (tok >= M) return;
+        const int gid = gt - tok * wgs;
+        float* mixed_t = mixed + (size_t)tok * (size_t)y_stride;
+        const float* lo_t = lo + (size_t)tok * (size_t)x_stride;
+        const float* xn_t = xn + (size_t)tok * (size_t)x_stride;
+        const int lid = (int)it.get_local_id(0);
+        const int J = gid & 7;
+        const int kg0 = (gid >> 3) * R;
+        const int k_local = lid & 7;
+        const int c_lane = lid >> 3;
+        float part[R];
+#pragma unroll
+        for (int rr = 0; rr < R; ++rr) part[rr] = 0.0f;
+        if (ty == 14u) {
+            const uint8_t* gb[R];
+            bool v[R];
+#pragma unroll
+            for (int rr = 0; rr < R; ++rr) {
+                const int kg = kg0 + rr;
+                const int d = kg * 64 + k_local * 8 + J;
+                const size_t row = (size_t)c_lane * (size_t)n + (size_t)d;
+                const size_t boff = ((size_t)c_lane * (size_t)n + (size_t)(kg * 64 + k_local * 8)) * 210u;
+                gb[rr] = w + boff + 208u * (size_t)J;
+                v[rr] = (kg < kgs) && (d < n) && (c_lane < hc);
+            }
+            if constexpr (R == 2) {
+                esimd::simd<uint8_t, 256> W0, W1;
+                if (v[0]) W0 = esimd::block_load<uint8_t, 256>(gb[0], kW16);
+                if (v[1]) W1 = esimd::block_load<uint8_t, 256>(gb[1], kW16);
+                if (v[0] || v[1]) {
+#pragma unroll
+                    for (int rr = 0; rr < 2; ++rr) {
+                        const int kg = kg0 + rr;
+                        const int d = kg * 64 + k_local * 8 + J;
+                        const size_t row = (size_t)c_lane * (size_t)n + (size_t)d;
+                        esimd::simd<uint8_t, 256>& Wr = (rr == 0) ? W0 : W1;
+                        if (v[rr]) {
+                            const uint8_t* blk = w + ((size_t)c_lane * (size_t)n +
+                                (size_t)(kg * 64 + k_local * 8)) * 210u + 210u * (size_t)J;
+                            float dot = 0.0f;
+                            switch (J) {
+                                case 0: dot = gr_upmix_dot_q6k<0>(Wr, blk, lo_t); break;
+                                case 1: dot = gr_upmix_dot_q6k<1>(Wr, blk, lo_t); break;
+                                case 2: dot = gr_upmix_dot_q6k<2>(Wr, blk, lo_t); break;
+                                case 3: dot = gr_upmix_dot_q6k<3>(Wr, blk, lo_t); break;
+                                case 4: dot = gr_upmix_dot_q6k<4>(Wr, blk, lo_t); break;
+                                case 5: dot = gr_upmix_dot_q6k<5>(Wr, blk, lo_t); break;
+                                case 6: dot = gr_upmix_dot_q6k<6>(Wr, blk, lo_t); break;
+                                default: dot = gr_upmix_dot_q6k<7>(Wr, blk, lo_t); break;
+                            }
+                            part[rr] = xn_t[row] * sigmoid_f(dot);
+                        }
+                    }
+                }
+            } else {
+                esimd::simd<uint8_t, 256> W0, W1, W2, W3;
+                if (v[0]) W0 = esimd::block_load<uint8_t, 256>(gb[0], kW16);
+                if (v[1]) W1 = esimd::block_load<uint8_t, 256>(gb[1], kW16);
+                if (v[2]) W2 = esimd::block_load<uint8_t, 256>(gb[2], kW16);
+                if (v[3]) W3 = esimd::block_load<uint8_t, 256>(gb[3], kW16);
+#pragma unroll
+                for (int rr = 0; rr < 4; ++rr) {
+                    const int kg = kg0 + rr;
+                    const int d = kg * 64 + k_local * 8 + J;
+                    const size_t row = (size_t)c_lane * (size_t)n + (size_t)d;
+                    esimd::simd<uint8_t, 256>& Wr =
+                        (rr == 0) ? W0 : (rr == 1) ? W1 : (rr == 2) ? W2 : W3;
+                    if (v[rr]) {
+                        const uint8_t* blk = w + ((size_t)c_lane * (size_t)n +
+                            (size_t)(kg * 64 + k_local * 8)) * 210u + 210u * (size_t)J;
+                        float dot = 0.0f;
+                        switch (J) {
+                            case 0: dot = gr_upmix_dot_q6k<0>(Wr, blk, lo_t); break;
+                            case 1: dot = gr_upmix_dot_q6k<1>(Wr, blk, lo_t); break;
+                            case 2: dot = gr_upmix_dot_q6k<2>(Wr, blk, lo_t); break;
+                            case 3: dot = gr_upmix_dot_q6k<3>(Wr, blk, lo_t); break;
+                            case 4: dot = gr_upmix_dot_q6k<4>(Wr, blk, lo_t); break;
+                            case 5: dot = gr_upmix_dot_q6k<5>(Wr, blk, lo_t); break;
+                            case 6: dot = gr_upmix_dot_q6k<6>(Wr, blk, lo_t); break;
+                            default: dot = gr_upmix_dot_q6k<7>(Wr, blk, lo_t); break;
+                        }
+                        part[rr] = xn_t[row] * sigmoid_f(dot);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int rr = 0; rr < R; ++rr) {
+            esimd::slm_scalar_store<float>((uint32_t)((rr * 32 + lid) * 4), part[rr]);
+        }
+        esimd::barrier();
+        if (lid < 8 * R) {
+            const int rr = lid >> 3;
+            const int kl = lid & 7;
+            const int kg = kg0 + rr;
+            const int dd = kg * 64 + kl * 8 + J;
+            if (kg < kgs && dd < n) {
+                float t = esimd::slm_scalar_load<float>((uint32_t)((0 * 32 + rr * 32 + 0 * 8 + kl) * 4));
+                for (int cc = 1; cc < hc; cc++) {
+                    t += esimd::slm_scalar_load<float>(
+                        (uint32_t)((rr * 32 + cc * 8 + kl) * 4));
+                }
+                mixed_t[dd] = round_bf16_f32(t / (float)hc);
+            }
+        }
+    }
+};
+
 struct DenseGrUpMix {
     float* mixed;
     const float* lo;
@@ -2008,6 +2146,26 @@ extern "C" void hm_esimd_launch_batch(sycl::queue* q, const BatchDescDev* descs,
     const size_t wgs = (size_t)((total_n + (int)rows - 1) / (int)rows);
     q->parallel_for(sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
                     DenseGemvBatch{descs, pack, y0, y1, y2, y3, y4, y5, y6, y7});
+}
+
+extern "C" void hm_esimd_launch_gr_up_mix2(sycl::queue* q, float* mixed, const float* lo,
+                                               const uint8_t* w, const float* xn, int n, int hc,
+                                               uint32_t ty, int M, int xs, int ys) {
+    const int kgs = (n + 63) / 64;
+    const int per = (kgs + 1) / 2;
+    const size_t grid = (size_t)8 * (size_t)per * (size_t)M;
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>(grid * 32), sycl::range<1>(32)),
+                    GrUpMixR<2>{mixed, lo, w, xn, n, hc, ty, M, xs, ys});
+}
+
+extern "C" void hm_esimd_launch_gr_up_mix4(sycl::queue* q, float* mixed, const float* lo,
+                                               const uint8_t* w, const float* xn, int n, int hc,
+                                               uint32_t ty, int M, int xs, int ys) {
+    const int kgs = (n + 63) / 64;
+    const int per = (kgs + 3) / 4;
+    const size_t grid = (size_t)8 * (size_t)per * (size_t)M;
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>(grid * 32), sycl::range<1>(32)),
+                    GrUpMixR<4>{mixed, lo, w, xn, n, hc, ty, M, xs, ys});
 }
 
 extern "C" void hm_esimd_launch_gr_up_mix(sycl::queue* q, float* mixed, const float* lo,

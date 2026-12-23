@@ -190,6 +190,8 @@ mod imp {
         ("_ZTSN7hmesimd11DenseGemvMtILi0EEE", "esimd_mt_q8_k4"),
         ("_ZTSN7hmesimd14DenseGemvBatchE", "esimd_batch"),
         ("_ZTSN7hmesimd12DenseGrUpMixE", "esimd_gr_up_mix"),
+        ("_ZTSN7hmesimd8GrUpMixRILi2EEE", "esimd_gr_up_mix2"),
+        ("_ZTSN7hmesimd8GrUpMixRILi4EEE", "esimd_gr_up_mix4"),
         ("_ZTSN7hmesimd15DenseGemvBatchTILi0EEE", "esimd_batch_q8"),
         ("_ZTSN7hmesimd15DenseGemvBatchTILi1EEE", "esimd_batch_q5k"),
         ("_ZTSN7hmesimd15DenseGemvBatchTILi2EEE", "esimd_batch_q6k"),

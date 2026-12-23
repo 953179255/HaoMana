@@ -255,6 +255,9 @@ python scripts\test_session.py --rounds 20 --port 8814
 | `HAOMANA_MOE_MEGA` | 关 | `=1` 实验性单次 launch 融合 MoE decode mega-kernel（gu/down/combine 一个常驻网格 + 设备内栅栏 + CPU miss 部分走 pinned host 标志等待；gate 逐 token 一致，但默认 decode 因 CPU 专家 miss 主导实测 +~1 ms/tok，负结果，默认关） |
 | `HAOMANA_MOE_MEGA_GRID` | 32 | mega-kernel 常驻 work-group 数（1–36，实机最大同驻 36） |
 | `HAOMANA_MOE_MEGA_SPINS` | 50000000 | mega-kernel 栅栏/标志等待自旋上限（诊断用） |
+| `HAOMANA_CACHE_GROW` | 开 | prefill 结束把刚释放的 stream/prefill 显存回收成专家缓存池槽（每个会话 +433 槽；`=0` 关闭） |
+| `HAOMANA_GR_UPMIX` | 2 | GR up-mix Q6_K 核每线程行数（2/4；`=0` 回退单行核） |
+| `HAOMANA_FINE_LAYER` | 0 | `HAOMANA_FINE=1` 时逐层时间线剖面的目标层号 |
 | `HAOMANA_HOST_KV` | 自动 | rk4v4 长上下文 KV/raw/pooled 放 pinned host（`=1` 强制开/`=0` 关；默认 长 ctx≥16K 且长提示/无提示时自动开，短 prompt 不启用） |
 | `HAOMANA_MAX_SEQ` | 8192 | 仅供 gpu_gen 测试：覆盖模型上下文容量（配合 host KV/长上下文验证） |
 | `HAOMANA_GEMV_R2` | 开 | Q8_0 单矩阵解码 GEMV 用 2 行/线程核 `esimd_q8_r2`（+11~19% 带宽；`=0` 回退单行核） |

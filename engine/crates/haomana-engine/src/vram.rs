@@ -178,10 +178,15 @@ pub fn effective_budget() -> (u64, &'static str) {
     if let Some((budget, usage)) = query_dxgi_video_memory() {
         let avail = budget.saturating_sub(usage).saturating_sub(384 * MIB);
         if avail >= 3072 * MIB {
-            // 7000 MiB ceiling: the 4096-slot prefill arena (~553 MiB) is part
-            // of the budget accounting, and at 7200 MiB the first 7.8K-context
-            // decode token hits out-of-device-memory (driver-side allocations
-            // not visible to the budget); 7000 MiB leaves enough headroom.
+            // 7000 MiB ceiling: the 4096-slot prefill arena (~553 MiB) and the
+            // streaming MoE banks are part of the budget accounting during
+            // prefill; after prefill they are released and recycled into
+            // expert-cache slots (grow_cache_pool_from_reclaim, +830 MiB), so
+            // the decode footprint goes to ~7.3 GiB. Raising the ceiling to
+            // 7500 with the growth enabled reached ~7.8 GiB and tripped
+            // intermittent device-lost (observed 2/4 runs), so keep 7000 MiB
+            // (with the post-prefill growth this already exceeds the old
+            // 7500-MiB-fixed-cache decode capacity).
             return (avail.min(7000 * MIB), "dxgi");
         }
     }

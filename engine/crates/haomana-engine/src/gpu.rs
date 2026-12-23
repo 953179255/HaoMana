@@ -48,6 +48,16 @@ const QSA_DEC_MAXSPLIT: usize = 512;
 /// Fine-grained device timestamp tracing (HAOMANA_FINE=1): records marks for
 /// layer 0 into pinned_seq[1024..] while active (usize::MAX = off).
 const FINE_BASE: usize = 1024;
+/// Layer profiled by HAOMANA_FINE (default 0; HAOMANA_FINE_LAYER overrides).
+fn fine_layer() -> usize {
+    static L: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *L.get_or_init(|| {
+        std::env::var("HAOMANA_FINE_LAYER")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
 /// pinned_seq slot used as the device-timestamp flag that the router-logit
 /// D2H copies of a layer have landed (see `moe_layer_mt`).
 const ROUTER_TS_SLOT: usize = 2040;
@@ -1663,6 +1673,8 @@ pub struct GpuModel {
     moe_mega_grid: u32,
     moe_mega_spins: u32,
     moe_mega_on: bool,
+    /// GR up-mix kernel rows per thread: 2 (default), 4, or 0 = old 1-row kernel.
+    gr_upmix_r: u32,
     batch_mode: Cell<bool>,
     batch_route_slot: Cell<usize>,
     batch_routes: RefCell<Vec<Vec<u8>>>,
@@ -1750,7 +1762,7 @@ pub struct GpuModel {
     pinned_tmp: u64,
     pub dense_bytes: usize,
     slot_bytes: usize,
-    cache_slots: usize,
+    cache_slots: Cell<usize>,
     dev_cache: u64,
     cache_map: RefCell<HashMap<u32, usize>>,
     cache_slot_key: RefCell<Vec<Option<u32>>>,
@@ -1781,6 +1793,16 @@ pub struct GpuModel {
     cache_free: RefCell<Vec<u32>>,
     cache_prev: RefCell<Vec<u32>>,
     cache_next: RefCell<Vec<u32>>,
+    /// Device bytes freed by stream_free/prefill_bufs_free, consumed by
+    /// `grow_cache_pool_from_reclaim` after prefill (expert cache grown into
+    /// the freed prefill/stream VRAM so decode keeps more experts resident).
+    reclaim_bytes: Cell<usize>,
+    /// Device bytes allocated by the current prefill buffer set (moved into
+    /// `reclaim_bytes` when they are released).
+    prefill_dev_bytes: Cell<usize>,
+    /// Bytes currently added to the cache pool by post-prefill growth; freed
+    /// again at the start of the next prefill so the arena can be rebuilt.
+    cache_grown_bytes: Cell<usize>,
     cache_head: Cell<u32>,
     cache_tail: Cell<u32>,
     cache_hits: Cell<u64>,
@@ -3573,6 +3595,10 @@ impl GpuModel {
             moe_mega_on: std::env::var("HAOMANA_MOE_MEGA")
                 .map(|v| !matches!(v.trim(), "0" | "false" | "off" | ""))
                 .unwrap_or(false),
+            gr_upmix_r: match std::env::var("HAOMANA_GR_UPMIX").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+                Some(v) => v,
+                None => 2,
+            },
             batch_mode: Cell::new(false),
             batch_route_slot: Cell::new(0),
             batch_routes: RefCell::new(Vec::new()),
@@ -3630,7 +3656,7 @@ impl GpuModel {
             pinned_tmp,
             dense_bytes,
             slot_bytes,
-            cache_slots,
+            cache_slots: Cell::new(cache_slots),
             dev_cache,
             cache_map,
             cache_slot_key,
@@ -3650,6 +3676,9 @@ impl GpuModel {
             cache_free,
             cache_prev,
             cache_next,
+            reclaim_bytes: Cell::new(0),
+            prefill_dev_bytes: Cell::new(0),
+            cache_grown_bytes: Cell::new(0),
             cache_head: Cell::new(LRU_NIL),
             cache_tail: Cell::new(LRU_NIL),
             cache_hits: Cell::new(0),
@@ -3724,11 +3753,11 @@ impl GpuModel {
         // Touch the host-pool -> VRAM copy path once during load: the first
         // reservation DMA from the 8 GiB pinned pool otherwise stalls the first
         // token that admits experts by ~220 ms on this driver.
-        if !m.host_pool_chunks.is_empty() && m.cache_slots > 0 {
+        if !m.host_pool_chunks.is_empty() && m.cache_slots.get() > 0 {
             let _ = m
                 .be
                 .copy_h2d(m.dev_cache, m.pool_ptr(0) as *const u8, m.slot_bytes);
-        } else if m.host_pool != 0 && m.cache_slots > 0 {
+        } else if m.host_pool != 0 && m.cache_slots.get() > 0 {
             let _ = m
                 .be
                 .copy_h2d(m.dev_cache, m.host_pool as *const u8, m.slot_bytes);
@@ -4775,10 +4804,23 @@ impl GpuModel {
             && (ws.xn & 15) == 0
             && (ws.mixed & 15) == 0;
         if esimd_up {
-            let grid = (8 * n.div_ceil(64)).max(1) as u32;
+            // P1-5 GR big kernel: R independent rows per thread (2 or 4) for
+            // the Q6_K up matrix (R x weight bytes in flight, R x fewer waves).
+            // HAOMANA_GR_UPMIX=0 keeps the 1-row kernel.
+            let r: u32 = self.gr_upmix_r;
+            let (kname, grid) = if r == 2 || r == 4 {
+                let kgs = n.div_ceil(64);
+                let per = kgs.div_ceil(r as usize);
+                (
+                    if r == 2 { "esimd_gr_up_mix2" } else { "esimd_gr_up_mix4" },
+                    (8 * per).max(1) as u32,
+                )
+            } else {
+                ("esimd_gr_up_mix", (8 * n.div_ceil(64)).max(1) as u32)
+            };
             self.be
                 .launch_wg(
-                    "esimd_gr_up_mix",
+                    kname,
                     &[
                         KernelArg::Ptr(ws.mixed),
                         KernelArg::Ptr(ws.lo),
@@ -4794,7 +4836,7 @@ impl GpuModel {
                     [grid, 1, 1],
                     32,
                 )
-                .map_err(|e| format!("esimd_gr_up_mix: {e}"))?;
+                .map_err(|e| format!("{kname}: {e}"))?;
         } else {
             self.be
                 .launch_wg(
@@ -6019,7 +6061,7 @@ impl GpuModel {
     /// from the trace order table (`hot_experts_40x256.bin`), so the first
     /// prompt does not pay cold CPU-miss latency for typical experts.
     fn preload_hot_cache(&self) -> Result<usize, String> {
-        if !self.cache_lfu || self.cache_slots == 0 {
+        if !self.cache_lfu || self.cache_slots.get() == 0 {
             return Ok(0);
         }
         let hot: &[u8] = include_bytes!("../data/hot_experts_40x256.bin");
@@ -6045,7 +6087,7 @@ impl GpuModel {
             let quota = self.cache_layer_quota[l];
             let mut k = 0usize;
             for &e in per_layer[l].iter() {
-                if k >= quota || start + k >= self.cache_slots {
+                if k >= quota || start + k >= self.cache_slots.get() {
                     break;
                 }
                 plan.push((start + k, l, e));
@@ -6063,11 +6105,11 @@ impl GpuModel {
         let slice_mode = std::env::var("HAOMANA_PRELOAD_SLICE").ok().as_deref() != Some("0");
         if slice_mode {
             let n_layer = cfg.n_layer.max(1);
-            let pool_total = self.cache_slots.saturating_sub(self.cache_pool_start);
+            let pool_total = self.cache_slots.get().saturating_sub(self.cache_pool_start);
             let share = pool_total / n_layer;
             for l in 0..n_layer {
                 let base = self.cache_pool_start + l * share;
-                let end = if l + 1 == n_layer { self.cache_slots } else { base + share };
+                let end = if l + 1 == n_layer { self.cache_slots.get() } else { base + share };
                 for slot in base..end {
                     if let Some(&e) = per_layer[l].get(used_per[l]) {
                         used_per[l] += 1;
@@ -6078,10 +6120,10 @@ impl GpuModel {
         } else {
             let mut pool_slot = self.cache_pool_start;
             let mut progressed = true;
-            while pool_slot < self.cache_slots && progressed {
+            while pool_slot < self.cache_slots.get() && progressed {
                 progressed = false;
                 for l in 0..cfg.n_layer {
-                    if pool_slot >= self.cache_slots {
+                    if pool_slot >= self.cache_slots.get() {
                         break;
                     }
                     if let Some(&e) = per_layer[l].get(used_per[l]) {
@@ -6586,7 +6628,7 @@ impl GpuModel {
     /// in those slots (the experts simply miss next time). Returns Ok when
     /// `bytes` worth of slots were released or when no pool is configured.
     fn release_cache_pool_bytes(&self, bytes: usize) -> Result<(), String> {
-        if bytes == 0 || self.cache_pool_start >= self.cache_slots {
+        if bytes == 0 || self.cache_pool_start >= self.cache_slots.get() {
             return Ok(());
         }
         let sb = self.slot_bytes;
@@ -7832,7 +7874,7 @@ impl GpuModel {
             cfg.n_layer,
             cfg.n_expert,
             cfg.hidden_size,
-            self.cache_slots,
+            self.cache_slots.get(),
             self.cache_pool_start,
             self.ctx_capacity,
             self.mtp_enabled,
@@ -8423,15 +8465,27 @@ impl GpuModel {
         if self.wsb_base.get() != 0 {
             return Ok(());
         }
+        // Give back any expert cache slots grown into the post-prefill free
+        // VRAM so the arena and streaming banks fit for another prefill; they
+        // are grown again when this prefill releases its buffers.
+        let grown = self.cache_grown_bytes.replace(0);
+        if grown > 0 && self.cache_pool_start < self.cache_pool_end.get() {
+            let _ = self.be.sync_inner();
+            let _ = self.release_cache_pool_bytes(grown);
+        }
         let cfg = &self.model.cfg;
         let n = cfg.hidden_size;
         let topk = cfg.n_expert_used;
         let n_exp = cfg.n_expert;
         let pb = self.prefill_batch;
+        let dev_bytes = Cell::new(0usize);
         let dev = |bytes: usize, what: &str| -> Result<u64, String> {
-            self.be
+            let p = self
+                .be
                 .alloc_device(bytes.max(1))
-                .map_err(|e| format!("alloc prefill {what}: {e}"))
+                .map_err(|e| format!("alloc prefill {what}: {e}"))?;
+            dev_bytes.set(dev_bytes.get() + bytes.max(1));
+            Ok(p)
         };
         let pin = |bytes: usize, what: &str| -> Result<u64, String> {
             self.be
@@ -8461,6 +8515,7 @@ impl GpuModel {
             self.pinned_ids_mt.set(pin(ids, "qsa ids mt pin")?);
         }
         self.gg_off_m.set(0);
+        self.prefill_dev_bytes.set(dev_bytes.get());
         if std::env::var_os("HAOMANA_PREFILL_MEM_PROF").is_some() {
             eprintln!(
                 "[prefill-mem] allocated prefill buffers in {:.1} ms",
@@ -8473,9 +8528,9 @@ impl GpuModel {
     /// Release the batched-prefill buffers (after prefill; kept when
     /// `HAOMANA_PREFILL_KEEP=1`). Only valid when no MTP/DFlash drafter uses the
     /// multi-token arena for verify windows.
-    fn prefill_bufs_free(&self) {
+    fn prefill_bufs_free(&self) -> usize {
         if std::env::var("HAOMANA_PREFILL_KEEP").ok().as_deref() == Some("1") {
-            return;
+            return 0;
         }
         let cells = [
             &self.wsb_base,
@@ -8506,6 +8561,104 @@ impl GpuModel {
         }
         if freed > 0 && std::env::var_os("HAOMANA_PREFILL_MEM_PROF").is_some() {
             eprintln!("[prefill-mem] released {freed} prefill buffers after prefill");
+        }
+        let dev = self.prefill_dev_bytes.replace(0);
+        if freed > 0 {
+            self.reclaim_bytes.set(self.reclaim_bytes.get() + dev);
+        }
+        dev
+    }
+
+    /// Grow the shared expert-cache pool by `add_slots` (multiple of
+    /// CACHE_POOL_CHUNK) into freed VRAM; returns the slots actually added.
+    fn grow_cache_pool_chunks(&self, add_slots: usize) -> Result<usize, String> {
+        let chunk = CACHE_POOL_CHUNK;
+        let n_chunks = add_slots / chunk;
+        let sb = self.slot_bytes;
+        if n_chunks == 0 || sb == 0 {
+            return Ok(0);
+        }
+        let base = self.cache_pool_end.get();
+        let old_len = self.cache_slots.get();
+        let mut added = 0usize;
+        {
+            let mut chunks = self.dev_pool_chunks.borrow_mut();
+            for _ in 0..n_chunks {
+                match self.be.alloc_device(chunk * sb) {
+                    Ok(p) => {
+                        chunks.push(p);
+                        added += chunk;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if added == 0 {
+            return Ok(0);
+        }
+        let new_end = base + added;
+        let new_len = old_len.max(new_end);
+        {
+            let mut sk = self.cache_slot_key.borrow_mut();
+            let mut rf = self.cache_ref.borrow_mut();
+            let mut inf = self.cache_inflight.borrow_mut();
+            let mut pv = self.cache_prev.borrow_mut();
+            let mut nx = self.cache_next.borrow_mut();
+            sk.resize(new_len, None);
+            rf.resize(new_len, false);
+            inf.resize(new_len, false);
+            pv.resize(new_len, LRU_NIL);
+            nx.resize(new_len, LRU_NIL);
+            for slot in base..new_end {
+                sk[slot] = None;
+                rf[slot] = false;
+                inf[slot] = false;
+                pv[slot] = LRU_NIL;
+                nx[slot] = LRU_NIL;
+            }
+        }
+        self.cache_pool_end.set(new_end);
+        self.cache_slots.set(new_len);
+        Ok(added)
+    }
+
+    /// Post-prefill: move expert-cache slots into the VRAM freed by the
+    /// streaming banks and prefill buffers. The decode footprint never exceeds
+    /// the prefill peak because only bytes actually freed are reused.
+    fn grow_cache_pool_from_reclaim(&self) {
+        let budget = self.reclaim_bytes.replace(0);
+        if !self.cache_lfu || self.slot_bytes == 0 {
+            return;
+        }
+        if std::env::var("HAOMANA_CACHE_GROW").ok().as_deref() == Some("0") {
+            return;
+        }
+        // Keep 128 MiB of headroom: filling the freed prefill footprint to the
+        // last slot pushed the process to ~7.8 GiB on the 9.7 GiB card, which
+        // produced GPU engine timeouts (LiveKernelEvent 0x141) and one hard
+        // system freeze during testing. 128 MiB slack keeps decode ~7.2 GiB.
+        let reserve = 128usize * 1024 * 1024;
+        if budget <= reserve + self.slot_bytes * CACHE_POOL_CHUNK {
+            return;
+        }
+        let n_slots = ((budget - reserve) / self.slot_bytes) / CACHE_POOL_CHUNK
+            * CACHE_POOL_CHUNK;
+        if n_slots == 0 {
+            return;
+        }
+        let t = Instant::now();
+        if let Ok(added) = self.grow_cache_pool_chunks(n_slots) {
+            if added > 0 {
+                self.cache_grown_bytes
+                    .set(self.cache_grown_bytes.get() + added * self.slot_bytes);
+                eprintln!(
+                    "[gpu] expert cache grown +{added} slots ({:.1} MiB) into freed prefill VRAM in {:.1} ms; slots {} pool_end {}",
+                    (added * self.slot_bytes) as f64 / 1048576.0,
+                    t.elapsed().as_secs_f64() * 1e3,
+                    self.cache_slots.get(),
+                    self.cache_pool_end.get()
+                );
+            }
         }
     }
 
@@ -8545,7 +8698,10 @@ impl GpuModel {
         let v = self.stream_vram.replace(0);
         let h = self.stream_pinned.replace(0);
         if v != 0 {
-            let _ = self.be.free(v);
+            if self.be.free(v).is_ok() {
+                self.reclaim_bytes
+                    .set(self.reclaim_bytes.get() + 2 * self.stream_layer_bytes);
+            }
         }
         if h != 0 {
             let _ = self.be.free(h);
@@ -9914,7 +10070,7 @@ impl GpuModel {
     /// True when the LFU cache has a fixed per-layer partition to fill from
     /// the streamed prompt weights.
     fn cache_pool_pct_enabled(&self) -> bool {
-        self.cache_lfu && self.cache_slots > 0 && self.cache_pool_start <= self.cache_slots
+        self.cache_lfu && self.cache_slots.get() > 0 && self.cache_pool_start <= self.cache_slots.get()
     }
 
     /// Fill layer `layer`'s cache slots from the stream bank using the prompt's
@@ -9942,7 +10098,7 @@ impl GpuModel {
         } else {
             pool_base + pool_share
         };
-        let mut slots: Vec<usize> = (start..(start + quota).min(self.cache_slots)).collect();
+        let mut slots: Vec<usize> = (start..(start + quota).min(self.cache_slots.get())).collect();
         for s in pool_base..pool_end.min(self.cache_pool_end.get()) {
             slots.push(s);
         }
@@ -13496,6 +13652,9 @@ impl GpuModel {
             self.prefill_bufs_free();
             mem_prof("prefill free");
         }
+        // Grow the expert cache into whatever VRAM was just released (stream
+        // banks always; prefill buffers when no drafter keeps the arena).
+        self.grow_cache_pool_from_reclaim();
         // Working-set trimming moved to the background idle trimmer started by
         // HAOMANA_TRIM_WS=1 (HAOMANA_TRIM_IDLE_MS, default 3000 ms), so an
         // active request never pays the ~1.6 s trim cost.
@@ -13647,7 +13806,7 @@ impl GpuModel {
                 }
             }
             let t = Instant::now();
-            if fine && layer == 0 {
+            if fine && layer == fine_layer() {
                 FINE.with(|c| c.set(0));
             }
             self.gr_read_dev(&self.ws, layer, false, fuse_ok && pending_write)?;
@@ -13705,7 +13864,7 @@ impl GpuModel {
             }
             let t = Instant::now();
             self.moe_layer_dev(layer)?;
-            if fine && layer == 0 {
+            if fine && layer == fine_layer() {
                 fine_n = FINE.with(|c| c.replace(usize::MAX));
             }
             if seg_ts { self.seq_mark(seq_idx)?; }
