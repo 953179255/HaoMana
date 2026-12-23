@@ -279,7 +279,10 @@ fn spawn_engine(
     cmd.args(&argv[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        // stderr used to be /dev/null'd, which made engine-side diagnostics
+        // ("prefill error: ..." etc., e.g. after a GPU device reset) vanish
+        // without a trace. Pipe it so callers can surface it.
+        .stderr(Stdio::piped())
         .env_clear();
     for (k, v) in env {
         cmd.env(k, v);
@@ -350,6 +353,26 @@ impl Backend for OneShotBackend {
                 Ok(mut child) => {
                     pid = child.id();
                     *slot.lock().unwrap() = Some(pid);
+                    // Collect the engine's stderr tail so a failed run reports
+                    // the actual diagnostic instead of just an exit code.
+                    let stderr_tail: Arc<std::sync::Mutex<Vec<String>>> =
+                        Arc::new(std::sync::Mutex::new(Vec::new()));
+                    if let Some(stderr) = child.stderr.take() {
+                        let tail = Arc::clone(&stderr_tail);
+                        thread::spawn(move || {
+                            for line in BufReader::new(stderr).lines().flatten() {
+                                let line = line.trim().to_string();
+                                if line.is_empty() {
+                                    continue;
+                                }
+                                let mut t = tail.lock().unwrap();
+                                if t.len() >= 16 {
+                                    t.remove(0);
+                                }
+                                t.push(line);
+                            }
+                        });
+                    }
                     if let Some(mut stdin) = child.stdin.take() {
                         let _ = stdin.write_all(payload.as_bytes());
                         // stdin dropped here -> closed; the engine reads the request then generates
@@ -374,7 +397,12 @@ impl Backend for OneShotBackend {
                     }
                     let code = child.wait().ok().and_then(|s| s.code());
                     if code != Some(0) {
-                        error = Some(format!("engine exited with {}", fmt_code(code)));
+                        let tail = stderr_tail.lock().unwrap().join("\n");
+                        error = Some(if tail.is_empty() {
+                            format!("engine exited with {}", fmt_code(code))
+                        } else {
+                            format!("engine exited with {}: {}", fmt_code(code), tail)
+                        });
                     }
                     kill_tree(pid);
                     *slot.lock().unwrap() = None;
@@ -443,6 +471,10 @@ struct WorkerShared {
     inner: Mutex<Inner>,
     restarts: AtomicU64,
     tel: Mutex<TelState>,
+    /// Consecutive requests that finished with an engine-side "error". When a
+    /// GPU device reset leaves the worker process alive but every kernel call
+    /// failing, this is the only signal; N in a row triggers an auto-restart.
+    err_streak: AtomicU64,
 }
 
 pub struct WorkerBackend {
@@ -485,6 +517,7 @@ impl WorkerBackend {
                     error: None,
                 }),
                 restarts: AtomicU64::new(0),
+                err_streak: AtomicU64::new(0),
                 tel: Mutex::new(TelState {
                     engine: None,
                     active: None,
@@ -633,6 +666,7 @@ impl WorkerShared {
         let gen = inner.restarts + 1;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         inner.proc = Some(child);
         inner.stdin = stdin;
         inner.gen = gen;
@@ -647,6 +681,25 @@ impl WorkerShared {
             .name("engine-reader".into())
             .spawn(move || shared.reader_loop(gen, pid, stdout))
             .ok();
+        // Surface the engine's stderr (diagnostics like "prefill error: ..." after
+        // a GPU device reset used to vanish into /dev/null) in the telemetry log.
+        if let Some(stderr) = stderr {
+            let shared_err = self.clone();
+            thread::Builder::new()
+                .name("engine-stderr".into())
+                .spawn(move || {
+                    for line in BufReader::new(stderr).lines().flatten() {
+                        let line = line.trim_end().to_string();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if let Ok(mut tel) = shared_err.tel.lock() {
+                            tel_push_log(&mut tel, "engine-err", line);
+                        }
+                    }
+                })
+                .ok();
+        }
         let shared = self.clone();
         thread::Builder::new()
             .name("engine-watch".into())
@@ -739,6 +792,11 @@ impl WorkerShared {
                     } else {
                         "error"
                     };
+                    if status == "error" {
+                        self.err_streak.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        self.err_streak.store(0, Ordering::SeqCst);
+                    }
                     if let Ok(mut tel) = self.tel.lock() {
                         tel_finish_request(&mut tel, status);
                     }
@@ -869,6 +927,16 @@ impl Backend for WorkerBackend {
 
     fn stream(&self, request: Value) -> Receiver<Value> {
         let (tx, rx) = mpsc::channel::<Value>();
+        // Self-healing: a GPU device reset can leave the worker process alive
+        // but with every allocation/kernel call failing — every request then
+        // finishes with "error" and no output. After 3 in a row, drop the
+        // poisoned worker so `warm()` respawns a fresh one with clean state.
+        if self.shared.err_streak.load(Ordering::SeqCst) >= 3 {
+            let n = self.shared.err_streak.swap(0, Ordering::SeqCst);
+            let _ = self
+                .shared
+                .stop_engine(&format!("auto-restart: {n} consecutive engine errors"));
+        }
         if let Err(e) = self.shared.warm() {
             let _ = tx.send(json!({"type": "_error", "error": e}));
             let _ = tx.send(json!({"type": "_end"}));

@@ -1001,6 +1001,34 @@ fn parse_args() -> Result<Args, String> {
 
 #[tokio::main]
 async fn main() {
+    // Leave a trace when the server dies unexpectedly: a Rust panic in the
+    // console window vanishes the moment the window closes, which made one
+    // silent server death undiagnosable. Mirror panics to a log file.
+    {
+        let panic_log = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("haomana-server-panic.log")));
+        std::panic::set_hook(Box::new(move |info| {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let msg = format!(
+                "[{ts}] thread={:?} {}\n",
+                std::thread::current().name(),
+                info
+            );
+            eprintln!("[panic] {}", info);
+            if let Some(p) = &panic_log {
+                use std::io::Write as _;
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .and_then(|mut f| f.write_all(msg.as_bytes()));
+            }
+        }));
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
