@@ -8263,14 +8263,29 @@ impl GpuModel {
                 KernelArg::U32((2 * topk * ff) as u32),
                 KernelArg::U32((h * ff) as u32),
             ];
-            self.be
-                .launch_wg(
-                    "esimd_moe_gu_act",
-                    &args,
-                    [((h * ff / 2).div_ceil(32) + 2) as u32, 1, 1],
-                    32,
-                )
-                .map_err(|e| format!("esimd_moe_gu_act: {e}"))?;
+            // 4-row variant measured slower at decode geometry (h=8: 29.4 us
+            // vs 27.7 us for the 2-row kernel, 303 vs 322 GB/s): opt-in only.
+            let r4 = std::env::var("HAOMANA_MOE_GU_R4").ok().as_deref() == Some("1");
+            if r4 && h == 8 && ff % 4 == 0 {
+                // P1-6: 4 rows/thread (1024 threads = 32 WGs, one wave).
+                self.be
+                    .launch_wg(
+                        "esimd_moe_gu_act_r4",
+                        &args,
+                        [((h * ff / 4).div_ceil(32) + 2) as u32, 1, 1],
+                        32,
+                    )
+                    .map_err(|e| format!("esimd_moe_gu_act_r4: {e}"))?;
+            } else {
+                self.be
+                    .launch_wg(
+                        "esimd_moe_gu_act",
+                        &args,
+                        [((h * ff / 2).div_ceil(32) + 2) as u32, 1, 1],
+                        32,
+                    )
+                    .map_err(|e| format!("esimd_moe_gu_act: {e}"))?;
+            }
             self.fm();
             self.bar()?;
             self.fm();

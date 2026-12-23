@@ -257,6 +257,7 @@ python scripts\test_session.py --rounds 20 --port 8814
 | `HAOMANA_MOE_MEGA_SPINS` | 50000000 | mega-kernel 栅栏/标志等待自旋上限（诊断用） |
 | `HAOMANA_CACHE_GROW` | 开 | prefill 结束把刚释放的 stream/prefill 显存回收成专家缓存池槽（每个会话 +433 槽；`=0` 关闭） |
 | `HAOMANA_GR_UPMIX` | 2 | GR up-mix Q6_K 核每线程行数（2/4；`=0` 回退单行核） |
+| `HAOMANA_MOE_GU_R4` | 关 | `=1` 实验性 MoE gu_act 4 行/线程核（实测 29.4 µs 慢于 2 行核 27.7 µs，默认关） |
 | `HAOMANA_FINE_LAYER` | 0 | `HAOMANA_FINE=1` 时逐层时间线剖面的目标层号 |
 | `HAOMANA_HOST_KV` | 自动 | rk4v4 长上下文 KV/raw/pooled 放 pinned host（`=1` 强制开/`=0` 关；默认 长 ctx≥16K 且长提示/无提示时自动开，短 prompt 不启用） |
 | `HAOMANA_MAX_SEQ` | 8192 | 仅供 gpu_gen 测试：覆盖模型上下文容量（配合 host KV/长上下文验证） |

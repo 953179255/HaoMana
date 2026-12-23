@@ -1806,6 +1806,128 @@ struct MoeGuActIq4 {
     }
 };
 
+// P1-6: 4 rows per thread (two sequential 2-row pairs) for the routed
+// gate/up IQ4_XS decode kernel. h=8 experts x ff=512 rows = 4096 rows ->
+// 1024 threads = 32 WGs (one resident wave on the B570) instead of 64 WGs
+// (two waves, second wave only 28/36 full). Each thread reuses the same x
+// chunk for 4 rows x gate/up (8 dot products); the two pairs are processed
+// one after the other to keep register pressure at the 2-row kernel's level.
+struct MoeGuActIq4R4 {
+    float* acts;
+    const float* x;
+    uint64_t b0, b1, b2, b3, b4, b5, b6, b7;
+    int n, ff, h, up_off, row_bytes;
+    float* gu;
+    const float* gil;
+    float* g_gate;
+    int sg_off, shared_act_off;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<1024 + 128>();
+        const int lid = (int)it.get_local_id(0);
+        const int gid = (int)it.get_group(0);
+        const int total = h * ff;
+        const int quarter = total >> 2;
+        const int tail_wg = (quarter + 31) / 32;
+        if (gid >= tail_wg) {
+            if (gid == tail_wg) {
+                for (int j = lid; j < ff; j += 32) {
+                    const float g = gu[sg_off + j];
+                    const float u = gu[sg_off + ff + j];
+                    acts[shared_act_off + j] = round_bf16_f32(silu_f(g) * u);
+                }
+            } else {
+                float acc = 0.0f;
+                for (int i = lid; i < n; i += 32) acc += x[i] * gil[i];
+                esimd::slm_scalar_store<float>((uint32_t)(1024 + lid * 4), acc);
+                esimd::barrier();
+                if (lid == 0) {
+                    float tot = 0.0f;
+                    for (int t = 0; t < 32; ++t) tot += esimd::slm_scalar_load<float>((uint32_t)(1024 + t * 4));
+                    g_gate[0] = 1.0f / (1.0f + esimd::exp(-tot));
+                }
+            }
+            return;
+        }
+        lut_init(lid);
+        esimd::barrier();
+        const int t = gid * 32 + lid;
+        if (t >= quarter) return;
+        const int grow0 = t * 4;
+        const int e = grow0 / ff;
+        const int rr = grow0 - e * ff;
+        uint64_t base = b0;
+        switch (e) {
+            case 1: base = b1; break;
+            case 2: base = b2; break;
+            case 3: base = b3; break;
+            case 4: base = b4; break;
+            case 5: base = b5; break;
+            case 6: base = b6; break;
+            case 7: base = b7; break;
+            default: break;
+        }
+        const uint8_t* wg = (const uint8_t*)(base + (uint64_t)rr * (uint64_t)row_bytes);
+        const int nb = n >> 8;
+#pragma unroll 1
+        for (int pair = 0; pair < 2; ++pair) {
+            const uint8_t* wg0 = wg + (size_t)(pair * 2) * (size_t)row_bytes;
+            const uint8_t* wg1 = wg0 + row_bytes;
+            const uint8_t* wu0 = wg0 + up_off;
+            const uint8_t* wu1 = wg1 + up_off;
+            esimd::simd<float, 32> ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+            for (int bi = 0; bi < nb; ++bi) {
+                const size_t bo = (size_t)bi * 136u;
+                esimd::simd<uint8_t, 8> Hg0 = esimd::block_load<uint8_t, 8>(wg0 + bo, kW8);
+                esimd::simd<uint8_t, 8> Hu0 = esimd::block_load<uint8_t, 8>(wu0 + bo, kW8);
+                esimd::simd<uint8_t, 8> Hg1 = esimd::block_load<uint8_t, 8>(wg1 + bo, kW8);
+                esimd::simd<uint8_t, 8> Hu1 = esimd::block_load<uint8_t, 8>(wu1 + bo, kW8);
+                const float dg0 = h2f(get_u16<0>(Hg0));
+                const float du0 = h2f(get_u16<0>(Hu0));
+                const float dg1 = h2f(get_u16<0>(Hg1));
+                const float du1 = h2f(get_u16<0>(Hu1));
+                const uint32_t shg0 = get_u16<2>(Hg0), shu0 = get_u16<2>(Hu0);
+                const uint32_t shg1 = get_u16<2>(Hg1), shu1 = get_u16<2>(Hu1);
+                esimd::simd<uint8_t, 128> qsg0 = esimd::block_load<uint8_t, 128>(wg0 + bo + 8, kW8);
+                esimd::simd<uint8_t, 128> qsu0 = esimd::block_load<uint8_t, 128>(wu0 + bo + 8, kW8);
+                esimd::simd<uint8_t, 128> qsg1 = esimd::block_load<uint8_t, 128>(wg1 + bo + 8, kW8);
+                esimd::simd<uint8_t, 128> qsu1 = esimd::block_load<uint8_t, 128>(wu1 + bo + 8, kW8);
+                const float* xb = x + (size_t)bi * 256u;
+                iq4_sub2x2<0>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                              dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+                iq4_sub2x2<1>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                              dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+                iq4_sub2x2<2>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                              dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+                iq4_sub2x2<3>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                              dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+                iq4_sub2x2<4>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                              dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+                iq4_sub2x2<5>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                              dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+                iq4_sub2x2<6>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                              dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+                iq4_sub2x2<7>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0,
+                              dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+            }
+            const int g0 = grow0 + pair * 2;
+            acts[g0] = round_bf16_f32(silu_f(reduce32(ag0)) * reduce32(au0));
+            acts[g0 + 1] = round_bf16_f32(silu_f(reduce32(ag1)) * reduce32(au1));
+        }
+    }
+};
+
+extern "C" void hm_esimd_launch_moe_gu_act_r4(sycl::queue* q, float* acts, const float* x,
+                                              uint64_t b0, uint64_t b1, uint64_t b2, uint64_t b3,
+                                              uint64_t b4, uint64_t b5, uint64_t b6, uint64_t b7,
+                                              int n, int ff, int h, int up_off, int row_bytes,
+                                              float* gu, const float* gil, float* g_gate,
+                                              int sg_off, int shared_act_off) {
+    const size_t wgs = (size_t)((h * ff / 4 + 31) / 32) + 2;
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
+                    MoeGuActIq4R4{acts, x, b0, b1, b2, b3, b4, b5, b6, b7, n, ff, h, up_off,
+                                  row_bytes, gu, gil, g_gate, sg_off, shared_act_off});
+}
+
 // Routed down (Q4_K, K = ff) + shared expert down (Q8_0, K = ff) in one
 // launch. Output layout matches hm_moe_down_routed_v2: rows [0, h*n) are the
 // routed experts (expert e at e*n), rows [h*n, (h+1)*n) the shared expert.

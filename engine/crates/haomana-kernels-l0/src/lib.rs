@@ -210,6 +210,7 @@ mod imp {
         ("_ZTSN7hmesimd12GridTreeTestE", "esimd_grid_tree_test"),
         ("_ZTSN7hmesimd12GridFastTestE", "esimd_grid_fast_test"),
         ("_ZTSN7hmesimd7MoeMegaE", "esimd_moe_mega"),
+        ("_ZTSN7hmesimd13MoeGuActIq4R4E", "esimd_moe_gu_act_r4"),
     ];
     /// Kernel names inside XMX_BIN (SYCL AOT mangled typeinfo names).
     const XMX_KERNEL_NAMES: &[(&str, &str)] = &[
