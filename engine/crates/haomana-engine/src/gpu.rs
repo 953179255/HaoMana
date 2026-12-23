@@ -1557,6 +1557,26 @@ impl Drop for OpGuard {
     }
 }
 
+/// Flush host cache lines for a range read by the GPU over PCIe and fence so
+/// the writes are visible before a device flag is published.
+#[inline]
+fn clflush_host(ptr: *const u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let end = ptr as usize + len;
+        let mut p = (ptr as usize) & !63usize;
+        while p < end {
+            std::arch::x86_64::_mm_clflush(p as *const u8);
+            p += 64;
+        }
+        std::arch::x86_64::_mm_mfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (ptr, len);
+    }
+}
+
 pub struct GpuModel {
     pub model: Model,
     be: Box<L0Backend>,
@@ -1632,6 +1652,17 @@ pub struct GpuModel {
     /// One-token PLE staging slot used by single-token decode (kept allocated
     /// after the batched-prefill buffers are released).
     pinned_ple_dec: u64,
+    /// P0/P1-5 fused MoE mega-kernel barrier counters (device, 256 B, zeroed
+    /// at load) and its launch generation / grid configuration.
+    moe_mega_bar: u64,
+    /// Host-pinned flag raised by the host after writing the CPU-expert
+    /// partial into pinned host memory; the mega-kernel polls it in phase 2
+    /// and reads the partial directly from pinned host memory.
+    moe_mega_hflag: u64,
+    moe_mega_gen: Cell<u32>,
+    moe_mega_grid: u32,
+    moe_mega_spins: u32,
+    moe_mega_on: bool,
     batch_mode: Cell<bool>,
     batch_route_slot: Cell<usize>,
     batch_routes: RefCell<Vec<Vec<u8>>>,
@@ -2884,6 +2915,19 @@ impl GpuModel {
         let pinned_ple_dec = be
             .alloc_host_pinned(n * 4)
             .map_err(|e| format!("alloc pinned ple decode slot: {e}"))?;
+        let moe_mega_bar = be
+            .alloc_device(256)
+            .map_err(|e| format!("alloc moe mega barrier: {e}"))?;
+        let zbar = [0u8; 256];
+        be.copy_h2d_async(moe_mega_bar, zbar.as_ptr(), 256)
+            .map_err(|e| format!("zero moe mega barrier: {e}"))?;
+        let moe_mega_hflag = be
+            .alloc_host_pinned(64)
+            .map_err(|e| format!("alloc moe mega hflag: {e}"))?;
+        unsafe {
+            std::ptr::write_bytes(moe_mega_hflag as *mut u8, 0, 64);
+        }
+        be.sync_inner().map_err(|e| format!("sync moe mega barrier: {e}"))?;
         let pinned_router = be.alloc_host_pinned(cfg.n_expert * 4).map_err(|e| format!("alloc pinned_router: {e}"))?;
         let pinned_bases = be.alloc_host_pinned(topk * 8).map_err(|e| format!("alloc pinned_bases: {e}"))?;
         let pinned_cpu_partial = be.alloc_host_pinned(n * 4).map_err(|e| format!("alloc pinned_cpu_partial: {e}"))?;
@@ -3511,6 +3555,24 @@ impl GpuModel {
             moe_w_dev: Cell::new(moe_w_dev),
             pinned_ple_mt: Cell::new(pinned_ple_mt),
             pinned_ple_dec,
+            moe_mega_bar,
+            moe_mega_hflag,
+            moe_mega_gen: Cell::new(0),
+            moe_mega_grid: std::env::var("HAOMANA_MOE_MEGA_GRID")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(32)
+                .clamp(1, 36),
+            moe_mega_spins: std::env::var("HAOMANA_MOE_MEGA_SPINS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(50_000_000),
+            // Opt-in: default decode is dominated by CPU-expert latency, so
+            // the fused MoE mega-kernel measured ~1 ms/token slower there;
+            // enable with HAOMANA_MOE_MEGA=1 for GPU-only decoding.
+            moe_mega_on: std::env::var("HAOMANA_MOE_MEGA")
+                .map(|v| !matches!(v.trim(), "0" | "false" | "off" | ""))
+                .unwrap_or(false),
             batch_mode: Cell::new(false),
             batch_route_slot: Cell::new(0),
             batch_routes: RefCell::new(Vec::new()),
@@ -8064,8 +8126,78 @@ impl GpuModel {
         self.bar()?;
         self.fm();
 
+        // P1-5 fused MoE mega-kernel: one persistent-grid launch does
+        // gate/up+act, down and combine with software grid barriers. Skipped
+        // when the CPU contributes a partial (use_cpu), where the host needs
+        // to finish the CPU experts before combine and the separate path
+        // overlaps that with the GPU down kernel.
+        let moe_mega = esimd_moe
+            && self.moe_mega_on
+            && h > 0
+            && h <= 8
+            && self.moe_mega_bar != 0;
+        if moe_mega {
+            let bsel = |i: usize| -> u64 { if i < h { hit_bases[i] } else { 0 } };
+            let wsel = |i: usize| -> f32 { if i < h { hit_weights[i] } else { 0.0 } };
+            let gen = self.moe_mega_gen.get().wrapping_add(1);
+            self.moe_mega_gen.set(gen);
+            let mut args = vec![
+                KernelArg::Ptr(ws.acts),
+                KernelArg::Ptr(ws.mixed),
+                KernelArg::U64(bsel(0)),
+                KernelArg::U64(bsel(1)),
+                KernelArg::U64(bsel(2)),
+                KernelArg::U64(bsel(3)),
+                KernelArg::U64(bsel(4)),
+                KernelArg::U64(bsel(5)),
+                KernelArg::U64(bsel(6)),
+                KernelArg::U64(bsel(7)),
+                KernelArg::U32(n as u32),
+                KernelArg::U32(ff as u32),
+                KernelArg::U32(h as u32),
+                KernelArg::U32(info.gate_bytes as u32),
+                KernelArg::U32(info.gate_rb as u32),
+                KernelArg::Ptr(ws.gu),
+                KernelArg::Ptr(lw.gil),
+                KernelArg::Ptr(ws.g_gate),
+                KernelArg::U32((2 * topk * ff) as u32),
+                KernelArg::U32((h * ff) as u32),
+                KernelArg::Ptr(ws.downs),
+                KernelArg::Ptr(mw.down.ptr),
+                KernelArg::U32((info.gate_bytes + info.up_bytes) as u32),
+                KernelArg::U32(mw.down.row_bytes as u32),
+                KernelArg::U32(info.down_rb as u32),
+                KernelArg::Ptr(ws.block_out),
+                KernelArg::Ptr(self.pinned_cpu_partial),
+                KernelArg::U32(use_cpu as u32),
+                KernelArg::F32(wsel(0)),
+                KernelArg::F32(wsel(1)),
+                KernelArg::F32(wsel(2)),
+                KernelArg::F32(wsel(3)),
+                KernelArg::F32(wsel(4)),
+                KernelArg::F32(wsel(5)),
+                KernelArg::F32(wsel(6)),
+                KernelArg::F32(wsel(7)),
+                KernelArg::Ptr(self.moe_mega_bar),
+                KernelArg::U32(gen),
+                KernelArg::U32(self.moe_mega_grid),
+                KernelArg::U32(self.moe_mega_spins),
+                KernelArg::Ptr(self.moe_mega_hflag),
+            ];
+            self.be
+                .launch_wg(
+                    "esimd_moe_mega",
+                    &args,
+                    [self.moe_mega_grid, 1, 1],
+                    32,
+                )
+                .map_err(|e| format!("esimd_moe_mega: {e}"))?;
+            self.fm();
+            self.bar()?;
+            self.fm();
+        }
         // routed gate/up for the h resident experts (compressed [gate(h)|up(h)])
-        if h > 0 && esimd_moe {
+        if h > 0 && esimd_moe && !moe_mega {
             let bsel = |i: usize| -> u64 { if i < h { hit_bases[i] } else { 0 } };
             let args = [
                 KernelArg::Ptr(ws.acts),
@@ -8100,7 +8232,7 @@ impl GpuModel {
             self.fm();
             self.bar()?;
             self.fm();
-        } else if h > 0 {
+        } else if h > 0 && !moe_mega {
             self.be
                 .launch_wg(
                     "hm_moe_gu_routed_v2",
@@ -8128,7 +8260,7 @@ impl GpuModel {
         // With the ESIMD MoE kernels the routed act (inside gate/up) and the
         // shared act + shared gate (extra work-groups of the same kernel) are
         // all done, so the OpenCL act/all launcher is skipped entirely.
-        if !esimd_moe {
+        if !esimd_moe && !moe_mega {
             self.be
                 .launch(
                     "hm_moe_act_all",
@@ -8152,7 +8284,7 @@ impl GpuModel {
             self.fm();
         }
         // routed down (h experts, Q4_K) + shared down (Q8_0) in one launch
-        if esimd_moe {
+        if esimd_moe && !moe_mega {
             let bsel = |i: usize| -> u64 { if i < h { hit_bases[i] } else { 0 } };
             self.be
                 .launch_wg(
@@ -8180,7 +8312,7 @@ impl GpuModel {
                     32,
                 )
                 .map_err(|e| format!("esimd_moe_down: {e}"))?;
-        } else {
+        } else if !moe_mega {
             self.be
                 .launch_wg(
                     "hm_moe_down_routed_v2",
@@ -8214,14 +8346,28 @@ impl GpuModel {
             unsafe {
                 std::ptr::copy_nonoverlapping(partial.as_ptr(), self.pinned_cpu_partial as *mut f32, n);
             }
-            self.be
-                .copy_h2d_async(ws.cpu_partial, self.pinned_cpu_partial as *const u8, n * 4)
-                .map_err(|e| format!("copy cpu partial: {e}"))?;
+            if moe_mega {
+                // The mega-kernel reads the partial directly from pinned host
+                // memory and waits for this host flag in phase 2; publishing
+                // the flag after the partial copy avoids any H2D copy command
+                // (the copy queue may be busy with expert staging) and lets
+                // the CPU experts overlap the whole GPU routed compute.
+                clflush_host(self.pinned_cpu_partial as *const u8, n * 4);
+                let gen = self.moe_mega_gen.get();
+                unsafe {
+                    std::ptr::write_volatile(self.moe_mega_hflag as *mut u32, gen);
+                }
+                clflush_host(self.moe_mega_hflag as *const u8, 4);
+            } else {
+                self.be
+                    .copy_h2d_async(ws.cpu_partial, self.pinned_cpu_partial as *const u8, n * 4)
+                    .map_err(|e| format!("copy cpu partial: {e}"))?;
+            }
         }
         self.fm();
         self.bar()?;
         self.fm();
-        if esimd_moe {
+        if esimd_moe && !moe_mega {
             let wsel = |i: usize| -> f32 { if i < h { hit_weights[i] } else { 0.0 } };
             self.be
                 .launch(
@@ -8246,7 +8392,7 @@ impl GpuModel {
                     [wg(n), 1, 1],
                 )
                 .map_err(|e| format!("hm_moe_combine_v2_args: {e}"))?;
-        } else {
+        } else if !moe_mega {
             self.be
                 .launch(
                     "hm_moe_combine_v2",

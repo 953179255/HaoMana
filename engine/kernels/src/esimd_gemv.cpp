@@ -2127,4 +2127,575 @@ extern "C" void hm_esimd_launch_gemv_mt2(sycl::queue* q, const float* x, float* 
                                  aux1, M, x_stride, y_stride});
 }
 
+
+// ---------------------------------------------------------------- grid barrier diagnostics
+template <esimd::fence_flush_op Op = esimd::fence_flush_op::evict>
+static inline void hm_grid_fence() {
+    esimd::fence<esimd::memory_kind::global, Op, esimd::fence_scope::gpu>();
+}
+
+// Software device-wide barrier over a persistent grid (all work-groups must be
+// co-resident). `target` is the cumulative arrival count to reach on `bar`.
+// Returns false on spin timeout (probe only; production kernels use a safe grid).
+static inline bool hm_grid_bar_wait(uint32_t* bar, uint32_t target, uint32_t max_spins) {
+    esimd::simd<uint32_t, 1> one(1u);
+    esimd::simd_mask<1> m = 1;
+    (void)esimd::atomic_update<esimd::atomic_op::add, uint32_t, 1>(bar, 0u, one, m);
+    for (uint32_t s = 0; s < max_spins; ++s) {
+        auto r = esimd::atomic_update<esimd::atomic_op::load, uint32_t, 1>(bar, 0u, m);
+        if (r[0] >= target) return true;
+    }
+    return false;
+}
+
+
+struct GridAtomicProbe {
+    uint32_t* out;   // [grid*4 + 8]
+    uint32_t* bar;   // [8]
+    uint32_t mode;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int gid = (int)it.get_group(0);
+        const int lid = (int)it.get_local_id(0);
+        if (lid != 0) return;
+        esimd::simd_mask<1> m = 1;
+        if (mode == 0u) {
+            esimd::simd<uint32_t, 1> one(1u);
+            auto old = esimd::atomic_update<esimd::atomic_op::add, uint32_t, 1>(bar, 0u, one, m);
+            out[gid * 4] = old[0];
+            out[gid * 4 + 1] = gid;
+        } else if (mode == 1u) {
+            auto r = esimd::atomic_update<esimd::atomic_op::load, uint32_t, 1>(bar, 0u, m);
+            out[gid * 4] = r[0];
+        } else if (mode == 2u) {
+            uint32_t v = 0;
+            for (uint32_t s = 0; s < 1000u; ++s) {
+                auto r = esimd::atomic_update<esimd::atomic_op::load, uint32_t, 1>(bar, 4u, m);
+                v = r[0];
+                if (v >= 12345u) break;
+            }
+            out[gid * 4] = v;
+        }
+    }
+};
+
+static inline void hm_grid_fence_sel(uint32_t mode) {
+    if (mode == 1u) {
+        esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::evict,
+                     esimd::fence_scope::gpu>();
+    } else if (mode == 2u) {
+        esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none,
+                     esimd::fence_scope::gpu>();
+    } else if (mode == 3u) {
+        esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::invalidate,
+                     esimd::fence_scope::gpu>();
+    } else if (mode == 4u) {
+        esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::clean,
+                     esimd::fence_scope::gpu>();
+    }
+}
+
+struct GridSyncTest {
+    uint32_t* out;
+    uint32_t* bar;
+    uint32_t base;
+    uint32_t grid;
+    uint32_t iters;
+    uint32_t max_spins;
+    uint32_t opts;   // bits0-7 poll backoff loops
+    uint32_t pre_mode;   // 0 off, 1 evict, 2 none, 3 invalidate, 4 clean
+    uint32_t post_mode;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int gid = (int)it.get_group(0);
+        const int lid = (int)it.get_local_id(0);
+        const int gtid = gid * 32 + lid;
+        const uint32_t delay = opts & 0xffu;
+        out[gtid] = base + 7u + (uint32_t)gid;
+        uint32_t ok = 1u;
+        uint32_t target = base + grid;
+        uint32_t acc = 1u;
+        for (uint32_t b = 0; b < iters; ++b) {
+            hm_grid_fence_sel(pre_mode);
+            if (lid == 0) {
+                esimd::simd<uint32_t, 1> one(1u);
+                esimd::simd_mask<1> m = 1;
+                (void)esimd::atomic_update<esimd::atomic_op::add, uint32_t, 1>(bar, 0u, one, m);
+                bool done = false;
+                for (uint32_t s = 0; s < max_spins; ++s) {
+                    auto r = esimd::atomic_update<esimd::atomic_op::load, uint32_t, 1>(bar, 0u, m);
+                    if (r[0] >= target) {
+                        done = true;
+                        break;
+                    }
+                    for (uint32_t d = 0; d < delay; ++d) {
+                        acc = acc * 1664525u + 1013904223u;
+                    }
+                }
+                if (!done) ok = 2u;
+            }
+            __esimd_barrier();
+            hm_grid_fence_sel(post_mode);
+            target += grid;
+        }
+        if (iters > 0) {
+            const int ngid = (gid + 1) % (int)grid;
+            const int nlid = (lid + 1) & 31;
+            const uint32_t nv = out[ngid * 32 + nlid];
+            if (nv != base + 7u + (uint32_t)ngid) ok = 3u;
+        }
+        if (lid == 0) {
+            out[grid * 32 + gid] = ok;
+            out[grid * 32 + grid] = acc;
+        }
+    }
+};
+
+// Hierarchical barrier probe: per-group counters (8 WGs/group) -> one global
+// counter -> release word. bar layout: [0..64) group counters (stride 16 u32),
+// [64] global arrival, [80] release.
+struct GridFastTest {
+    uint32_t* out;
+    uint32_t* bar;
+    uint32_t base;
+    uint32_t grid;
+    uint32_t iters;
+    uint32_t max_spins;
+    uint32_t pre_mode;
+    uint32_t post_mode;
+    uint32_t mode;  // 0 tree-release, 1 add-only (no wait)
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<64>();
+        const int gid = (int)it.get_group(0);
+        const int lid = (int)it.get_local_id(0);
+        const int gtid = gid * 32 + lid;
+        out[gtid] = base + 7u + (uint32_t)gid;
+        uint32_t ok = 1u;
+        uint32_t target = base + grid;
+        const uint32_t ng = grid / 8u;
+        // bar layout (u32): [0..128) group counters stride 16; [128] global;
+        // [256..) release flags stride 4.
+        uint32_t* global = bar + 128;
+        uint32_t* rel = bar + 256;
+        for (uint32_t b = 0; b < iters; ++b) {
+            if (mode == 2u) {
+                __esimd_barrier();
+                hm_grid_fence_sel(post_mode);
+                target += grid;
+                continue;
+            }
+            if (mode == 3u) {
+                if (lid == 0) {
+                    esimd::simd<uint32_t, 1> one(1u);
+                    esimd::simd_mask<1> m = 1;
+                    (void)esimd::atomic_update<esimd::atomic_op::add, uint32_t, 1>(bar + gid * 16u, 0u, one, m);
+                }
+                __esimd_barrier();
+                hm_grid_fence_sel(post_mode);
+                target += grid;
+                continue;
+            }
+            hm_grid_fence_sel(pre_mode);
+            if (lid == 0) {
+                esimd::simd<uint32_t, 1> one(1u);
+                esimd::simd_mask<1> m = 1;
+                const uint32_t g = (uint32_t)gid >> 3;
+                uint32_t* gc = bar + g * 16u;
+                auto old = esimd::atomic_update<esimd::atomic_op::add, uint32_t, 1>(gc, 0u, one, m);
+                uint32_t is_last = 0u;
+                if (((old[0] + 1u) & 7u) == 0u) {
+                    auto og = esimd::atomic_update<esimd::atomic_op::add, uint32_t, 1>(global, 0u, one, m);
+                    if (((og[0] + 1u) % ng) == 0u) is_last = 1u;
+                }
+                esimd::slm_scalar_store<uint32_t>((uint32_t)0, is_last);
+            }
+            __esimd_barrier();
+            const uint32_t is_last = esimd::slm_scalar_load<uint32_t>((uint32_t)0);
+            if (is_last != 0u && mode == 0u) {
+                if ((uint32_t)lid < grid) {
+                    rel[lid * 4u] = target;
+                }
+            }
+            if (mode == 0u && lid == 0) {
+                bool done = false;
+                esimd::simd_mask<1> m = 1;
+                for (uint32_t s = 0; s < max_spins; ++s) {
+                    auto r = esimd::atomic_update<esimd::atomic_op::load, uint32_t, 1>(rel + gid * 4u, 0u, m);
+                    if (r[0] >= target) { done = true; break; }
+                }
+                if (!done) ok = 2u;
+            }
+            __esimd_barrier();
+            hm_grid_fence_sel(post_mode);
+            target += grid;
+        }
+        if (iters > 0) {
+            const int ngid = (gid + 1) % (int)grid;
+            const int nlid = (lid + 1) & 31;
+            const uint32_t nv = out[ngid * 32 + nlid];
+            if (nv != base + 7u + (uint32_t)ngid) ok = 3u;
+        }
+        if (lid == 0) out[grid * 32 + gid] = ok;
+    }
+};
+
+struct GridTreeTest {
+    uint32_t* out;
+    uint32_t* bar;
+    uint32_t base;
+    uint32_t grid;
+    uint32_t iters;
+    uint32_t max_spins;
+    uint32_t pre_mode;
+    uint32_t post_mode;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int gid = (int)it.get_group(0);
+        const int lid = (int)it.get_local_id(0);
+        const int gtid = gid * 32 + lid;
+        out[gtid] = base + 7u + (uint32_t)gid;
+        uint32_t ok = 1u;
+        uint32_t target = base + grid;
+        const uint32_t ng = grid / 8u;
+        for (uint32_t b = 0; b < iters; ++b) {
+            hm_grid_fence_sel(pre_mode);
+            if (lid == 0) {
+                esimd::simd<uint32_t, 1> one(1u);
+                esimd::simd_mask<1> m = 1;
+                const uint32_t g = (uint32_t)gid >> 3;
+                uint32_t* gc = bar + g * 16u;
+                auto old = esimd::atomic_update<esimd::atomic_op::add, uint32_t, 1>(gc, 0u, one, m);
+                if (((old[0] + 1u) & 7u) == 0u) {
+                    auto og = esimd::atomic_update<esimd::atomic_op::add, uint32_t, 1>(bar + 64, 0u, one, m);
+                    if (((og[0] + 1u) % ng) == 0u) {
+                        esimd::simd<uint32_t, 1> tv(target);
+                        (void)esimd::atomic_update<esimd::atomic_op::xchg, uint32_t, 1>(bar + 80, 0u, tv, m);
+                    }
+                }
+                bool done = false;
+                for (uint32_t s = 0; s < max_spins; ++s) {
+                    auto r = esimd::atomic_update<esimd::atomic_op::load, uint32_t, 1>(bar + 80, 0u, m);
+                    if (r[0] >= target) {
+                        done = true;
+                        break;
+                    }
+                }
+                if (!done) ok = 2u;
+            }
+            esimd::barrier();
+            hm_grid_fence_sel(post_mode);
+            target += grid;
+        }
+        if (iters > 0) {
+            const int ngid = (gid + 1) % (int)grid;
+            const int nlid = (lid + 1) & 31;
+            const uint32_t nv = out[ngid * 32 + nlid];
+            if (nv != base + 7u + (uint32_t)ngid) ok = 3u;
+        }
+        if (lid == 0) out[grid * 32 + gid] = ok;
+    }
+};
+
+extern "C" void hm_esimd_launch_grid_sync_test(sycl::queue* q, uint32_t* out, uint32_t* bar,
+                                               uint32_t base, uint32_t grid, uint32_t iters,
+                                               uint32_t max_spins, uint32_t opts,
+                                               uint32_t pre_mode, uint32_t post_mode) {
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t)grid * 32), sycl::range<1>(32)),
+                    GridSyncTest{out, bar, base, grid, iters, max_spins, opts, pre_mode,
+                                 post_mode});
+}
+
+extern "C" void hm_esimd_launch_grid_tree_test(sycl::queue* q, uint32_t* out, uint32_t* bar,
+                                               uint32_t base, uint32_t grid, uint32_t iters,
+                                               uint32_t max_spins, uint32_t pre_mode,
+                                               uint32_t post_mode) {
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t)grid * 32), sycl::range<1>(32)),
+                    GridTreeTest{out, bar, base, grid, iters, max_spins, pre_mode, post_mode});
+}
+
+
+extern "C" void hm_esimd_launch_grid_atomic_probe(sycl::queue* q, uint32_t* out, uint32_t* bar,
+                                                  uint32_t mode, uint32_t grid) {
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t)grid * 32), sycl::range<1>(32)),
+                    GridAtomicProbe{out, bar, mode});
+}
+
+
+// ---------------------------------------------------------------- fused MoE mega-kernel
+// One persistent launch per MoE layer: routed/shared gate+up+act (phase 0),
+// routed/shared down (phase 1) and combine (phase 2), separated by software
+// grid barriers over the co-resident persistent grid. Arithmetic per element
+// matches the separate esimd_moe_gu_act / esimd_moe_down /
+// hm_moe_combine_v2_args kernels exactly.
+static inline bool hm_mega_wait(uint32_t* ctr, uint32_t target, uint32_t max_spins) {
+    esimd::simd<uint32_t, 1> one(1u);
+    esimd::simd_mask<1> m = 1;
+    (void)esimd::atomic_update<esimd::atomic_op::add, uint32_t, 1>(ctr, 0u, one, m);
+    for (uint32_t s = 0; s < max_spins; ++s) {
+        auto r = esimd::atomic_update<esimd::atomic_op::load, uint32_t, 1>(ctr, 0u, m);
+        if (r[0] >= target) return true;
+    }
+    return false;
+}
+
+struct MoeMega {
+    float* acts;
+    const float* x;
+    uint64_t b0, b1, b2, b3, b4, b5, b6, b7;
+    int n, ff, h, up_off, row_bytes;
+    float* gu;
+    const float* gil;
+    float* g_gate;
+    int sg_off, shared_act_off;
+    float* downs;
+    const uint8_t* shared_w;
+    int down_off, shared_row_bytes, row_bytes_down;
+    float* y;
+    const float* cpu_partial;
+    int use_cpu;
+    float w0, w1, w2, w3, w4, w5, w6, w7;
+    uint32_t* bar;
+    uint32_t gen, grid, max_spins;
+    uint32_t* flag;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<1024 + 128>();
+        const int gid = (int)it.get_group(0);
+        const int lid = (int)it.get_local_id(0);
+        const int tid = gid * 32 + lid;
+        const uint32_t stride = grid * 32u;
+        const uint32_t target = gen * grid;
+        uint32_t ok = 1u;
+
+        lut_init(lid);
+        esimd::barrier();
+
+        // Shared-expert gate scalar: sigmoid(dot(mixed, gil)) (WG 0, same
+        // reduction order as the tail work-group of esimd_moe_gu_act).
+        if (gid == 0) {
+            float acc = 0.0f;
+            for (int i = lid; i < n; i += 32) acc += x[i] * gil[i];
+            esimd::slm_scalar_store<float>((uint32_t)(1024 + lid * 4), acc);
+            esimd::barrier();
+            if (lid == 0) {
+                float tot = 0.0f;
+                for (int t = 0; t < 32; ++t) tot += esimd::slm_scalar_load<float>((uint32_t)(1024 + t * 4));
+                g_gate[0] = 1.0f / (1.0f + esimd::exp(-tot));
+            }
+        }
+
+        // Phase 0: routed gate/up + SiLU*up (2 rows per work item), shared act.
+        {
+            const int half = (h * ff) >> 1;
+            for (int t = tid; t < half + ff; t += (int)stride) {
+                if (t < half) {
+                    const int grow = t * 2;
+                    const int e = grow / ff;
+                    const int rr = grow - e * ff;
+                    uint64_t base = b0;
+                    switch (e) {
+                        case 1: base = b1; break;
+                        case 2: base = b2; break;
+                        case 3: base = b3; break;
+                        case 4: base = b4; break;
+                        case 5: base = b5; break;
+                        case 6: base = b6; break;
+                        case 7: base = b7; break;
+                        default: break;
+                    }
+                    const uint8_t* wg0 = (const uint8_t*)(base + (uint64_t)rr * (uint64_t)row_bytes);
+                    const uint8_t* wg1 = wg0 + row_bytes;
+                    const uint8_t* wu0 = wg0 + up_off;
+                    const uint8_t* wu1 = wg1 + up_off;
+                    esimd::simd<float, 32> ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+                    const int nb = n >> 8;
+                    for (int bi = 0; bi < nb; ++bi) {
+                        const size_t bo = (size_t)bi * 136u;
+                        esimd::simd<uint8_t, 8> Hg0 = esimd::block_load<uint8_t, 8>(wg0 + bo, kW8);
+                        esimd::simd<uint8_t, 8> Hu0 = esimd::block_load<uint8_t, 8>(wu0 + bo, kW8);
+                        esimd::simd<uint8_t, 8> Hg1 = esimd::block_load<uint8_t, 8>(wg1 + bo, kW8);
+                        esimd::simd<uint8_t, 8> Hu1 = esimd::block_load<uint8_t, 8>(wu1 + bo, kW8);
+                        const float dg0 = h2f(get_u16<0>(Hg0));
+                        const float du0 = h2f(get_u16<0>(Hu0));
+                        const float dg1 = h2f(get_u16<0>(Hg1));
+                        const float du1 = h2f(get_u16<0>(Hu1));
+                        const uint32_t shg0 = get_u16<2>(Hg0), shu0 = get_u16<2>(Hu0);
+                        const uint32_t shg1 = get_u16<2>(Hg1), shu1 = get_u16<2>(Hu1);
+                        esimd::simd<uint8_t, 128> qsg0 = esimd::block_load<uint8_t, 128>(wg0 + bo + 8, kW8);
+                        esimd::simd<uint8_t, 128> qsu0 = esimd::block_load<uint8_t, 128>(wu0 + bo + 8, kW8);
+                        esimd::simd<uint8_t, 128> qsg1 = esimd::block_load<uint8_t, 128>(wg1 + bo + 8, kW8);
+                        esimd::simd<uint8_t, 128> qsu1 = esimd::block_load<uint8_t, 128>(wu1 + bo + 8, kW8);
+                        const float* xb = x + (size_t)bi * 256u;
+                        iq4_sub2x2<0>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0, dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+                        iq4_sub2x2<1>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0, dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+                        iq4_sub2x2<2>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0, dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+                        iq4_sub2x2<3>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0, dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+                        iq4_sub2x2<4>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0, dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+                        iq4_sub2x2<5>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0, dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+                        iq4_sub2x2<6>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0, dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+                        iq4_sub2x2<7>(qsg0, qsu0, qsg1, qsu1, Hg0, Hu0, Hg1, Hu1, dg0, shg0, du0, shu0, dg1, shg1, du1, shu1, xb, ag0, au0, ag1, au1);
+                    }
+                    acts[grow] = round_bf16_f32(silu_f(reduce32(ag0)) * reduce32(au0));
+                    acts[grow + 1] = round_bf16_f32(silu_f(reduce32(ag1)) * reduce32(au1));
+                } else {
+                    const int j = t - half;
+                    const float g = gu[sg_off + j];
+                    const float u = gu[sg_off + ff + j];
+                    acts[shared_act_off + j] = round_bf16_f32(silu_f(g) * u);
+                }
+            }
+        }
+
+        hm_grid_fence_sel(1);
+        if (lid == 0) {
+            if (!hm_mega_wait(bar, target, max_spins)) ok = 0u;
+        }
+        __esimd_barrier();
+        hm_grid_fence_sel(2);
+
+        // Phase 1: routed (Q4_K, 4 rows/item) + shared (Q8_0) down.
+        {
+            const int routed = h * n;
+            const int total = routed + n;
+            const int items = total >> 2;
+            for (int item = tid; item < items; item += (int)stride) {
+                const int row0 = item * 4;
+                if (row0 < routed) {
+                    const int e = row0 / n;
+                    const int rr = row0 - e * n;
+                    uint64_t bex = b0;
+                    switch (e) {
+                        case 1: bex = b1; break;
+                        case 2: bex = b2; break;
+                        case 3: bex = b3; break;
+                        case 4: bex = b4; break;
+                        case 5: bex = b5; break;
+                        case 6: bex = b6; break;
+                        case 7: bex = b7; break;
+                        default: break;
+                    }
+                    const uint8_t* base = (const uint8_t*)(bex + (uint64_t)down_off);
+                    const size_t rs = (size_t)rr * (size_t)row_bytes_down;
+                    const uint8_t* w0 = base + rs;
+                    const uint8_t* w1 = w0 + row_bytes_down;
+                    const uint8_t* w2 = w1 + row_bytes_down;
+                    const uint8_t* w3 = w2 + row_bytes_down;
+                    const float* xb = acts + (size_t)e * (size_t)ff;
+                    esimd::simd<float, 32> a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                    const int nb = ff >> 8;
+                    for (int bi = 0; bi < nb; ++bi) {
+                        const size_t bo = (size_t)bi * 144u;
+                        q4k_block4(w0 + bo, w1 + bo, w2 + bo, w3 + bo, xb + (size_t)bi * 256u,
+                                   a0, a1, a2, a3);
+                    }
+                    downs[row0] = reduce32(a0);
+                    downs[row0 + 1] = reduce32(a1);
+                    downs[row0 + 2] = reduce32(a2);
+                    downs[row0 + 3] = reduce32(a3);
+                } else {
+                    const int s0 = row0 - routed;
+                    const float* xb = acts + (size_t)h * (size_t)ff;
+                    const int ng = ff >> 8;
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const uint8_t* wrow = shared_w + (size_t)(s0 + r) * (size_t)shared_row_bytes;
+                        esimd::simd<float, 32> acc = 0.0f;
+                        q8_groups<1>(wrow, xb, 0, ng, 1, &acc);
+                        downs[row0 + r] = reduce32(acc);
+                    }
+                }
+            }
+        }
+
+        hm_grid_fence_sel(1);
+        if (lid == 0) {
+            if (!hm_mega_wait(bar + 16, target, max_spins)) ok = 0u;
+        }
+        __esimd_barrier();
+        hm_grid_fence_sel(2);
+
+        // Phase 2: if CPU contributed a partial, wait until the host has
+        // written it into pinned host memory and raised the host-pinned flag.
+        // Only WG 0 polls the (slow PCIe) host flag; it then releases the
+        // other work-groups through a device release word polled in L2.
+        if (use_cpu) {
+            if (lid == 0) {
+                esimd::simd_mask<1> m = 1;
+                uint32_t acc = 7u;
+                if (gid == 0) {
+                    const uint32_t cap = max_spins < 2000000u ? max_spins : 2000000u;
+                    bool done = false;
+                    static constexpr auto kUnc = esimd::properties{
+                        esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                        esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+                    esimd::simd<uint32_t, 1> zero_off(0u);
+                    for (uint32_t s = 0; s < cap; ++s) {
+                        auto r = esimd::atomic_update<esimd::atomic_op::load, uint32_t, 1>(
+                            flag, zero_off, m, kUnc);
+                        if (r[0] >= gen) {
+                            done = true;
+                            break;
+                        }
+                        for (int d = 0; d < 256; ++d) acc = acc * 1664525u + 1013904223u;
+                    }
+                    if (!done) ok = 0u;
+                    esimd::simd<uint32_t, 1> tv(gen);
+                    (void)esimd::atomic_update<esimd::atomic_op::xchg, uint32_t, 1>(bar + 36, 0u, tv, m);
+                    bar[40] = acc;
+                } else {
+                    bool done = false;
+                    for (uint32_t s = 0; s < max_spins; ++s) {
+                        auto r = esimd::atomic_update<esimd::atomic_op::load, uint32_t, 1>(bar + 36, 0u, m);
+                        if (r[0] >= gen) {
+                            done = true;
+                            break;
+                        }
+                    }
+                    if (!done) ok = 0u;
+                }
+            }
+            __esimd_barrier();
+            hm_grid_fence_sel(3);
+        }
+        // Phase 2: combine (same order as hm_moe_combine_v2_args).
+        {
+            for (int j = tid; j < n; j += (int)stride) {
+                float v = downs[(size_t)h * n + j] * g_gate[0];
+                if (h > 0) v += w0 * downs[j];
+                if (h > 1) v += w1 * downs[(size_t)n + j];
+                if (h > 2) v += w2 * downs[(size_t)2 * n + j];
+                if (h > 3) v += w3 * downs[(size_t)3 * n + j];
+                if (h > 4) v += w4 * downs[(size_t)4 * n + j];
+                if (h > 5) v += w5 * downs[(size_t)5 * n + j];
+                if (h > 6) v += w6 * downs[(size_t)6 * n + j];
+                if (h > 7) v += w7 * downs[(size_t)7 * n + j];
+                if (use_cpu) v += cpu_partial[j];
+                y[j] = round_bf16_f32(v);
+            }
+        }
+        if (lid == 0 && ok == 0u) bar[32] = 1u;
+    }
+};
+
+extern "C" void hm_esimd_launch_moe_mega(
+    sycl::queue* q, float* acts, const float* x, uint64_t b0, uint64_t b1, uint64_t b2,
+    uint64_t b3, uint64_t b4, uint64_t b5, uint64_t b6, uint64_t b7, int n, int ff, int h,
+    int up_off, int row_bytes, float* gu, const float* gil, float* g_gate, int sg_off,
+    int shared_act_off, float* downs, const uint8_t* shared_w, int down_off,
+    int shared_row_bytes, int row_bytes_down, float* y, const float* cpu_partial, int use_cpu,
+    float w0, float w1, float w2, float w3, float w4, float w5, float w6, float w7,
+    uint32_t* bar, uint32_t gen, uint32_t grid, uint32_t max_spins, uint32_t* flag) {
+    if (grid == 0u || grid > 36u) grid = 32u;
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t)grid * 32), sycl::range<1>(32)),
+                    MoeMega{acts, x, b0, b1, b2, b3, b4, b5, b6, b7, n, ff, h, up_off,
+                            row_bytes, gu, gil, g_gate, sg_off, shared_act_off, downs, shared_w,
+                            down_off, shared_row_bytes, row_bytes_down, y, cpu_partial, use_cpu,
+                            w0, w1, w2, w3, w4, w5, w6, w7, bar, gen, grid, max_spins, flag});
+}
+
+extern "C" void hm_esimd_launch_grid_fast_test(sycl::queue* q, uint32_t* out, uint32_t* bar,
+                                              uint32_t base, uint32_t grid, uint32_t iters,
+                                              uint32_t max_spins, uint32_t pre_mode,
+                                              uint32_t post_mode, uint32_t mode) {
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t)grid * 32), sycl::range<1>(32)),
+                    GridFastTest{out, bar, base, grid, iters, max_spins, pre_mode, post_mode, mode});
+}
+
 }  // namespace hmesimd

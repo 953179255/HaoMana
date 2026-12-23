@@ -203,6 +203,11 @@ mod imp {
         ("_ZTSN7hmesimd13DenseGemvQ8R2E", "esimd_q8_r2"),
         ("_ZTSN7hmesimd16DenseGemvBatch2RILi0EEE", "esimd_batch_q8_r2"),
         ("_ZTSN7hmesimd16DenseGemvBatch2RILi1EEE", "esimd_batch_q5k_r2"),
+        ("_ZTSN7hmesimd12GridSyncTestE", "esimd_grid_sync_test"),
+        ("_ZTSN7hmesimd15GridAtomicProbeE", "esimd_grid_atomic_probe"),
+        ("_ZTSN7hmesimd12GridTreeTestE", "esimd_grid_tree_test"),
+        ("_ZTSN7hmesimd12GridFastTestE", "esimd_grid_fast_test"),
+        ("_ZTSN7hmesimd7MoeMegaE", "esimd_moe_mega"),
     ];
     /// Kernel names inside XMX_BIN (SYCL AOT mangled typeinfo names).
     const XMX_KERNEL_NAMES: &[(&str, &str)] = &[
@@ -880,6 +885,17 @@ mod imp {
         }
         pub fn core_clock_rate(&self) -> u32 {
             self.props.core_clock_rate
+        }
+        /// Basic hardware geometry from zeDeviceGetProperties.
+        pub fn hw_props(&self) -> (u32, u32, u32, u32, u32, u32) {
+            (
+                self.props.core_clock_rate,
+                self.props.num_threads_per_eu,
+                self.props.physical_eu_simd_width,
+                self.props.num_eus_per_subslice,
+                self.props.num_subslices_per_slice,
+                self.props.num_slices,
+            )
         }
 
         /// Pinned host allocation with an explicit `ze_host_mem_alloc_flags_t` (for bandwidth experiments).
