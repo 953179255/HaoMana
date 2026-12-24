@@ -24,9 +24,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
-const OPEN_THINK: &str = "<\x74hink>";
-const CLOSE_THINK: &str = "</\x74hink>";
-
 fn find_trunk(p: &Path) -> PathBuf {
     if p.is_dir() {
         for name in ["trunk40-UD-IQ4_XS.gguf", "trunk40.gguf"] {
@@ -136,50 +133,398 @@ fn sample(logits: &[f32], temp: f32, rng: &mut Rng) -> u32 {
     })
 }
 
-fn content_text(v: &Value) -> String {
+/// Python-style `json.dumps(v, ensure_ascii=False)` — the Jinja `tojson`
+/// filter the Qwen4 chat template uses for tool specs.
+fn json_py(v: &Value) -> String {
     match v {
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join(""),
-        _ => String::new(),
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()),
+        Value::Array(a) => format!("[{}]", a.iter().map(json_py).collect::<Vec<_>>().join(", ")),
+        Value::Object(o) => format!(
+            "{{{}}}",
+            o.iter()
+                .map(|(k, v)| format!(
+                    "{}: {}",
+                    serde_json::to_string(k).unwrap_or_default(),
+                    json_py(v)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 
-/// Qwen4 chat template (the `tokenizer.chat_template` GGUF metadata), text/off-thinking path.
-fn render_chat(msgs: &[Value], thinking: bool) -> String {
-    let effort = if thinking { "high" } else { "off" };
-    let mut s = format!("<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n");
-    for m in msgs {
-        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
-        let content = content_text(m.get("content").unwrap_or(&Value::Null));
-        match role {
-            "assistant" => {
-                let reasoning = m
-                    .get("reasoning_content")
-                    .or_else(|| m.get("reasoning"))
-                    .map(content_text)
-                    .unwrap_or_default();
-                s.push_str("<|im_start|>assistant\n");
-                s.push_str(OPEN_THINK);
-                s.push_str(&reasoning);
-                s.push_str(CLOSE_THINK);
-                s.push_str(&content);
-                s.push_str("<|im_end|>\n");
-            }
-            _ => {
-                s.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
-            }
+/// Prompt piece. `Lit` is template text, tokenized with special tokens
+/// recognized (`<|im_start|>`, `<think>`, `<tool_call>`, ...). `Data` is
+/// message data (user/tool text, tool arguments), tokenized with special
+/// recognition disabled — exactly like the template's `allow_special=false`
+/// data encoding, so message text can never inject control tokens.
+enum Seg {
+    Lit(String),
+    Data(String),
+}
+
+impl Seg {
+    fn text(&self) -> &str {
+        match self {
+            Seg::Lit(t) | Seg::Data(t) => t,
         }
     }
-    s.push_str("<|im_start|>assistant\n");
-    s.push_str(OPEN_THINK);
-    if effort == "off" {
-        s.push_str(CLOSE_THINK);
+    fn text_mut(&mut self) -> &mut String {
+        match self {
+            Seg::Lit(t) | Seg::Data(t) => t,
+        }
     }
-    s
+}
+
+fn push_seg(out: &mut Vec<Seg>, is_lit: bool, s: &str) {
+    if s.is_empty() {
+        return;
+    }
+    match (out.last_mut(), is_lit) {
+        (Some(Seg::Lit(t)), true) | (Some(Seg::Data(t)), false) => t.push_str(s),
+        _ => out.push(if is_lit { Seg::Lit(s.to_string()) } else { Seg::Data(s.to_string()) }),
+    }
+}
+fn lit(out: &mut Vec<Seg>, s: &str) {
+    push_seg(out, true, s);
+}
+fn data(out: &mut Vec<Seg>, s: &str) {
+    push_seg(out, false, s);
+}
+fn extend_segs(out: &mut Vec<Seg>, more: Vec<Seg>) {
+    for s in more {
+        match s {
+            Seg::Lit(t) => lit(out, &t),
+            Seg::Data(t) => data(out, &t),
+        }
+    }
+}
+
+/// Trim leading/trailing whitespace (Jinja `| trim`) while preserving kinds.
+fn trim_segs(mut v: Vec<Seg>) -> Vec<Seg> {
+    loop {
+        let Some(first) = v.first() else { break };
+        let n = first.text().len() - first.text().trim_start().len();
+        if n == 0 {
+            break;
+        }
+        let empty = {
+            let t = v[0].text_mut();
+            *t = t[n..].to_string();
+            t.is_empty()
+        };
+        if empty {
+            v.remove(0);
+        } else {
+            break;
+        }
+    }
+    loop {
+        let Some(last) = v.last() else { break };
+        let n = last.text().trim_end().len();
+        if n == last.text().len() {
+            break;
+        }
+        let empty = {
+            let t = v.last_mut().unwrap().text_mut();
+            t.truncate(n);
+            t.is_empty()
+        };
+        if empty {
+            v.pop();
+        } else {
+            break;
+        }
+    }
+    v
+}
+
+fn render_content(v: Option<&Value>) -> Vec<Seg> {
+    let mut out = Vec::new();
+    match v {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => data(&mut out, s),
+        Some(Value::Array(items)) => {
+            for it in items {
+                match it {
+                    Value::String(s) => data(&mut out, s),
+                    Value::Object(o) => {
+                        let ty = o.get("type").and_then(Value::as_str).unwrap_or("");
+                        match ty {
+                            "text" => {
+                                if let Some(t) = o.get("text").and_then(Value::as_str) {
+                                    data(&mut out, t);
+                                }
+                            }
+                            "image" | "image_url" => {
+                                lit(&mut out, "<|vision_start|><|image_pad|><|vision_end|>")
+                            }
+                            "video" | "video_url" => {
+                                lit(&mut out, "<|vision_start|><|video_pad|><|vision_end|>")
+                            }
+                            "audio" | "audio_url" => {
+                                lit(&mut out, "<|audio_start|><|audio_pad|><|audio_end|>")
+                            }
+                            _ => {}
+                        }
+                    }
+                    other => data(&mut out, &json_py(other)),
+                }
+            }
+        }
+        Some(other) => data(&mut out, &json_py(other)),
+    }
+    out
+}
+
+fn render_reasoning(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => {
+            let mut s = String::new();
+            for it in items {
+                match it {
+                    Value::String(x) => s.push_str(x),
+                    Value::Object(o) => {
+                        let ty = o.get("type").and_then(Value::as_str);
+                        if ty.is_none() || ty == Some("text") {
+                            if let Some(t) = o.get("text").and_then(Value::as_str) {
+                                s.push_str(t);
+                            }
+                        } else {
+                            s.push_str(&json_py(it));
+                        }
+                    }
+                    other => s.push_str(&json_py(other)),
+                }
+            }
+            s
+        }
+        Some(other) => json_py(other),
+    }
+}
+
+fn render_tools(tools: &[Value], out: &mut Vec<Seg>) {
+    lit(
+        out,
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for tool in tools {
+        let Some(o) = tool.as_object() else { continue };
+        let norm = if o.get("type").and_then(Value::as_str) == Some("function") && o.contains_key("function") {
+            tool.clone()
+        } else if let Some(f) = o.get("function") {
+            serde_json::json!({"type": "function", "function": f.clone()})
+        } else {
+            serde_json::json!({"type": "function", "function": tool.clone()})
+        };
+        data(out, &json_py(&norm));
+        lit(out, "\n");
+    }
+    lit(
+        out,
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n\
+         <tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n\
+         {parameter-value}\n</parameter>\n</function>\n</tool_call>",
+    );
+}
+
+fn render_tool_calls(calls: &[Value], out: &mut Vec<Seg>) {
+    for call in calls {
+        let f = call.get("function");
+        let (name, args) = if f.map(Value::is_object).unwrap_or(false) {
+            let f = f.unwrap();
+            (
+                f.get("name").and_then(Value::as_str).unwrap_or(""),
+                f.get("arguments"),
+            )
+        } else {
+            (
+                call.get("name").and_then(Value::as_str).unwrap_or(""),
+                call.get("arguments"),
+            )
+        };
+        lit(out, "<tool_call>\n<function=");
+        data(out, name);
+        lit(out, ">\n");
+        // OpenAI sends `arguments` as a JSON string; the template expects a dict.
+        let parsed_args: Option<Value> = match args {
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok().filter(Value::is_object),
+            Some(v) if v.is_object() => Some(v.clone()),
+            _ => None,
+        };
+        if let Some(Value::Object(o)) = parsed_args {
+            for (k, v) in &o {
+                lit(out, "<parameter=");
+                data(out, k);
+                lit(out, ">\n");
+                match v {
+                    Value::String(s) => data(out, s),
+                    other => data(out, &json_py(other)),
+                }
+                lit(out, "\n</parameter>\n");
+            }
+        }
+        lit(out, "</function>\n</tool_call>");
+    }
+}
+
+/// Template tool-result ordering: consecutive text-only tool messages are
+/// sorted by their position in the preceding assistant's `tool_calls` ids when
+/// every `tool_call_id` resolves; otherwise the original order is kept.
+fn order_messages(msgs: &[Value]) -> Vec<Value> {
+    fn flush(out: &mut Vec<Value>, pending: &mut Vec<(Option<usize>, Value)>, unresolved: bool) {
+        if !unresolved {
+            pending.sort_by_key(|(pos, _)| pos.unwrap_or(usize::MAX));
+        }
+        for (_, m) in pending.drain(..) {
+            out.push(m);
+        }
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let mut call_ids: Vec<String> = Vec::new();
+    let mut pending: Vec<(Option<usize>, Value)> = Vec::new();
+    let mut unresolved = false;
+    for m in msgs.iter().chain(std::iter::once(&Value::Null)) {
+        let is_tool = m.get("role").and_then(Value::as_str) == Some("tool");
+        if !is_tool {
+            flush(&mut out, &mut pending, unresolved);
+            unresolved = false;
+            if m.is_null() {
+                continue;
+            }
+            if m.get("role").and_then(Value::as_str) == Some("assistant") {
+                call_ids.clear();
+                if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
+                    for c in tcs {
+                        if let Some(id) = c.get("id").filter(|v| !v.is_null()) {
+                            let s = match id {
+                                Value::String(s) => s.clone(),
+                                other => json_py(other),
+                            };
+                            call_ids.push(s);
+                        }
+                    }
+                }
+            }
+            out.push(m.clone());
+        } else {
+            let cid = m.get("tool_call_id").and_then(|v| {
+                if v.is_null() {
+                    None
+                } else {
+                    Some(match v {
+                        Value::String(s) => s.clone(),
+                        other => json_py(other),
+                    })
+                }
+            });
+            let pos = cid.as_ref().and_then(|c| call_ids.iter().position(|x| x == c));
+            if pos.is_none() {
+                unresolved = true;
+            }
+            pending.push((pos, m.clone()));
+        }
+    }
+    out
+}
+
+/// Qwen4 chat template (mirrors the `tokenizer.chat_template` GGUF metadata):
+/// reasoning-effort system header, tools block, message rendering (including
+/// assistant `tool_calls` and `tool` results) and the generation prompt.
+fn render_chat(
+    msgs: &[Value],
+    tools: &[Value],
+    thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Vec<Seg> {
+    let effort = if thinking {
+        match reasoning_effort {
+            Some("xhigh") | Some("low") => reasoning_effort.unwrap(),
+            _ => "high",
+        }
+    } else {
+        "off"
+    };
+    let mut out: Vec<Seg> = Vec::new();
+    lit(&mut out, "<|im_start|>system\n");
+    data(&mut out, &format!("Reasoning effort is set to {effort}."));
+    if !tools.is_empty() {
+        lit(&mut out, "\n\n");
+        render_tools(tools, &mut out);
+    }
+    lit(&mut out, "<|im_end|>\n");
+
+    for m in &order_messages(msgs) {
+        let role_raw = m.get("role").and_then(Value::as_str).unwrap_or("user");
+        let role = if role_raw == "developer" { "system" } else { role_raw };
+        match role {
+            "system" | "user" => {
+                lit(&mut out, "<|im_start|>");
+                lit(&mut out, role);
+                lit(&mut out, "\n");
+                extend_segs(&mut out, render_content(m.get("content")));
+                lit(&mut out, "<|im_end|>\n");
+            }
+            "assistant" => {
+                let reasoning = if m.get("reasoning_content").map(|v| !v.is_null()).unwrap_or(false) {
+                    render_reasoning(m.get("reasoning_content"))
+                } else if m.get("reasoning").map(|v| !v.is_null()).unwrap_or(false) {
+                    render_reasoning(m.get("reasoning"))
+                } else {
+                    String::new()
+                };
+                let reasoning = reasoning.trim().to_string();
+                let content = trim_segs(render_content(m.get("content")));
+                lit(&mut out, "<|im_start|>assistant\n");
+                lit(&mut out, "<think>");
+                data(&mut out, &reasoning);
+                lit(&mut out, "</think>");
+                extend_segs(&mut out, content);
+                if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
+                    if !tcs.is_empty() {
+                        render_tool_calls(tcs, &mut out);
+                    }
+                }
+                lit(&mut out, "<|im_end|>\n");
+            }
+            "tool" => {
+                lit(&mut out, "<|im_start|>tool\n");
+                extend_segs(&mut out, render_content(m.get("content")));
+                lit(&mut out, "\n<|im_end|>\n");
+            }
+            _ => {}
+        }
+    }
+    lit(&mut out, "<|im_start|>assistant\n");
+    lit(&mut out, "<think>");
+    if effort == "off" {
+        lit(&mut out, "</think>");
+    }
+    out
+}
+
+fn encode_segs_tok(tok: &haomana_gguf::tokenizer::Tokenizer, segs: &[Seg]) -> Vec<i32> {
+    let mut ids: Vec<i32> = Vec::new();
+    for s in segs {
+        let toks = match s {
+            Seg::Lit(t) => tok.encode(t),
+            Seg::Data(t) => tok.encode_plain(t),
+        };
+        ids.extend(toks.into_iter().map(|v| v as i32));
+    }
+    ids
 }
 
 fn emit(v: Value) {
@@ -264,12 +609,22 @@ impl Backend {
             }
         }
     }
-    fn tokenize(&self, text: &str) -> Vec<u32> {
+    fn tokenizer(&self) -> &haomana_gguf::tokenizer::Tokenizer {
         match self {
-            Backend::Cpu(m) => m.tok.encode(text),
+            Backend::Cpu(m) => &m.tok,
             #[cfg(windows)]
-            Backend::Gpu(g) => g.model.tok.encode(text),
+            Backend::Gpu(g) => &g.model.tok,
         }
+    }
+    fn tokenize(&self, text: &str) -> Vec<u32> {
+        self.tokenizer().encode(text)
+    }
+    /// Tokenize message data with special-token recognition disabled.
+    fn tokenize_plain(&self, text: &str) -> Vec<u32> {
+        self.tokenizer().encode_plain(text)
+    }
+    fn encode_segs(&self, segs: &[Seg]) -> Vec<i32> {
+        encode_segs_tok(self.tokenizer(), segs)
     }
     fn decode(&self, ids: &[u32]) -> String {
         match self {
@@ -378,9 +733,19 @@ impl Engine {
             .unwrap_or(false);
         let max_tokens = req.get("max_tokens").and_then(Value::as_u64).unwrap_or(512) as usize;
         let temp = req.get("temperature").and_then(Value::as_f64).unwrap_or(0.7) as f32;
+        let tools: Vec<Value> = req
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let reasoning_effort = req
+            .get("chat_template_kwargs")
+            .and_then(|v| v.get("reasoning_effort"))
+            .and_then(Value::as_str)
+            .map(|s| s.to_string());
 
-        let prompt = render_chat(&msgs, thinking);
-        let ids: Vec<i32> = self.backend.tokenize(&prompt).into_iter().map(|v| v as i32).collect();
+        let prompt_segs = render_chat(&msgs, &tools, thinking, reasoning_effort.as_deref());
+        let ids: Vec<i32> = self.backend.encode_segs(&prompt_segs);
         let t0 = Instant::now();
         let req_start = Instant::now();
 
@@ -611,6 +976,7 @@ fn main() {
     let mut mtp_flag = false;
     let mut mtp_dir_arg: Option<String> = None;
     let mut max_seq: Option<usize> = None;
+    let mut render_json: Option<String> = None;
     let mut i = 0;
     while i < argv.len() {
         let a = argv[i].as_str();
@@ -650,6 +1016,11 @@ fn main() {
             "--max-new-tokens" => {
                 let _ = next_val(&mut i);
             }
+            // Debug/verification: render the chat prompt for a request JSON
+            // (file path or "-" for stdin) and exit without loading weights.
+            "--render-chat-json" => {
+                render_json = Some(next_val(&mut i));
+            }
             other => {
                 if other.starts_with('-') && other != "--" {
                     // ignore unknown flags without values (Aila compat)
@@ -663,6 +1034,57 @@ fn main() {
     }
     let trunk = find_trunk(Path::new(&model_path));
     let ple = find_ple(&trunk);
+    if let Some(spec) = render_json {
+        let g = haomana_gguf::Gguf::open(&trunk).unwrap_or_else(|e| {
+            eprintln!("open trunk: {e}");
+            std::process::exit(1);
+        });
+        let tok = haomana_gguf::tokenizer::Tokenizer::from_gguf(&g).unwrap_or_else(|e| {
+            eprintln!("tokenizer: {e}");
+            std::process::exit(1);
+        });
+        let raw = if spec == "-" {
+            let mut s = String::new();
+            let _ = std::io::stdin().read_to_string(&mut s);
+            s
+        } else {
+            std::fs::read_to_string(&spec).unwrap_or_else(|e| {
+                eprintln!("read {spec}: {e}");
+                std::process::exit(1);
+            })
+        };
+        let req: Value = serde_json::from_str(&raw).unwrap_or_else(|e| {
+            eprintln!("bad json: {e}");
+            std::process::exit(1);
+        });
+        let msgs = req.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+        let tools = req.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
+        let thinking = req
+            .get("chat_template_kwargs")
+            .and_then(|v| v.get("enable_thinking"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let effort = req
+            .get("chat_template_kwargs")
+            .and_then(|v| v.get("reasoning_effort"))
+            .and_then(Value::as_str)
+            .map(|s| s.to_string());
+        let segs = render_chat(&msgs, &tools, thinking, effort.as_deref());
+        let ids = encode_segs_tok(&tok, &segs);
+        let mut text = String::new();
+        for s in &segs {
+            match s {
+                Seg::Lit(t) | Seg::Data(t) => text.push_str(t),
+            }
+        }
+        println!("{text}");
+        eprintln!("[render] {} tokens", ids.len());
+        if req.get("_ids").and_then(Value::as_bool).unwrap_or(false) {
+            let line: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+            println!("{}", line.join(","));
+        }
+        return;
+    }
     let want_gpu = gpu_flag
         || std::env::var("HAOMANA_GPU")
             .map(|v| !matches!(v.as_str(), "0" | "false" | "off" | ""))

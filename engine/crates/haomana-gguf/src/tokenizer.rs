@@ -240,6 +240,21 @@ impl Tokenizer {
         }
     }
 
+    /// Plain-text BPE with no special-token recognition. Used for message data
+    /// (user/tool text, tool arguments) so text can never inject control tokens,
+    /// matching the chat template's `allow_special=false` data encoding.
+    pub fn encode_plain(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < text.len() {
+            let j = self.pretoken_end(text, i);
+            let j = j.max(i + text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1));
+            self.bpe_piece(&text[i..j], &mut out);
+            i = j;
+        }
+        out
+    }
+
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::new();
         let mut pos = 0usize;
@@ -262,14 +277,7 @@ impl Tokenizer {
                 None => text.len(),
             };
             // BPE on the plain text before the special token.
-            let seg = &text[pos..end];
-            let mut i = 0usize;
-            while i < seg.len() {
-                let j = self.pretoken_end(seg, i);
-                let j = j.max(i + seg[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1));
-                self.bpe_piece(&seg[i..j], &mut out);
-                i = j;
-            }
+            out.extend(self.encode_plain(&text[pos..end]));
             match best {
                 Some((off, si)) => {
                     let (sp, id) = &self.specials[si];

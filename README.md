@@ -16,7 +16,7 @@
 - **全栈自研**：HTTP 服务、推理引擎、GGUF 解析与分词器均为 Rust；GPU 内核用 OpenCL C 与 DPC++ ESIMD（XMX/DPAS）编写，构建期离线编译为 `bmg_g21` 原生二进制并内嵌进可执行文件，**运行时不依赖 oneAPI**，只走驱动自带的 Level Zero。
 - **性能对标**：同机同题 7.8K 提示，预填充 **9.0–9.2 s**（Aila 10.1 s）；无 MTP 解码 **31–33 ms/token**（Aila 32.69 ms/token），已处在同一量级。
 - **为 10 GB 显存设计**：稠密权重常驻 + 专家显存缓存（LFU + 热专家预载 + 暂存泵）+ 每 token 工作区相位复用（138 KiB/token），显存预算自动按 DXGI 探测并留出 WDDM 安全余量。
-- **OpenAI 兼容服务**：`/health`、`/v1/models`、`/v1/chat/completions`（SSE 流式、`reasoning_content`、思考默认关闭），worker 常驻模型并支持跨请求前缀复用、崩溃自动重启。
+- **OpenAI 兼容服务**：`/health`、`/v1/models`、`/v1/chat/completions`（SSE 流式、`reasoning_content`、思考默认关闭、**工具调用** `tools`/`tool_calls`/`role=tool` 全链路支持），worker 常驻模型并支持跨请求前缀复用、崩溃自动重启。
 
 ## 📊 实测性能
 
@@ -167,6 +167,8 @@ curl http://127.0.0.1:8800/v1/chat/completions \
 ```
 
 > 单卡单引擎，请求串行排队；思考模式默认关闭，可在请求里用 `chat_template_kwargs.enable_thinking: true` 打开，思考内容走 `reasoning_content` 字段。
+>
+> **工具调用（Agent 客户端）**：请求带 `tools` 时，服务端按模型 GGUF 里的 Qwen4 chat template 渲染工具清单（`<tools>…</tools>` + 调用格式说明），历史里的 assistant `tool_calls` 与 `role: "tool"` 结果按模板回填（消息数据以“不识别特殊 token”方式分词，工具输出无法注入控制 token）；模型输出的 `<tool_call><function=…><parameter=…>` 会被解析成 OpenAI 的 `tool_calls`（流式以 `delta.tool_calls` 下发），`finish_reason` 置为 `tool_calls`。不带 `tools` 的请求不做解析，原文照常输出。默认 `max_tokens` 为 4096。可用 `haomana-native --render-chat-json <req.json>` 离线打印渲染后的完整提示词。
 
 **网页控制台（服务自带，浏览器打开 `http://127.0.0.1:8800/`）**
 

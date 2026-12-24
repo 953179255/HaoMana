@@ -6,6 +6,7 @@
 
 mod backend;
 mod telemetry;
+mod tools;
 mod translate;
 
 use axum::{
@@ -32,6 +33,9 @@ use tokio_stream::wrappers::ReceiverStream;
 
 const DEFAULT_EXE: &str = "../aila/Aila/build-dbg/Aila.exe";
 const DEFAULT_MODEL: &str = "models/Qwen4-35B-A3B-BNB-NF4";
+/// Default completion budget when the client omits `max_tokens`. Agent tool
+/// calls (shell scripts, file edits) easily exceed 512 tokens.
+const DEFAULT_MAX_TOKENS: u64 = 4096;
 
 /// Settings persisted by the console (`/api/config`) next to the server
 /// binary as `haomana-ui.json`; read at startup and on `/api/reload`.
@@ -546,16 +550,17 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let want_stream = parsed.get("stream").map(truthy_json).unwrap_or(false);
 
     if !want_stream {
-        let req = match translate::to_engine_request(&parsed, 512) {
+        let req = match translate::to_engine_request(&parsed, DEFAULT_MAX_TOKENS) {
             Ok(r) => r,
             Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, &e, "engine_error"),
         };
+        let tools_on = translate::tools_enabled(&parsed);
         let _guard = app.gpu_lock.lock().await;
         let backend = app.backend.clone();
         let timeout = Duration::from_secs_f64(app.timeout_s);
         let model_name = app.rt().model_name;
         let res = tokio::task::spawn_blocking(move || {
-            collect_completion(backend, req, timeout, model_name, rid)
+            collect_completion(backend, req, timeout, model_name, rid, tools_on)
         })
         .await
         .unwrap_or_else(|e| Err(format!("join error: {e}")));
@@ -593,6 +598,7 @@ fn collect_completion(
     timeout: Duration,
     model_name: String,
     rid: String,
+    tools_on: bool,
 ) -> Result<Value, String> {
     let rx = backend.stream(req);
     let mut text = String::new();
@@ -637,9 +643,27 @@ fn collect_completion(
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+    let mut calls: Vec<tools::ToolCall> = Vec::new();
+    let mut content = text;
+    if tools_on && (finish == "stop" || finish == "length") {
+        let (rest, parsed) = tools::parse_tool_calls(&content);
+        if !parsed.is_empty() {
+            content = rest;
+            calls = parsed;
+            if finish == "stop" {
+                finish = "tool_calls".to_string();
+            }
+        }
+    }
     let mut message = serde_json::Map::new();
     message.insert("role".into(), json!("assistant"));
-    message.insert("content".into(), json!(text));
+    message.insert("content".into(), json!(content));
+    if !calls.is_empty() {
+        message.insert(
+            "tool_calls".into(),
+            Value::Array(calls.iter().map(|c| c.to_openai()).collect()),
+        );
+    }
     if !reasoning.is_empty() {
         message.insert("reasoning_content".into(), json!(reasoning));
     }
@@ -691,13 +715,14 @@ fn stream_worker(
         );
         let _ = tx.blocking_send(Ok(Event::default().data("[DONE]")));
     };
-    let req = match translate::to_engine_request(&body, 512) {
+    let req = match translate::to_engine_request(&body, DEFAULT_MAX_TOKENS) {
         Ok(r) => r,
         Err(e) => {
             fail(e);
             return;
         }
     };
+    let mut ts = tools::ToolStream::new(translate::tools_enabled(&body));
     let rx = backend.stream(req);
     if !send_json(
         &tx,
@@ -720,17 +745,20 @@ fn stream_worker(
                 let t = ev.get("type").and_then(Value::as_str).unwrap_or("");
                 match t {
                     "content_delta" => {
-                        let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
-                        if !send_json(
-                            &tx,
-                            &chunk_event(
-                                &rid,
-                                created,
-                                &model_name,
-                                json!({"content": text}),
-                                None,
-                            ),
-                        ) {
+                        let raw = ev.get("text").and_then(Value::as_str).unwrap_or("");
+                        let text = ts.push(raw);
+                        if !text.is_empty()
+                            && !send_json(
+                                &tx,
+                                &chunk_event(
+                                    &rid,
+                                    created,
+                                    &model_name,
+                                    json!({"content": text}),
+                                    None,
+                                ),
+                            )
+                        {
                             backend.abort();
                             return;
                         }
@@ -789,6 +817,37 @@ fn stream_worker(
                 return;
             }
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    // Flush held-back content and emit any parsed tool calls before the
+    // finish chunk.
+    let (tail, calls) = ts.finish(&finish);
+    if !tail.is_empty() && finish != "cancelled" && finish != "error" {
+        if !send_json(
+            &tx,
+            &chunk_event(&rid, created, &model_name, json!({"content": tail}), None),
+        ) {
+            backend.abort();
+            return;
+        }
+    }
+    if !calls.is_empty() {
+        let deltas: Vec<Value> = calls.iter().enumerate().map(|(i, c)| c.to_delta(i)).collect();
+        if !send_json(
+            &tx,
+            &chunk_event(
+                &rid,
+                created,
+                &model_name,
+                json!({"tool_calls": deltas}),
+                None,
+            ),
+        ) {
+            backend.abort();
+            return;
+        }
+        if finish == "stop" {
+            finish = "tool_calls".to_string();
         }
     }
     if !send_json(
