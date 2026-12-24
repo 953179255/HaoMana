@@ -903,6 +903,11 @@ struct WsOff {
 const PREFILL_MAX_BATCH: usize = 4096;
 /// Fixed verify-window maximum for the MTP draft layer (heads/kernels handle 4).
 pub(crate) const MTP_MAX_ROWS: usize = 4;
+/// Row count of the small post-prefill buffer set kept for MTP/DFlash verify
+/// windows. Verify uses at most `MTP_MAX_ROWS` rows; 16 leaves margin for the
+/// grouped fallback. The 4096-row prefill arena (~553 MiB plus its companions)
+/// is released after prefill so the freed VRAM grows the expert cache instead.
+const VERIFY_BUF_ROWS: usize = 16;
 
 /// ESIMD dense GEMV single-row kernel name for a GGML weight type.
 fn esimd_single_kernel(ty: u32) -> Option<&'static str> {
@@ -1469,8 +1474,22 @@ pub(super) fn prefetch_virtual_memory(_ranges: &[(usize, usize)]) {}
 /// the host can route / launch the layer's MoE kernels while the copy engine
 /// drains (the synchronous loop blocked ~0.15 ms per expert on the copy queue,
 /// ~2-3 ms per verify round). `wait` drains all submitted batches.
+/// Job sent to the pump worker thread.
+enum PumpMsg {
+    /// Copy-engine H2D jobs only (pinned source -> VRAM destination).
+    Dma(Vec<(u64, u64, usize)>),
+    /// Stage experts into the pinned pump buffer (mmap -> pinned memcpy) and
+    /// then DMA them to VRAM. Doing the memcpy on the worker keeps the
+    /// per-verify-round ~100 MB copy off the main thread's critical path.
+    Stage {
+        base: u64,
+        copies: Vec<(u64, usize, usize)>,
+        jobs: Vec<(u64, u64, usize)>,
+    },
+}
+
 struct PumpWorker {
-    tx: Option<std::sync::mpsc::Sender<Vec<(u64, u64, usize)>>>,
+    tx: Option<std::sync::mpsc::Sender<PumpMsg>>,
     shared: Arc<(std::sync::Mutex<PumpShared>, std::sync::Condvar)>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -1483,7 +1502,7 @@ struct PumpShared {
 
 impl PumpWorker {
     fn new(be: *const L0Backend) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<(u64, u64, usize)>>();
+        let (tx, rx) = std::sync::mpsc::channel::<PumpMsg>();
         let shared = Arc::new((
             std::sync::Mutex::new(PumpShared { submitted: 0, completed: 0, err: None }),
             std::sync::Condvar::new(),
@@ -1494,8 +1513,23 @@ impl PumpWorker {
             .name("pump-dma".into())
             .spawn(move || {
                 let be = unsafe { &*(addr as *const L0Backend) };
-                while let Ok(jobs) = rx.recv() {
+                while let Ok(msg) = rx.recv() {
                     let mut err: Option<String> = None;
+                    let jobs = match msg {
+                        PumpMsg::Dma(jobs) => jobs,
+                        PumpMsg::Stage { base, copies, jobs } => {
+                            for (off, src, len) in copies {
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        src as *const u8,
+                                        (base as *mut u8).add(off as usize),
+                                        len,
+                                    );
+                                }
+                            }
+                            jobs
+                        }
+                    };
                     for (dst, src, bytes) in jobs {
                         if err.is_none() {
                             if let Err(e) = be.copy_h2d_async_copyq(dst, src as *const u8, bytes) {
@@ -1527,8 +1561,21 @@ impl PumpWorker {
         if jobs.is_empty() {
             return Ok(());
         }
+        self.send(PumpMsg::Dma(jobs))
+    }
+
+    fn submit_stage(
+        &self,
+        base: u64,
+        copies: Vec<(u64, usize, usize)>,
+        jobs: Vec<(u64, u64, usize)>,
+    ) -> Result<(), String> {
+        self.send(PumpMsg::Stage { base, copies, jobs })
+    }
+
+    fn send(&self, msg: PumpMsg) -> Result<(), String> {
         if let Some(tx) = &self.tx {
-            tx.send(jobs).map_err(|e| format!("pump worker send: {e}"))?;
+            tx.send(msg).map_err(|e| format!("pump worker send: {e}"))?;
         }
         let (m, _) = &*self.shared;
         m.lock().unwrap().submitted += 1;
@@ -1536,9 +1583,14 @@ impl PumpWorker {
     }
 
     fn wait(&self) -> Result<(), String> {
+        self.wait_upto(0)
+    }
+
+    /// Wait until at most `keep` submitted batches are still outstanding.
+    fn wait_upto(&self, keep: u64) -> Result<(), String> {
         let (m, cv) = &*self.shared;
         let mut g = m.lock().unwrap();
-        while g.completed < g.submitted {
+        while g.completed + keep < g.submitted {
             g = cv.wait(g).unwrap();
         }
         if let Some(e) = g.err.take() {
@@ -1594,16 +1646,18 @@ pub struct GpuModel {
     batches: Vec<LayerBatches>,
     batch_gr_out: BatchRef,
     batch_ple: Option<BatchRef>,
-    /// PLE projection descriptors for each prefill workspace slot.
-    prefill_ple_desc: u64,
+    /// PLE projection descriptors for each workspace slot. They embed absolute
+    /// workspace pointers, so they are rebuilt whenever the buffer set is
+    /// reallocated (full prefill set <-> small verify set).
+    prefill_ple_desc: Cell<u64>,
     /// Multi-token descriptors for BF16 dense projections (router, indexer
     /// iq/ik) so batched prefill uses the same hm_gemv_batch kernel as decode.
-    prefill_router_desc: u64,
-    prefill_qsa_desc: u64,
+    prefill_router_desc: Cell<u64>,
+    prefill_qsa_desc: Cell<u64>,
     /// ESIMD batch fast-path eligibility of the prefill descriptor arrays.
-    prefill_ple_ok: bool,
-    prefill_router_ok: bool,
-    prefill_qsa_ok: bool,
+    prefill_ple_ok: Cell<bool>,
+    prefill_router_ok: Cell<bool>,
+    prefill_qsa_ok: Cell<bool>,
     qsa_devs: RefCell<Vec<Option<QsaDev>>>,
     /// Currently allocated QSA KV/raw capacity (tokens); grows on demand up to
     /// `qsa_max_ctx`. Short sessions allocate only a fraction of the max context
@@ -1800,6 +1854,11 @@ pub struct GpuModel {
     /// Device bytes allocated by the current prefill buffer set (moved into
     /// `reclaim_bytes` when they are released).
     prefill_dev_bytes: Cell<usize>,
+    /// Row count the current buffer set was allocated for: `prefill_batch`
+    /// for the full prefill set, `VERIFY_BUF_ROWS` for the small verify set.
+    buf_rows: Cell<usize>,
+    /// Device bytes of the three batch-descriptor arrays of the current set.
+    desc_bytes: Cell<usize>,
     /// Bytes currently added to the cache pool by post-prefill growth; freed
     /// again at the start of the next prefill so the arena can be rebuilt.
     cache_grown_bytes: Cell<usize>,
@@ -3212,6 +3271,22 @@ impl GpuModel {
         }
         let prefill_qsa_desc = upload_descs(&be, &qsa_descs)?;
         let prefill_qsa_ok = qsa_descs.iter().all(|d| d.n == 0 || esimd_batch_desc_ok(d));
+        let desc_bytes_total = (ple_descs.len() + router_descs.len() + qsa_descs.len())
+            * std::mem::size_of::<BatchDesc>();
+        // Device bytes of the load-time prefill buffer set (the 17 managed
+        // cells + descriptors). Credited to `reclaim_bytes` when the set is
+        // released after prefill, so the freed VRAM grows the expert cache.
+        let prefill_dev_init = ws_off.total * prefill_batch * 4
+            + 16 * prefill_batch * 256 * 4
+            + 48 * 1024 * 1024
+            + 16
+            + prefill_batch * topk * 4
+            + prefill_batch * cfg.n_expert * 4
+            + if qsa_width_cap > 0 {
+                qsa_score_sb * qsa_score_row * 4 + prefill_batch * qsa_width_cap * 4
+            } else {
+                0
+            };
 
         mem_prof("dense uploaded");
         // Optional MTP draft layer (weights + KV + rollback snapshots).
@@ -3537,12 +3612,12 @@ impl GpuModel {
             batches,
             batch_gr_out,
             batch_ple,
-            prefill_ple_desc,
-            prefill_router_desc,
-            prefill_qsa_desc,
-            prefill_ple_ok,
-            prefill_router_ok,
-            prefill_qsa_ok,
+            prefill_ple_desc: Cell::new(prefill_ple_desc),
+            prefill_router_desc: Cell::new(prefill_router_desc),
+            prefill_qsa_desc: Cell::new(prefill_qsa_desc),
+            prefill_ple_ok: Cell::new(prefill_ple_ok),
+            prefill_router_ok: Cell::new(prefill_router_ok),
+            prefill_qsa_ok: Cell::new(prefill_qsa_ok),
             qsa_devs: RefCell::new(qsa_devs),
             qsa_kv_ctx: Cell::new(kv_ctx),
             host_kv,
@@ -3677,7 +3752,9 @@ impl GpuModel {
             cache_prev,
             cache_next,
             reclaim_bytes: Cell::new(0),
-            prefill_dev_bytes: Cell::new(0),
+            prefill_dev_bytes: Cell::new(prefill_dev_init),
+            buf_rows: Cell::new(prefill_batch),
+            desc_bytes: Cell::new(desc_bytes_total),
             cache_grown_bytes: Cell::new(0),
             cache_head: Cell::new(LRU_NIL),
             cache_tail: Cell::new(LRU_NIL),
@@ -4471,6 +4548,7 @@ impl GpuModel {
         // bf16 rows are exactly W. Only quantised types go through xmx_dequant.
         if !self.quiet.get()
             && gg_on
+            && self.gg_scratch.get() != 0
             && m >= 8
             && matches!(ty, 8 | 12 | 13 | 14 | 30)
             && w.ptr != 0
@@ -5416,7 +5494,7 @@ impl GpuModel {
         self.qm(1600);
         let tys = desc.tys;
         let ns = desc.ns;
-        self.launch_hm_batch_dyn(desc.desc_buf, &ys, 5, &tys[..5], &ns[..5], self.prefill_qsa_ok)?;
+        self.launch_hm_batch_dyn(desc.desc_buf, &ys, 5, &tys[..5], &ns[..5], self.prefill_qsa_ok.get())?;
         self.bar()?;
         // Compress the raw indexer key (f32 scratch -> bf16 raw_cache slot).
         self.be
@@ -7375,21 +7453,49 @@ impl GpuModel {
         let stats = self.perf.enabled;
         let cprof = std::env::var_os("HAOMANA_CPU_PROF").is_some();
         let t_stage = if stats || cprof { Some(Instant::now()) } else { None };
-        {
-            use rayon::prelude::*;
-            let mut tasks: Vec<(usize, &[u8])> = Vec::with_capacity(batch.len() * 3);
-            for (i, &(layer, e, _slot)) in batch.iter().enumerate() {
+        if let Some(w) = &self.pump_worker {
+            // Asynchronous stage: build the memcpy + H2D job list and hand it
+            // to the worker thread. The pinned parity buffer is reused two
+            // batches later, so wait only until the older batch has landed.
+            w.wait_upto(1)?;
+            let mut copies: Vec<(u64, usize, usize)> = Vec::with_capacity(batch.len() * 3);
+            let mut jobs: Vec<(u64, u64, usize)> = Vec::with_capacity(batch.len());
+            let mut entries = self.pump_entries.borrow_mut();
+            for (i, &(layer, e, slot)) in batch.iter().enumerate() {
                 let info = &self.expert_info[layer as usize];
                 let e = e as usize;
-                let dst = i * sb;
+                let off = (i * sb) as u64;
                 let (gs, us, ds) = self.expert_src_slices(layer as usize, e);
-                tasks.push((dst, gs));
-                tasks.push((dst + info.gate_bytes, us));
-                tasks.push((dst + info.gate_bytes + info.up_bytes, ds));
+                copies.push((off, gs.as_ptr() as usize, gs.len()));
+                copies.push((off + info.gate_bytes as u64, us.as_ptr() as usize, us.len()));
+                copies.push((off + info.gate_bytes as u64 + info.up_bytes as u64, ds.as_ptr() as usize, ds.len()));
+                let pidx = parity * PUMP_MAX + i;
+                jobs.push((self.slot_addr(slot as usize), base_addr + off, sb));
+                entries.push((slot, pidx as u32));
             }
-            tasks.par_iter().for_each(|(off, src)| unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), (base_addr as *mut u8).add(*off), src.len());
-            });
+            drop(entries);
+            w.submit_stage(base_addr, copies, jobs)?;
+        } else {
+            {
+                use rayon::prelude::*;
+                let mut tasks: Vec<(usize, &[u8])> = Vec::with_capacity(batch.len() * 3);
+                for (i, &(layer, e, _slot)) in batch.iter().enumerate() {
+                    let info = &self.expert_info[layer as usize];
+                    let e = e as usize;
+                    let dst = i * sb;
+                    let (gs, us, ds) = self.expert_src_slices(layer as usize, e);
+                    tasks.push((dst, gs));
+                    tasks.push((dst + info.gate_bytes, us));
+                    tasks.push((dst + info.gate_bytes + info.up_bytes, ds));
+                }
+                tasks.par_iter().for_each(|(off, src)| unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), (base_addr as *mut u8).add(*off), src.len());
+                });
+            }
+            let mut entries = self.pump_entries.borrow_mut();
+            for (i, &(_layer, _e, slot)) in batch.iter().enumerate() {
+                entries.push((slot, (parity * PUMP_MAX + i) as u32));
+            }
         }
         let stage_el = t_stage.map(|t| t.elapsed());
         if stats {
@@ -7400,15 +7506,12 @@ impl GpuModel {
         }
         if cprof {
             eprintln!(
-                "[pump-copy] n={} copyq_wait={:.3} memcpy={:.3} ms",
+                "[pump-copy] n={} copyq_wait={:.3} memcpy={:.3} ms async={}",
                 batch.len(),
                 t_cq.as_secs_f64() * 1e3,
-                stage_el.map(|el| el.as_secs_f64() * 1e3).unwrap_or(0.0)
+                stage_el.map(|el| el.as_secs_f64() * 1e3).unwrap_or(0.0),
+                self.pump_worker.is_some()
             );
-        }
-        let mut entries = self.pump_entries.borrow_mut();
-        for (i, &(_layer, _e, slot)) in batch.iter().enumerate() {
-            entries.push((slot, (parity * PUMP_MAX + i) as u32));
         }
         self.pump_parity.set(1 - parity);
         Ok(())
@@ -7431,19 +7534,18 @@ impl GpuModel {
         let t_h2d = if stats { Some(Instant::now()) } else { None };
         let t_h2d_always = Instant::now();
         let n_ent = entries.len();
-        let jobs: Vec<(u64, u64, usize)> = entries
-            .iter()
-            .map(|&(slot, pidx)| {
-                (
-                    self.slot_addr(slot as usize),
-                    self.pump_pinned + (pidx as usize * sb) as u64,
-                    sb,
-                )
-            })
-            .collect();
-        if let Some(w) = &self.pump_worker {
-            w.submit(jobs)?;
-        } else {
+        if self.pump_worker.is_none() {
+            // Worker path already submitted memcpy + DMA at stage_pump_copy.
+            let jobs: Vec<(u64, u64, usize)> = entries
+                .iter()
+                .map(|&(slot, pidx)| {
+                    (
+                        self.slot_addr(slot as usize),
+                        self.pump_pinned + (pidx as usize * sb) as u64,
+                        sb,
+                    )
+                })
+                .collect();
             for (dst, src, bytes) in jobs {
                 self.be
                     .copy_h2d_async_copyq(dst, src as *const u8, bytes)
@@ -7655,7 +7757,10 @@ impl GpuModel {
             // cap a chunk at 128 rows so memory-level parallelism saturates.
             let target = (16 * rayon::current_num_threads()).div_ceil((nu.max(1) * 2).min(128)).max(1);
             let mut chunks = 1usize;
-            while chunks * 2 <= target && ff % (chunks * 2) == 0 && ff / (chunks * 2) >= 64 {
+            // Allow 32-row chunks (was 64): for small nu the task count becomes
+            // a multiple of the thread count instead of leaving a long tail
+            // (e.g. nu=3: 24 tasks on 16 threads -> 48 tasks = 3 per thread).
+            while chunks * 2 <= target && ff % (chunks * 2) == 0 && ff / (chunks * 2) >= 32 {
                 chunks *= 2;
             }
             (ff / chunks).max(1)
@@ -8482,43 +8587,142 @@ impl GpuModel {
     /// Allocate the batched-prefill buffers (arena, staging mirrors, score
     /// and job buffers). They are loaded once and released after prefill when
     /// no MTP/DFlash drafter needs the arena for verify windows (P0-6).
-    fn prefill_bufs_alloc(&self) -> Result<(), String> {
-        if self.wsb_base.get() != 0 {
-            return Ok(());
+    /// Build and upload the per-slot batch descriptors for the current
+    /// `wsb_base` (`rows` slots). Descriptors embed absolute workspace
+    /// pointers, so they must be rebuilt whenever the buffer set is
+    /// reallocated. Returns the device bytes of the three descriptor arrays.
+    fn rebuild_batch_descs(&self, rows: usize) -> Result<usize, String> {
+        let cfg = &self.model.cfg;
+        let ws_off = &self.ws_off;
+        let wsb_base = self.wsb_base.get();
+        let fld_base = |b: usize, off: usize| wsb_base + (b * ws_off.total + off) as u64 * 4;
+        let mut total = 0usize;
+        // PLE key/value descriptors: [slot][2]
+        let mut ple_descs = Vec::with_capacity(2 * rows);
+        match &self.ple {
+            Some(p) => {
+                for b in 0..rows {
+                    ple_descs.push(desc_of(
+                        &p.key,
+                        fld_base(b, ws_off.ple_emb),
+                        fld_base(b, ws_off.ple_key),
+                        0,
+                        0.0,
+                        0,
+                    ));
+                    ple_descs.push(desc_of(
+                        &p.value,
+                        fld_base(b, ws_off.ple_emb),
+                        fld_base(b, ws_off.ple_value),
+                        0,
+                        0.0,
+                        0,
+                    ));
+                }
+            }
+            None => {
+                for _ in 0..(2 * rows) {
+                    ple_descs.push(BatchDesc::default());
+                }
+            }
         }
-        // Give back any expert cache slots grown into the post-prefill free
-        // VRAM so the arena and streaming banks fit for another prefill; they
-        // are grown again when this prefill releases its buffers.
-        let grown = self.cache_grown_bytes.replace(0);
-        if grown > 0 && self.cache_pool_start < self.cache_pool_end.get() {
-            let _ = self.be.sync_inner();
-            let _ = self.release_cache_pool_bytes(grown);
+        self.prefill_ple_ok
+            .set(ple_descs.iter().all(|d| d.n == 0 || esimd_batch_desc_ok(d)));
+        self.prefill_ple_desc.set(upload_descs(&self.be, &ple_descs)?);
+        total += ple_descs.len() * std::mem::size_of::<BatchDesc>();
+        // Router descriptors: [layer][slot]
+        let mut router_descs = Vec::with_capacity(cfg.n_layer * rows);
+        for layer in 0..cfg.n_layer {
+            for b in 0..rows {
+                router_descs.push(desc_of(
+                    &self.layers[layer].moe.router,
+                    fld_base(b, ws_off.mixed),
+                    fld_base(b, ws_off.router),
+                    0,
+                    0.0,
+                    0,
+                ));
+            }
         }
+        self.prefill_router_ok
+            .set(router_descs.iter().all(esimd_batch_desc_ok));
+        self.prefill_router_desc
+            .set(upload_descs(&self.be, &router_descs)?);
+        total += router_descs.len() * std::mem::size_of::<BatchDesc>();
+        // QSA indexer q/k descriptors: [layer][slot][2]
+        let mut qsa_descs = Vec::with_capacity(cfg.n_layer * 2 * rows);
+        for layer in 0..cfg.n_layer {
+            match self.layers[layer].attn {
+                AttnW::Qsa { iq, ik, .. } => {
+                    for b in 0..rows {
+                        qsa_descs.push(desc_of(
+                            &iq,
+                            fld_base(b, ws_off.mixed),
+                            fld_base(b, ws_off.qsa_iq),
+                            0,
+                            0.0,
+                            0,
+                        ));
+                        qsa_descs.push(desc_of(
+                            &ik,
+                            fld_base(b, ws_off.mixed),
+                            0,
+                            0,
+                            0.0,
+                            0,
+                        ));
+                    }
+                }
+                _ => {
+                    for _ in 0..(2 * rows) {
+                        qsa_descs.push(BatchDesc::default());
+                    }
+                }
+            }
+        }
+        self.prefill_qsa_ok
+            .set(qsa_descs.iter().all(|d| d.n == 0 || esimd_batch_desc_ok(d)));
+        self.prefill_qsa_desc.set(upload_descs(&self.be, &qsa_descs)?);
+        total += qsa_descs.len() * std::mem::size_of::<BatchDesc>();
+        self.desc_bytes.set(total);
+        Ok(total)
+    }
+
+    /// Allocate the batch-sized buffer set for `rows` workspace rows.
+    /// `tag` only labels allocation errors; `with_gg` includes the grouped
+    /// BF16 GEMM scratch (only used for m >= 8, i.e. prefill chunks).
+    /// Returns the device bytes allocated (pinned host bytes are not counted).
+    fn alloc_buf_set(&self, rows: usize, tag: &str, with_gg: bool) -> Result<usize, String> {
         let cfg = &self.model.cfg;
         let n = cfg.hidden_size;
         let topk = cfg.n_expert_used;
         let n_exp = cfg.n_expert;
-        let pb = self.prefill_batch;
+        let pb = rows;
         let dev_bytes = Cell::new(0usize);
         let dev = |bytes: usize, what: &str| -> Result<u64, String> {
             let p = self
                 .be
                 .alloc_device(bytes.max(1))
-                .map_err(|e| format!("alloc prefill {what}: {e}"))?;
+                .map_err(|e| format!("alloc {tag} {what}: {e}"))?;
             dev_bytes.set(dev_bytes.get() + bytes.max(1));
             Ok(p)
         };
         let pin = |bytes: usize, what: &str| -> Result<u64, String> {
             self.be
                 .alloc_host_pinned(bytes.max(1))
-                .map_err(|e| format!("alloc pinned prefill {what}: {e}"))
+                .map_err(|e| format!("alloc pinned {tag} {what}: {e}"))
         };
-        let t0 = std::time::Instant::now();
         self.wsb_base.set(dev(self.ws_off.total * pb * 4, "workspace")?);
         self.split_partial.set(dev(16 * pb * 256 * 4, "split partial")?);
-        self.gg_scratch.set(dev(48 * 1024 * 1024, "gg scratch")?);
-        self.gg_off_dev.set(dev(16, "gg offsets")?);
-        self.gg_off_pinned.set(pin(16, "gg offsets pin")?);
+        if with_gg {
+            self.gg_scratch.set(dev(48 * 1024 * 1024, "gg scratch")?);
+            self.gg_off_dev.set(dev(16, "gg offsets")?);
+            self.gg_off_pinned.set(pin(16, "gg offsets pin")?);
+        } else {
+            self.gg_scratch.set(0);
+            self.gg_off_dev.set(0);
+            self.gg_off_pinned.set(0);
+        }
         self.moe_w_dev.set(dev(pb * topk * 4, "moe routing weights")?);
         self.pinned_ple_mt.set(pin(pb * n * 4, "ple staging")?);
         self.pinned_router_mt.set(pin(pb * n_exp * 4, "router mt")?);
@@ -8528,31 +8732,26 @@ impl GpuModel {
         self.pinned_weights_mt.set(pin(pb * topk * 4, "weights mt")?);
         self.pinned_partial_mt.set(pin(pb * n * 4, "partial mt")?);
         if self.qsa_width_cap > 0 {
-            let sb = self.qsa_score_sb * self.qsa_score_row * 4;
+            // Sparse-prefill indexer scores: sized for `qsa_score_sb` tokens
+            // (32 MB cap) in the full set, capped at `rows` in the small set.
+            let srows = self.qsa_score_sb.min(pb).max(1);
+            let sb = srows * self.qsa_score_row * 4;
             let ids = pb * self.qsa_width_cap * 4;
             self.qsa_scores_mt.set(dev(sb, "qsa scores mt")?);
             self.qsa_ids_mt.set(dev(ids, "qsa ids mt")?);
             self.pinned_scores_mt.set(pin(sb, "qsa scores mt pin")?);
             self.pinned_ids_mt.set(pin(ids, "qsa ids mt pin")?);
         }
-        self.gg_off_m.set(0);
-        self.prefill_dev_bytes.set(dev_bytes.get());
-        if std::env::var_os("HAOMANA_PREFILL_MEM_PROF").is_some() {
-            eprintln!(
-                "[prefill-mem] allocated prefill buffers in {:.1} ms",
-                t0.elapsed().as_secs_f64() * 1e3
-            );
-        }
-        Ok(())
+        // Descriptors embed absolute workspace pointers: rebuild them for this
+        // allocation's wsb_base and slot count.
+        let _desc = self.rebuild_batch_descs(pb)?;
+        Ok(dev_bytes.get())
     }
 
-    /// Release the batched-prefill buffers (after prefill; kept when
-    /// `HAOMANA_PREFILL_KEEP=1`). Only valid when no MTP/DFlash drafter uses the
-    /// multi-token arena for verify windows.
-    fn prefill_bufs_free(&self) -> usize {
-        if std::env::var("HAOMANA_PREFILL_KEEP").ok().as_deref() == Some("1") {
-            return 0;
-        }
+    /// Release the 17 buffer cells of the current set. Returns (freed count,
+    /// device bytes). Does not touch `reclaim_bytes`; callers decide whether
+    /// the device bytes become expert-cache budget.
+    fn free_buf_cells(&self) -> (usize, usize) {
         let cells = [
             &self.wsb_base,
             &self.split_partial,
@@ -8572,7 +8771,7 @@ impl GpuModel {
             &self.pinned_scores_mt,
             &self.pinned_ids_mt,
         ];
-        let mut freed = 0u64;
+        let mut freed = 0usize;
         for c in cells {
             let v = c.replace(0);
             if v != 0 {
@@ -8580,10 +8779,93 @@ impl GpuModel {
                 freed += 1;
             }
         }
+        for c in [&self.prefill_ple_desc, &self.prefill_router_desc, &self.prefill_qsa_desc] {
+            let v = c.replace(0);
+            if v != 0 {
+                let _ = self.be.free(v);
+                freed += 1;
+            }
+        }
+        let dev = self.prefill_dev_bytes.replace(0) + self.desc_bytes.replace(0);
+        self.buf_rows.set(0);
+        (freed, dev)
+    }
+
+    fn prefill_bufs_alloc(&self, m: usize) -> Result<(), String> {
+        // Size the buffer set for this chunk: power-of-two rows clamped to
+        // [1024, prefill_batch]. Short prompts/suffixes get a 1024-row set
+        // (~140 MiB arena) instead of the full 4096-row set (~553 MiB), so
+        // only that much VRAM is taken from the expert cache during prefill.
+        let cap = self.prefill_batch.max(VERIFY_BUF_ROWS);
+        let mut need = m.max(1).next_power_of_two().min(cap).max(VERIFY_BUF_ROWS);
+        if need > VERIFY_BUF_ROWS && need < 1024 && cap >= 1024 {
+            need = 1024;
+        }
+        if self.wsb_base.get() != 0 {
+            if self.buf_rows.get() >= need && self.buf_rows.get() > VERIFY_BUF_ROWS {
+                return Ok(());
+            }
+            // A smaller (or verify) set is resident: release it first. Its
+            // device bytes were already deducted from `reclaim_bytes`.
+            let _ = self.be.sync_inner();
+            let _ = self.free_buf_cells();
+        }
+        // Give back any expert cache slots grown into the post-prefill free
+        // VRAM so the arena and streaming banks fit for another prefill; they
+        // are grown again when this prefill releases its buffers.
+        let grown = self.cache_grown_bytes.replace(0);
+        if grown > 0 && self.cache_pool_start < self.cache_pool_end.get() {
+            let _ = self.be.sync_inner();
+            let _ = self.release_cache_pool_bytes(grown);
+        }
+        let pb = need;
+        let t0 = std::time::Instant::now();
+        let dev = self.alloc_buf_set(pb, "prefill", pb >= 128)?;
+        self.gg_off_m.set(0);
+        self.prefill_dev_bytes.set(dev);
+        self.buf_rows.set(pb);
+        if std::env::var_os("HAOMANA_PREFILL_MEM_PROF").is_some() {
+            eprintln!(
+                "[prefill-mem] allocated prefill buffers ({pb} rows) in {:.1} ms",
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Ok(())
+    }
+
+    /// Small post-prefill buffer set for MTP/DFlash verify windows: 16 rows
+    /// instead of `prefill_batch` (4096) rows, so the ~700 MiB prefill arena
+    /// and companions become expert-cache slots for decode. Returns the device
+    /// bytes allocated so the caller can keep them out of `reclaim_bytes`.
+    fn verify_bufs_alloc(&self) -> Result<usize, String> {
+        if self.wsb_base.get() != 0 {
+            return Ok(0);
+        }
+        let rows = std::env::var("HAOMANA_VERIFY_BUF_ROWS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(1, PREFILL_MAX_BATCH))
+            .unwrap_or(VERIFY_BUF_ROWS);
+        let dev = self.alloc_buf_set(rows, "verify", false)?;
+        self.buf_rows.set(rows);
+        let total = dev + self.desc_bytes.get();
+        if std::env::var_os("HAOMANA_PREFILL_MEM_PROF").is_some() {
+            eprintln!("[prefill-mem] verify buffers: {rows} rows, {total} B device");
+        }
+        Ok(total)
+    }
+
+    /// Release the batched-prefill buffers (after prefill; kept when
+    /// `HAOMANA_PREFILL_KEEP=1`). With a drafter loaded the caller follows up
+    /// with `verify_bufs_alloc()` for the small verify set.
+    fn prefill_bufs_free(&self) -> usize {
+        if std::env::var("HAOMANA_PREFILL_KEEP").ok().as_deref() == Some("1") {
+            return 0;
+        }
+        let (freed, dev) = self.free_buf_cells();
         if freed > 0 && std::env::var_os("HAOMANA_PREFILL_MEM_PROF").is_some() {
             eprintln!("[prefill-mem] released {freed} prefill buffers after prefill");
         }
-        let dev = self.prefill_dev_bytes.replace(0);
         if freed > 0 {
             self.reclaim_bytes.set(self.reclaim_bytes.get() + dev);
         }
@@ -11535,7 +11817,7 @@ impl GpuModel {
             } else {
                 // Per-slot PLE buffers: keep the exact same batch GEMV kernel
                 // as the decode path so the reduction order matches bitwise.
-                let desc_buf = self.prefill_ple_desc
+                let desc_buf = self.prefill_ple_desc.get()
                     + (slot * 2 * std::mem::size_of::<BatchDesc>()) as u64;
                 let tmp = BatchRef::new(desc_buf, 8192, &[ws.ple_key, ws.ple_value]);
                 self.launch_batch(&tmp, 0)?;
@@ -12739,8 +13021,8 @@ impl GpuModel {
                 stride,
             )?;
         } else {
-            let layer_desc = self.prefill_qsa_desc
-                + (layer * 2 * self.prefill_batch * std::mem::size_of::<BatchDesc>()) as u64;
+            let layer_desc = self.prefill_qsa_desc.get()
+                + (layer * 2 * self.buf_rows.get() * std::mem::size_of::<BatchDesc>()) as u64;
             let mut g = 0usize;
             while g < m {
                 let mm = (m - g).min(4);
@@ -12762,7 +13044,7 @@ impl GpuModel {
                     tys[2 * b + 1] = ik_w.ty;
                     ns[2 * b + 1] = ik_w.n as u32;
                 }
-                self.launch_hm_batch_dyn(desc_buf, &ys, 2 * mm, &tys[..2 * mm], &ns[..2 * mm], self.prefill_qsa_ok)?;
+                self.launch_hm_batch_dyn(desc_buf, &ys, 2 * mm, &tys[..2 * mm], &ns[..2 * mm], self.prefill_qsa_ok.get())?;
                 g += mm;
             }
         }
@@ -13115,8 +13397,8 @@ impl GpuModel {
                 n_exp,
             );
         }
-        let layer_desc = self.prefill_router_desc
-            + (layer * self.prefill_batch * std::mem::size_of::<BatchDesc>()) as u64;
+        let layer_desc = self.prefill_router_desc.get()
+            + (layer * self.buf_rows.get() * std::mem::size_of::<BatchDesc>()) as u64;
         let mut g = 0usize;
         while g < m {
             let mm = (m - g).min(8);
@@ -13130,7 +13412,7 @@ impl GpuModel {
             }
             let tys = [mw.router.ty; 8];
             let ns = [mw.router.n as u32; 8];
-            self.launch_hm_batch_dyn(desc_buf, &ys, mm, &tys[..mm], &ns[..mm], self.prefill_router_ok)?;
+            self.launch_hm_batch_dyn(desc_buf, &ys, mm, &tys[..mm], &ns[..mm], self.prefill_router_ok.get())?;
             g += mm;
         }
         Ok(())
@@ -13248,7 +13530,7 @@ impl GpuModel {
             ));
         }
         self.ensure_qsa_kv_capacity(pos0 + m)?;
-        self.prefill_bufs_alloc()?;
+        self.prefill_bufs_alloc(m)?;
         self.ple_prefetch_chunk(s, pos0, chunk);
         let moe_prof_on = std::env::var_os("HAOMANA_MOE_PROF").is_some();
         if moe_prof_on {
@@ -13282,7 +13564,7 @@ impl GpuModel {
         {
             use rayon::prelude::*;
             let stage = self.pinned_ple_mt.get();
-            let batch = (self.prefill_batch / hc.max(1)).max(1);
+            let batch = (self.buf_rows.get().max(1) / hc.max(1)).max(1);
             let mut b0 = 0usize;
             while b0 < m {
                 let bn = (m - b0).min(batch);
@@ -13665,13 +13947,20 @@ impl GpuModel {
             self.stream_free();
         }
         // Release the batched-prefill buffers (arena, staging mirrors, score
-        // and job buffers) unless a drafter needs the multi-token arena for
-        // verify windows. Reallocated lazily by prefill_bufs_alloc on the next
-        // batched prefill.
-        if self.mtp.is_none() && self.dflash.is_none() && self.wsb_base.get() != 0 {
+        // and job buffers) after prefill. With a drafter loaded the verify
+        // windows only need a 16-row buffer set, so the full 4096-row set is
+        // still released and the small verify set is allocated instead: the
+        // remaining ~700 MiB become expert-cache slots for decode. The full
+        // set is rebuilt lazily by prefill_bufs_alloc on the next prefill.
+        if self.wsb_base.get() != 0 {
             let _ = self.be.sync_inner();
             self.prefill_bufs_free();
             mem_prof("prefill free");
+            if self.wsb_base.get() == 0 && (self.mtp.is_some() || self.dflash.is_some()) {
+                let small = self.verify_bufs_alloc()?;
+                let cur = self.reclaim_bytes.get();
+                self.reclaim_bytes.set(cur.saturating_sub(small));
+            }
         }
         // Grow the expert cache into whatever VRAM was just released (stream
         // banks always; prefill buffers when no drafter keeps the arena).

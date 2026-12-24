@@ -1297,6 +1297,8 @@ impl GpuModel {
         let snap_slots = self.mtp.as_ref().map(|mt| mt.snap_active.get()).unwrap_or(0);
         let mut pending_write = false;
         let (mut v_att, mut v_pre, mut v_moe) = (0f64, 0f64, 0f64);
+        let (mut v_gr1, mut v_attn, mut v_gr2, mut v_router, mut v_pump) =
+            (0f64, 0f64, 0f64, 0f64, 0f64);
         let t_layers = Instant::now();
         for layer in 0..cfg.n_layer {
             if let Some(d) = &self.dflash {
@@ -1342,15 +1344,20 @@ impl GpuModel {
             let t_l = Instant::now();
             self.gr_read_mt(layer, false, pending_write, &wsbs)?;
             pending_write = false;
+            let t_la = Instant::now();
+            v_gr1 += t_la.duration_since(t_l).as_secs_f64() * 1e3;
             if cfg.recurrent_layers[layer] {
                 self.gdn_layer_mt(layer, &wsbs)?;
             } else {
                 self.qsa_layer_mt(layer, pos0, &wsbs)?;
             }
+            v_attn += t_la.elapsed().as_secs_f64() * 1e3;
             v_att += t_l.elapsed().as_secs_f64() * 1e3;
             let t_m = Instant::now();
             pending_write = true;
             self.gr_read_mt(layer, true, pending_write, &wsbs)?;
+            let t_lb = Instant::now();
+            v_gr2 += t_lb.duration_since(t_m).as_secs_f64() * 1e3;
             let moe_legacy = std::env::var_os("HAOMANA_MOE_LEGACY").is_some();
             let router_overlap = !moe_legacy
                 && std::env::var_os("HAOMANA_ROUTER_OVERLAP").map_or(true, |v| v != "0");
@@ -1360,9 +1367,12 @@ impl GpuModel {
             } else {
                 self.moe_pre_mt(layer, m)?;
             }
+            let t_lc = Instant::now();
+            v_router += t_lc.duration_since(t_lb).as_secs_f64() * 1e3;
             // Hide the pinned staging copy of admitted experts in this
             // layer's dense + router GPU window, as the prefill path does.
             self.stage_pump_copy(PUMP_MAX)?;
+            v_pump += t_lc.elapsed().as_secs_f64() * 1e3;
             v_pre += t_m.elapsed().as_secs_f64() * 1e3;
             let t_mo = Instant::now();
             if moe_legacy {
@@ -1444,7 +1454,7 @@ impl GpuModel {
         if vprof {
             let lc = self.be.launch_counters().0.saturating_sub(launch0);
             eprintln!(
-                "[verify-prof] m={m} launches={lc} prelude={:.2} layers={:.2} wr={:.2} head+argmax={:.2} sync={:.2} total={:.2} | att={v_att:.2} pre={v_pre:.2} moe={v_moe:.2}",
+                "[verify-prof] m={m} launches={lc} prelude={:.2} layers={:.2} wr={:.2} head+argmax={:.2} sync={:.2} total={:.2} | att={v_att:.2} pre={v_pre:.2} moe={v_moe:.2} | gr1={v_gr1:.2} attn={v_attn:.2} gr2={v_gr2:.2} router={v_router:.2} pump={v_pump:.2}",
                 t_layers.duration_since(tv0).as_secs_f64() * 1e3,
                 d_layers,
                 d_wr,
