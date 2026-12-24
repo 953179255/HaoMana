@@ -251,7 +251,7 @@ python scripts\test_session.py --rounds 20 --port 8814
 | `HAOMANA_PREFILL_BATCH` | 4096 | 预填充分块大小（1–4096，`=1` 回退逐 token） |
 | `HAOMANA_PREFILL_KEEP` | 关 | `=1` 保留 prefill 专属缓冲（arena/pinned 镜像/评分/job 表）不释放（对照用） |
 | `HAOMANA_PREFILL_MEM_PROF` | 关 | `=1` 打印 prefill 缓冲分配/释放日志 |
-| `HAOMANA_TRIM_WS` | 关 | `=1` 启用后台空闲工作集裁剪线程（不再阻塞 decode/请求；配合 `HAOMANA_TRIM_IDLE_MS`，默认 3000 ms） |
+| `HAOMANA_TRIM_WS` | 开 | 默认开启后台空闲工作集裁剪（空闲 `HAOMANA_TRIM_IDLE_MS` 毫秒后把 mmap 专家页从进程工作集退回 OS 缓存，不丢页、不阻塞请求；`=0` 关闭） |
 | `HAOMANA_HYD_PROF` | 关 | `=1` 打印会话水合分阶段耗时（read/hash/kv_grow/state/cache） |
 | `HAOMANA_MOE_TAIL` | 关 | `=1` 实验性 MoE 尾部同小核（f400 实测 +0.30 s，负结果，默认关） |
 | `HAOMANA_MOE_MEGA` | 关 | `=1` 实验性单次 launch 融合 MoE decode mega-kernel（gu/down/combine 一个常驻网格 + 设备内栅栏 + CPU miss 部分走 pinned host 标志等待；gate 逐 token 一致，但默认 decode 因 CPU 专家 miss 主导实测 +~1 ms/tok，负结果，默认关） |

@@ -3803,7 +3803,7 @@ impl GpuModel {
         }
         mem_prof("load done");
         m.quiet.set(false);
-        if env_on("HAOMANA_TRIM_WS") {
+        if env_flag("HAOMANA_TRIM_WS", true) {
             m.start_idle_trimmer();
         }
         Ok(m)
@@ -3832,7 +3832,13 @@ impl GpuModel {
         }
     }
 
-    /// Start the background idle working-set trimmer (HAOMANA_TRIM_WS=1).
+    /// Start the background idle working-set trimmer (default on;
+    /// `HAOMANA_TRIM_WS=0` disables). Experts are read from mmap'd GGUF pages
+    /// that stay in the process working set (Task Manager shows them as used
+    /// RAM even though they are file-backed and reclaimable); after
+    /// `HAOMANA_TRIM_IDLE_MS` (default 3000 ms) of request-idle time the pages
+    /// are unmapped from the process working set back to the OS standby cache
+    /// without discarding them.
     fn start_idle_trimmer(&mut self) {
         if self.trim_thread.is_some() {
             return;

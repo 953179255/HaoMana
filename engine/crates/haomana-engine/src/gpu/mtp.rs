@@ -900,6 +900,7 @@ impl GpuModel {
     }
 
     pub fn spec_begin(&self, s: &Session) -> Result<(), String> {
+        let _op = self.op_begin();
         let m = self.mtp.as_ref().ok_or_else(|| "MTP draft layer not loaded".to_string())?;
         self.ensure_mtp_kv(s.pos.max(1))?;
         if s.pos == 0 || s.last_r.len() != m.hc_dim {
@@ -2114,6 +2115,7 @@ impl GpuModel {
     /// pending token, verify them with the main model and commit the accepted
     /// prefix (rolling the recurrent state back on rejection).
     pub fn spec_step(&self, s: &mut Session, pending_token: i32) -> Result<SpecStepOut, String> {
+        let _op = self.op_begin();
         let m = self.mtp.as_ref().ok_or_else(|| "MTP draft layer not loaded".to_string())?;
         if !m.started.get() || s.pos != m.cursor.get() + 1 {
             self.spec_begin(s)?;
