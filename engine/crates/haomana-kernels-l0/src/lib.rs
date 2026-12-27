@@ -46,6 +46,9 @@ pub const KERNEL_NAMES: &[&str] = &[
     "hm_zero",
     "hm_bf16_round",
     "hm_gr_norm",
+    "hm_mtp_kv_norm_b",
+    "hm_mtp_kv_add_b",
+    "hm_mtp_kv_rope_b",
     "hm_gr_lo",
     "hm_gr_inject",
     "hm_gr_mix",
@@ -215,6 +218,8 @@ mod imp {
     /// Kernel names inside XMX_BIN (SYCL AOT mangled typeinfo names).
     const XMX_KERNEL_NAMES: &[(&str, &str)] = &[
         ("_ZTSN5hmxmx11HmGemmQ8XmxE", "xmx_q8"),
+        ("_ZTSN5hmxmx13HmQ8ScreenXmxE", "xmx_q8_screen"),
+        ("_ZTSN5hmxmx14HmQ8TilemapXmxE", "xmx_q8_tilemap"),
         ("_ZTSN5hmxmx12HmGemmQ8Xmx4E", "xmx_q8_m32"),
         ("_ZTSN5hmxmx12HmGemmQ5KXmxE", "xmx_q5k"),
         ("_ZTSN5hmxmx13HmGemmQ5KXmx4E", "xmx_q5k_m32"),
@@ -245,6 +250,7 @@ mod imp {
         ("_ZTSN5hmxmx12HmDequantXmxE", "xmx_dequant"),
         ("_ZTSN5hmxmx13HmGgBf16Xmx32E", "xmx_gg_bf16_32"),
         ("_ZTSN5hmxmx16HmQsaSparse16XmxE", "xmx_qsa_sparse16"),
+        ("_ZTSN5hmxmx17HmQsaSparseRk4XmxE", "xmx_qsa_sparse_rk4"),
     ];
 
     pub type ZeResult = u32;
@@ -315,6 +321,39 @@ mod imp {
         pub p_next: *const c_void,
         pub flags: u32,
         pub kernel_name: *const u8,
+    }
+    const STYPE_COMMAND_LIST_DESC: u32 = 0xf;
+    const STYPE_EVENT_POOL_DESC: u32 = 0x10;
+    const STYPE_EVENT_DESC: u32 = 0x11;
+    /// ZE_COMMAND_LIST_FLAG_IN_ORDER (bit 3).
+    const COMMAND_LIST_FLAG_IN_ORDER: u32 = 1 << 3;
+    /// ZE_EVENT_POOL_FLAG_HOST_VISIBLE.
+    const EVENT_POOL_FLAG_HOST_VISIBLE: u32 = 1;
+    /// ZE_EVENT_SCOPE_FLAG_DEVICE (bit 1) / HOST (bit 2).
+    pub const EVENT_SCOPE_DEVICE: u32 = 1 << 1;
+    pub const EVENT_SCOPE_HOST: u32 = 1 << 2;
+
+    #[repr(C)]
+    pub struct ZeCommandListDesc {
+        pub stype: u32,
+        pub p_next: *const c_void,
+        pub command_queue_group_ordinal: u32,
+        pub flags: u32,
+    }
+    #[repr(C)]
+    pub struct ZeEventPoolDesc {
+        pub stype: u32,
+        pub p_next: *const c_void,
+        pub flags: u32,
+        pub count: u32,
+    }
+    #[repr(C)]
+    pub struct ZeEventDesc {
+        pub stype: u32,
+        pub p_next: *const c_void,
+        pub index: u32,
+        pub signal: u32,
+        pub wait: u32,
     }
     #[repr(C)]
     pub struct ZeGroupCount {
@@ -400,6 +439,23 @@ mod imp {
     type FnKernelCreate = unsafe extern "system" fn(*mut c_void, *const ZeKernelDesc, *mut *mut c_void) -> ZeResult;
     type FnKernelSetGroupSize = unsafe extern "system" fn(*mut c_void, u32, u32, u32) -> ZeResult;
     type FnKernelSetArg = unsafe extern "system" fn(*mut c_void, u32, usize, *const c_void) -> ZeResult;
+    type FnCmdListCreate =
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *const ZeCommandListDesc, *mut *mut c_void) -> ZeResult;
+    type FnCmdListClose = unsafe extern "system" fn(*mut c_void) -> ZeResult;
+    type FnCmdListReset = unsafe extern "system" fn(*mut c_void) -> ZeResult;
+    type FnQueueCreate =
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *const ZeCommandQueueDesc, *mut *mut c_void) -> ZeResult;
+    type FnQueueExecute =
+        unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut c_void) -> ZeResult;
+    type FnQueueSync = unsafe extern "system" fn(*mut c_void, u64) -> ZeResult;
+    type FnEventPoolCreate =
+        unsafe extern "system" fn(*mut c_void, *const ZeEventPoolDesc, u32, *mut *mut c_void, *mut *mut c_void) -> ZeResult;
+    type FnEventCreate = unsafe extern "system" fn(*mut c_void, *const ZeEventDesc, *mut *mut c_void) -> ZeResult;
+    type FnEventHostSignal = unsafe extern "system" fn(*mut c_void) -> ZeResult;
+    type FnEventHostSync = unsafe extern "system" fn(*mut c_void, u64) -> ZeResult;
+    type FnEventHostReset = unsafe extern "system" fn(*mut c_void) -> ZeResult;
+    type FnAppendWaitOnEvents = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> ZeResult;
+    type FnAppendSignalEvent = unsafe extern "system" fn(*mut c_void, *mut c_void) -> ZeResult;
     #[link(name = "kernel32")]
     extern "system" {
         fn LoadLibraryA(name: *const u8) -> *mut c_void;
@@ -434,6 +490,20 @@ mod imp {
         module_destroy: FnDestroy,
         cmdlist_destroy: FnDestroy,
         context_destroy: FnDestroy,
+        cmdlist_create: FnCmdListCreate,
+        cmdlist_close: FnCmdListClose,
+        cmdlist_reset: FnCmdListReset,
+        queue_create: FnQueueCreate,
+        queue_execute: FnQueueExecute,
+        queue_sync: FnQueueSync,
+        queue_destroy: FnDestroy,
+        event_pool_create: FnEventPoolCreate,
+        event_create: FnEventCreate,
+        event_host_signal: FnEventHostSignal,
+        event_host_sync: FnEventHostSync,
+        event_host_reset: FnEventHostReset,
+        append_wait_events: FnAppendWaitOnEvents,
+        append_signal_event: FnAppendSignalEvent,
     }
 
     unsafe fn sym<T: Copy>(lib: *mut c_void, name: &[u8]) -> std::result::Result<T, KernelError> {
@@ -476,6 +546,18 @@ mod imp {
         cmd_ino: *mut c_void,
         /// True while `cmd` is the in-order list.
         ino_active: std::sync::atomic::AtomicBool,
+        /// Dedicated regular command queue (compute group 0) that executes
+        /// recorded command lists (`execute_list` / `sync_queue`).
+        reg_queue: *mut c_void,
+        /// Active recording target: while non-null, `cur_cmd` routes kernel,
+        /// copy and barrier appends to this regular command list.
+        rec: std::cell::Cell<*mut c_void>,
+        /// Live recorded command lists (destroyed on drop).
+        reg_lists: Mutex<Vec<*mut c_void>>,
+        /// True when the last command appended to the active compute list was a
+        /// barrier (used to skip back-to-back duplicate barriers).
+        last_barrier: std::cell::Cell<bool>,
+        bar_dedup: bool,
         module: *mut c_void,
         kernels: HashMap<&'static str, *mut c_void>,
         _xmx_modules: Vec<*mut c_void>,
@@ -527,6 +609,20 @@ mod imp {
                     module_destroy: sym(lib, b"zeModuleDestroy\0")?,
                     cmdlist_destroy: sym(lib, b"zeCommandListDestroy\0")?,
                     context_destroy: sym(lib, b"zeContextDestroy\0")?,
+                    cmdlist_create: sym(lib, b"zeCommandListCreate\0")?,
+                    cmdlist_close: sym(lib, b"zeCommandListClose\0")?,
+                    cmdlist_reset: sym(lib, b"zeCommandListReset\0")?,
+                    queue_create: sym(lib, b"zeCommandQueueCreate\0")?,
+                    queue_execute: sym(lib, b"zeCommandQueueExecuteCommandLists\0")?,
+                    queue_sync: sym(lib, b"zeCommandQueueSynchronize\0")?,
+                    queue_destroy: sym(lib, b"zeCommandQueueDestroy\0")?,
+                    event_pool_create: sym(lib, b"zeEventPoolCreate\0")?,
+                    event_create: sym(lib, b"zeEventCreate\0")?,
+                    event_host_signal: sym(lib, b"zeEventHostSignal\0")?,
+                    event_host_sync: sym(lib, b"zeEventHostSynchronize\0")?,
+                    event_host_reset: sym(lib, b"zeEventHostReset\0")?,
+                    append_wait_events: sym(lib, b"zeCommandListAppendWaitOnEvents\0")?,
+                    append_signal_event: sym(lib, b"zeCommandListAppendSignalEvent\0")?,
                 };
                 check((f.init)(INIT_GPU), "zeInit")?;
 
@@ -829,6 +925,21 @@ mod imp {
                     device_id: props.device_id,
                     vram_bytes: 0, // total VRAM query lands with the memory work in T4
                 };
+                // Regular compute queue (group 0) for recorded command lists.
+                let qdesc_reg = ZeCommandQueueDesc {
+                    stype: STYPE_COMMAND_QUEUE_DESC,
+                    p_next: std::ptr::null(),
+                    ordinal: 0,
+                    index: 0,
+                    flags: 0,
+                    mode: 0,
+                    priority: 0,
+                };
+                let mut reg_queue: *mut c_void = std::ptr::null_mut();
+                check(
+                    (f.queue_create)(ctx, device, &qdesc_reg, &mut reg_queue),
+                    "zeCommandQueueCreate",
+                )?;
                 let mut group_sizes = HashMap::new();
                 for &name in super::KERNEL_NAMES {
                     group_sizes.insert(name.to_string(), 64u32);
@@ -843,6 +954,11 @@ mod imp {
                     copy_cmd,
                     cmd_ino,
                     ino_active: std::sync::atomic::AtomicBool::new(false),
+                    reg_queue,
+                    rec: std::cell::Cell::new(std::ptr::null_mut()),
+                    reg_lists: Mutex::new(Vec::new()),
+                    last_barrier: std::cell::Cell::new(false),
+                    bar_dedup: std::env::var("HAOMANA_BAR_DEDUP").ok().as_deref() == Some("1"),
                     module,
                     kernels,
                     _xmx_modules: xmx_modules,
@@ -931,11 +1047,16 @@ mod imp {
             if self.cmd_ino.is_null() {
                 return;
             }
+            self.last_barrier.set(false);
             self.ino_active.store(on, Ordering::Relaxed);
         }
 
         #[inline]
         fn cur_cmd(&self) -> *mut c_void {
+            let r = self.rec.get();
+            if !r.is_null() {
+                return r;
+            }
             if self.cmd_ino.is_null() {
                 return self.cmd;
             }
@@ -946,7 +1067,170 @@ mod imp {
             }
         }
 
+        /// Start recording a regular compute command list (queue group 0,
+        /// `in_order` = ZE_COMMAND_LIST_FLAG_IN_ORDER). While recording,
+        /// `launch` / `launch_wg` / `copy_*_async` / `append_barrier` append
+        /// to the list instead of the immediate list. Close it with
+        /// `record_end`, then execute it with `execute_list` + `sync_queue`.
+        /// Recording cannot be nested.
+        pub fn record_begin(&self, in_order: bool) -> Result<u64> {
+            if !self.rec.get().is_null() {
+                return Err(KernelError::Backend("record_begin: already recording".into()));
+            }
+            let desc = ZeCommandListDesc {
+                stype: STYPE_COMMAND_LIST_DESC,
+                p_next: std::ptr::null(),
+                command_queue_group_ordinal: 0,
+                flags: if in_order { COMMAND_LIST_FLAG_IN_ORDER } else { 0 },
+            };
+            let mut cl: *mut c_void = std::ptr::null_mut();
+            check(
+                unsafe { (self.f.cmdlist_create)(self.ctx, self.device, &desc, &mut cl) },
+                "zeCommandListCreate",
+            )?;
+            self.last_barrier.set(false);
+            self.rec.set(cl);
+            self.reg_lists.lock().unwrap().push(cl);
+            Ok(cl as u64)
+        }
+
+        /// Close the list opened by `record_begin` and switch appends back to
+        /// the immediate list.
+        pub fn record_end(&self, list: u64) -> Result<()> {
+            if self.rec.get() as u64 != list {
+                return Err(KernelError::Backend("record_end: not the active list".into()));
+            }
+            self.rec.set(std::ptr::null_mut());
+            self.last_barrier.set(false);
+            check(unsafe { (self.f.cmdlist_close)(list as *mut c_void) }, "zeCommandListClose")
+        }
+
+        /// Submit a closed list on the regular queue (asynchronous; wait with
+        /// `sync_queue`, or an event for overlap with the immediate list).
+        pub fn execute_list(&self, list: u64) -> Result<()> {
+            let mut l = list as *mut c_void;
+            check(
+                unsafe { (self.f.queue_execute)(self.reg_queue, 1, &mut l, std::ptr::null_mut()) },
+                "zeCommandQueueExecuteCommandLists",
+            )
+        }
+
+        /// Submit several closed lists in order on the regular queue.
+        pub fn execute_lists(&self, lists: &[u64]) -> Result<()> {
+            let mut v: Vec<*mut c_void> = lists.iter().map(|&l| l as *mut c_void).collect();
+            check(
+                unsafe {
+                    (self.f.queue_execute)(
+                        self.reg_queue,
+                        v.len() as u32,
+                        v.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                "zeCommandQueueExecuteCommandLists",
+            )
+        }
+
+        /// Host-synchronize the regular queue (all submitted lists complete).
+        pub fn sync_queue(&self) -> Result<()> {
+            check(
+                unsafe { (self.f.queue_sync)(self.reg_queue, u64::MAX) },
+                "zeCommandQueueSynchronize",
+            )
+        }
+
+        /// Reset a closed list so it can be recorded again.
+        pub fn reset_list(&self, list: u64) -> Result<()> {
+            self.last_barrier.set(false);
+            check(unsafe { (self.f.cmdlist_reset)(list as *mut c_void) }, "zeCommandListReset")
+        }
+
+        /// Destroy a recorded list (not executing, not recording).
+        pub fn destroy_list(&self, list: u64) -> Result<()> {
+            if self.rec.get() as u64 == list {
+                self.rec.set(std::ptr::null_mut());
+            }
+            check(unsafe { (self.f.cmdlist_destroy)(list as *mut c_void) }, "zeCommandListDestroy")?;
+            self.reg_lists.lock().unwrap().retain(|&p| p as u64 != list);
+            Ok(())
+        }
+
+        /// Append a wait on host-signalable / device events to the active list.
+        pub fn append_wait_events(&self, events: &[u64]) -> Result<()> {
+            let mut v: Vec<*mut c_void> = events.iter().map(|&e| e as *mut c_void).collect();
+            self.last_barrier.set(false);
+            check(
+                unsafe { (self.f.append_wait_events)(self.cur_cmd(), v.len() as u32, v.as_mut_ptr()) },
+                "zeCommandListAppendWaitOnEvents",
+            )
+        }
+
+        /// Append an event signal to the active list.
+        pub fn append_signal_event(&self, event: u64) -> Result<()> {
+            self.last_barrier.set(false);
+            check(
+                unsafe { (self.f.append_signal_event)(self.cur_cmd(), event as *mut c_void) },
+                "zeCommandListAppendSignalEvent",
+            )
+        }
+
+        /// Create an event pool with host-visible events.
+        pub fn create_event_pool(&self, count: u32) -> Result<u64> {
+            let desc = ZeEventPoolDesc {
+                stype: STYPE_EVENT_POOL_DESC,
+                p_next: std::ptr::null(),
+                flags: EVENT_POOL_FLAG_HOST_VISIBLE,
+                count,
+            };
+            let mut pool: *mut c_void = std::ptr::null_mut();
+            check(
+                unsafe { (self.f.event_pool_create)(self.ctx, &desc, 0, std::ptr::null_mut(), &mut pool) },
+                "zeEventPoolCreate",
+            )?;
+            Ok(pool as u64)
+        }
+
+        /// Create an event in `pool` at `index`. `signal`/`wait` are scope
+        /// flags (`EVENT_SCOPE_HOST` flushes to host visibility).
+        pub fn create_event(&self, pool: u64, index: u32, signal: u32, wait: u32) -> Result<u64> {
+            let desc = ZeEventDesc {
+                stype: STYPE_EVENT_DESC,
+                p_next: std::ptr::null(),
+                index,
+                signal,
+                wait,
+            };
+            let mut ev: *mut c_void = std::ptr::null_mut();
+            check(
+                unsafe { (self.f.event_create)(pool as *mut c_void, &desc, &mut ev) },
+                "zeEventCreate",
+            )?;
+            Ok(ev as u64)
+        }
+
+        /// Signal an event from the host.
+        pub fn event_host_signal(&self, ev: u64) -> Result<()> {
+            check(unsafe { (self.f.event_host_signal)(ev as *mut c_void) }, "zeEventHostSignal")
+        }
+
+        /// Host-synchronize on an event (UINT64_MAX = block until signaled).
+        pub fn event_host_sync(&self, ev: u64) -> Result<()> {
+            check(
+                unsafe { (self.f.event_host_sync)(ev as *mut c_void, u64::MAX) },
+                "zeEventHostSynchronize",
+            )
+        }
+
+        /// Reset an event to the unsignaled state.
+        pub fn event_host_reset(&self, ev: u64) -> Result<()> {
+            check(unsafe { (self.f.event_host_reset)(ev as *mut c_void) }, "zeEventHostReset")
+        }
+
         pub fn append_barrier(&self) -> Result<()> {
+            if self.bar_dedup && self.last_barrier.replace(true) {
+                return Ok(());
+            }
+            self.last_barrier.set(true);
             if !self.cmd_ino.is_null() && self.ino_active.load(Ordering::Relaxed) {
                 return Ok(());
             }
@@ -963,6 +1247,7 @@ mod imp {
 
         /// Append a device global-timestamp write into `slot` (host-pinned device-addressable u64).
         pub fn append_timestamp(&self, slot: u64) -> Result<()> {
+            self.last_barrier.set(false);
             check(
                 unsafe {
                     (self.f.append_timestamp)(
@@ -1059,6 +1344,7 @@ mod imp {
                     return Err(KernelError::Backend(format!("{name}: set arg {i} failed: 0x{r:08x}")));
                 }
             }
+            self.last_barrier.set(false);
             let gc = ZeGroupCount { x: groups[0], y: groups[1], z: groups[2] };
             check(
                 unsafe {
@@ -1076,6 +1362,7 @@ mod imp {
         }
 
         pub fn copy_h2d_async(&self, dst_device: u64, src_host: *const u8, bytes: usize) -> Result<()> {
+            self.last_barrier.set(false);
             check(
                 unsafe {
                     (self.f.append_mem_copy)(
@@ -1093,6 +1380,7 @@ mod imp {
         }
 
         pub fn copy_d2h_async(&self, dst_host: *mut u8, src_device: u64, bytes: usize) -> Result<()> {
+            self.last_barrier.set(false);
             check(
                 unsafe {
                     (self.f.append_mem_copy)(
@@ -1111,6 +1399,7 @@ mod imp {
 
         /// Device-to-device copy on the immediate command list (state snapshots).
         pub fn copy_d2d_async(&self, dst_device: u64, src_device: u64, bytes: usize) -> Result<()> {
+            self.last_barrier.set(false);
             check(
                 unsafe {
                     (self.f.append_mem_copy)(
@@ -1198,6 +1487,16 @@ mod imp {
                     if *slot != 0 {
                         (self.f.mem_free)(self.ctx, *slot as *mut c_void);
                     }
+                }
+                if let Ok(mut lists) = self.reg_lists.lock() {
+                    for cl in lists.drain(..) {
+                        if !cl.is_null() {
+                            (self.f.cmdlist_destroy)(cl);
+                        }
+                    }
+                }
+                if !self.reg_queue.is_null() {
+                    (self.f.queue_destroy)(self.reg_queue);
                 }
                 for k in self.kernels.values() {
                     (self.f.kernel_destroy)(*k);

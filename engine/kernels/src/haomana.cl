@@ -7789,3 +7789,65 @@ __kernel void hm_qsa_attn_v2_rk4_sel_grp8b(__global float *attn, __global const 
         }
     }
 }
+
+// Batched draft K/V-only prefill helpers (grid.x over tokens or dims).
+__kernel void hm_mtp_kv_norm_b(
+    __global const float *r_src, uint r_stride,
+    __global const float *emb_src,
+    __global const float *gh, __global const float *ge,
+    __global float *hnq, __global float *enq,
+    uint hc_dim, uint n, float eps) {
+    uint b = get_group_id(0);
+    uint lid = get_local_id(0);
+    uint wg = get_local_size(0);
+    __local double lb[64];
+    __global const float *row = r_src + (ulong)b * r_stride;
+    double ss = 0.0;
+    for (uint d = lid; d < hc_dim; d += wg) { double v = (double)row[d]; ss += v * v; }
+    lb[lid] = ss;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = wg >> 1; s > 0; s >>= 1) { if (lid < s) lb[lid] += lb[lid + s]; barrier(CLK_LOCAL_MEM_FENCE); }
+    float inv = (float)(1.0 / sqrt(lb[0] / (double)hc_dim + (double)eps));
+    for (uint d = lid; d < hc_dim; d += wg) {
+        float v = row[d] * inv * gh[d];
+        hnq[(ulong)b * hc_dim + d] = round_bf16_f32(v);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    __global const float *erow = emb_src + (ulong)b * n;
+    double es = 0.0;
+    for (uint d = lid; d < n; d += wg) { double v = (double)erow[d]; es += v * v; }
+    lb[lid] = es;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = wg >> 1; s > 0; s >>= 1) { if (lid < s) lb[lid] += lb[lid + s]; barrier(CLK_LOCAL_MEM_FENCE); }
+    float einv = (float)(1.0 / sqrt(lb[0] / (double)n + (double)eps));
+    for (uint d = lid; d < n; d += wg) {
+        float v = erow[d] * einv * ge[d];
+        enq[(ulong)b * n + d] = round_bf16_f32(v);
+    }
+}
+
+__kernel void hm_mtp_kv_add_b(__global float *dst, __global const float *h,
+                              __global const float *e, uint n, uint hc) {
+    uint b = get_group_id(1);
+    uint i = get_global_id(0);
+    if (i >= n) return;
+    __global float *d = dst + (ulong)b * n * hc;
+    __global const float *hh = h + (ulong)b * n * hc;
+    __global const float *ee = e + (ulong)b * n;
+    float ev = ee[i];
+    for (uint c = 0; c < hc; c++) d[(ulong)c * n + i] = round_bf16_f32(hh[(ulong)c * n + i] + ev);
+}
+
+__kernel void hm_mtp_kv_rope_b(
+    __global const float *rope_tab, __global float *k_base, __global const float *gk,
+    __global const double *inv_freq, uint nkv, uint hd, uint n_rot,
+    uint pos0, float eps, uint slot_stride) {
+    uint g = get_group_id(0);
+    uint b = get_group_id(1);
+    if (g >= nkv) return;
+    __global float *kslot = k_base + (ulong)b * slot_stride + (ulong)g * hd;
+    __local double lb[HM_WG];
+    __local float rowbuf[256];
+    hm_norm_rope_job(kslot, kslot, gk, inv_freq, hd, hd, n_rot, pos0 + b, eps,
+                     get_local_id(0), lb, rowbuf, rope_tab);
+}
