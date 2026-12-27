@@ -9,6 +9,7 @@
 
 pub mod cpu;
 pub mod cpu_gemv;
+pub mod cpu_pool;
 pub mod rk4v4;
 #[cfg(windows)]
 pub mod gpu;

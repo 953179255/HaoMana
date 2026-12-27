@@ -65,10 +65,19 @@ pub(crate) struct MtpDev {
     pub(super) shared_down: DevWeight,
     pub(super) gil: u64,
     // routed experts: one contiguous blob array [gate | up | down] per expert
+    // (`experts` = VRAM hot slab of exp_slots.len() slots; the full table lives
+    // in pinned host memory at `experts_host` when the slab is smaller)
     pub(super) experts: u64,
+    pub(super) experts_host: u64,
     pub(super) blob_bytes: usize,
     pub(super) gu_row_bytes: usize,
     pub(super) d_row_bytes: usize,
+    /// VRAM slab LRU state: slot -> expert (u32::MAX = empty), last-use tick.
+    pub(super) exp_slots: RefCell<Vec<u32>>,
+    pub(super) exp_lru: RefCell<Vec<u64>>,
+    pub(super) exp_tick: Cell<u64>,
+    pub(super) exp_hits: Cell<u64>,
+    pub(super) exp_misses: Cell<u64>,
 
     // activation workspace / batch descriptors
     pub(super) ws: Ws,
@@ -82,6 +91,19 @@ pub(crate) struct MtpDev {
     pub(super) hn: u64,
     pub(super) hnq: u64,
     pub(super) h2: u64,
+    // Batched draft KV-only prefill staging (KVB_BATCH rows)
+    pub(super) kv_b_emb: u64,
+    pub(super) kv_b_r: u64,
+    pub(super) kv_b_hnq: u64,
+    pub(super) kv_b_enq: u64,
+    pub(super) kv_b_e2: u64,
+    pub(super) kv_b_h2: u64,
+    pub(super) kv_b_rm: u64,
+    pub(super) kv_b_xn: u64,
+    pub(super) kv_b_xq: u64,
+    pub(super) kv_b_lo: u64,
+    pub(super) kv_b_gate: u64,
+    pub(super) kv_b_mixed: u64,
     // K/V cache [kv_ctx][nkv*hd] (lazily grown up to max_ctx)
     pub(super) k_cache: Cell<u64>,
     pub(super) v_cache: Cell<u64>,
@@ -97,6 +119,14 @@ pub(crate) struct MtpDev {
     pub(super) kv_ctx: Cell<usize>,
     // logits for the verify window (MTP_MAX_ROWS rows) and draft head
     pub(super) verify_logits: u64,
+    /// Draft-head short table: device u32 array of 16-row tile ids of the
+    /// packed Q8 `output.weight` head (`sub_tiles_dev`, 0 = use the full head)
+    /// plus the host copy (`sub_tiles`) and the logits count `sub_n =
+    /// sub_tiles.len()*16`. Draft proposals are still verified against the
+    /// full-vocabulary head, so greedy output is unchanged.
+    pub(super) sub_tiles_dev: u64,
+    pub(super) sub_n: usize,
+    pub(super) sub_tiles: &'static [u32],
     pub(super) arg_ids: u64,
     /// Split-argmax partials: [MTP_MAX_ROWS][32] (f32 val + u32 idx).
     pub(super) arg_part: u64,
@@ -105,6 +135,11 @@ pub(crate) struct MtpDev {
     // prefill carry: residual of the last prompt token of the previous chunk
     pub(super) deferred_r: u64,
     pub(super) carry_cell: Cell<usize>,
+    // Throughput-adaptive MTP controller state (plain baseline ms/tok > 0 enables)
+    pub(super) plain_ref_ms: Cell<f64>,
+    pub(super) ad_ema_mpt: Cell<f64>,
+    pub(super) ad_rounds: Cell<u32>,
+    pub(super) ad_bad: Cell<u32>,
     // rollback snapshots
     pub(super) snap_buf: u64,
     pub(super) snap_slot_bytes: usize,
@@ -132,6 +167,104 @@ pub struct SpecStepOut {
     pub emitted: Vec<i32>,
     /// Next pending token (verify argmax at the accepted row).
     pub next_token: i32,
+    /// Set when the throughput-adaptive controller recommends switching to
+    /// plain decode for the rest of the request (emitted/next_token remain
+    /// valid and must be emitted/fed before switching).
+    pub fallback: bool,
+}
+
+/// Batch row count for batched draft K/V prefill (fits in 16 MiB of scratch).
+const KVB_BATCH: usize = 128;
+
+/// Draft LM-head vocabulary width: 0 means the full target vocabulary, else the
+/// first `N` token ids (`HAOMANA_MTP_VOCAB=N`, default 0 = full).
+/// Restricting only the draft proposals is lossless for greedy verification
+/// (the target still verifies every row with its full vocabulary head), but
+/// the first-65536-ids screen tried earlier (STRATA's `--mtp-vocab 65536`)
+/// excluded most Chinese tokens from the proposal set: measured 2026-12-26 on
+/// trunk40-UD-IQ4_XS, acceptance fell 0.72 -> 0.31 and decode went from
+/// ~23 ms/tok to ~30-32 ms/tok (the draft head is ~0.5 GB Q8, so the screen
+/// only saved ~1.3 ms per draft). Keep the full vocabulary as the default.
+fn draft_head_vocab(full_n: usize) -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let v = *V.get_or_init(|| {
+        std::env::var("HAOMANA_MTP_VOCAB")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    });
+    let n = if v == 0 || v >= full_n { full_n } else { v };
+    (n / 16 * 16).max(16).min(full_n / 16 * 16)
+}
+
+/// Draft-head short table for the Qwen4 248320-token vocab: 16-row tile ids of
+/// the packed Q8 `output.weight` head (`data/qwen4_draft_tiles.txt`).
+///
+/// The full packed Q8 head is ~520 MB and reading it costs ~1.3 ms per draft
+/// step. The table keeps all Chinese-block tiles (ids 95726..148699), bytes,
+/// control tokens and the top English/code tiles by local corpus frequency +
+/// basalt's draft-vocabulary density (~37% of the tiles by 16-row granularity,
+/// so the 16-column VNNI tile layout stays coalesced), and `xmx_q8_tilemap`
+/// scores only those tiles straight out of the packed head: no second copy in
+/// VRAM. Only *proposals* are restricted: verify still scores the full
+/// vocabulary, so greedy output is unchanged. `HAOMANA_MTP_VOCAB_TABLE=0`
+/// disables it; an explicit `HAOMANA_MTP_VOCAB=N` (legacy prefix screen)
+/// takes precedence.
+fn draft_tile_table() -> Option<&'static [u32]> {
+    static T: std::sync::OnceLock<Option<Vec<u32>>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let legacy = std::env::var("HAOMANA_MTP_VOCAB")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map_or(false, |n| n > 0);
+        let on = std::env::var("HAOMANA_MTP_VOCAB_TABLE").map_or(true, |v| truthy(&v));
+        if legacy || !on {
+            return None;
+        }
+        let txt = include_str!("../../data/qwen4_draft_tiles.txt");
+        let mut v: Vec<u32> = Vec::new();
+        for line in txt.lines() {
+            if line.trim_start().starts_with('#') {
+                continue;
+            }
+            for s in line.split_whitespace() {
+                if let Ok(id) = s.parse::<u32>() {
+                    v.push(id);
+                }
+            }
+        }
+        if v.len() < 16 || v.windows(2).any(|w| w[0] >= w[1]) {
+            eprintln!("[gpu] draft tile table ignored ({} tiles, not strictly ascending)", v.len());
+            return None;
+        }
+        Some(v)
+    })
+    .as_deref()
+}
+
+/// Tile list for this head (None when disabled or when the head is not the
+/// packed Q6_K output head of the 248320-vocab model the table was built for).
+fn short_head_tiles(head: &DevWeight, cfg: &crate::ModelConfig) -> Option<&'static [u32]> {
+    let tiles = draft_tile_table()?;
+    if !(head.ty == 14
+        && head.xmx_ptr != 0
+        && head.k == cfg.hidden_size
+        && head.k % 32 == 0
+        && head.n == cfg.vocab_size
+        && head.n == 248320)
+    {
+        return None;
+    }
+    let head_tiles = head.n.div_ceil(16);
+    if tiles.iter().any(|&t| t as usize >= head_tiles) {
+        return None;
+    }
+    Some(tiles)
+}
+
+/// Device bytes `attach_short_head` will allocate (0 when not applicable).
+pub(super) fn short_head_bytes(head: &DevWeight, cfg: &crate::ModelConfig) -> usize {
+    short_head_tiles(head, cfg).map_or(0, |t| t.len() * 4)
 }
 
 fn align256(v: usize) -> usize {
@@ -456,23 +589,67 @@ pub(super) fn load_mtp(
     if exp_len != exp_bytes {
         return Err(format!("experts.bin size {} != {}", exp_len, exp_bytes));
     }
-    let experts = ar.raw(exp_bytes, "experts")?;
+    // MTP routed-expert VRAM footprint: the draft routes `topk` of 256 experts
+    // and the routing is heavily skewed (measured 2026-12-26: 258 drafts, top
+    // 64 experts = 88.9% of selections, LRU-64 misses 21.5% = ~1.7 copies per
+    // draft). Keep only `hot_n` slots in VRAM and the full table in pinned host
+    // memory; a miss copies the 3.42 MB expert blob on demand. Frees
+    // (256 - hot_n) * blob_bytes of VRAM for the trunk expert cache
+    // (~395 slots at hot_n=64). `HAOMANA_MTP_HOT_EXPERTS=256` restores the
+    // full-VRAM layout; a pinned-alloc failure also falls back to it.
+    let want_hot: usize = std::env::var("HAOMANA_MTP_HOT_EXPERTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(64)
+        .clamp(topk.max(1), n_expert);
+    let mut experts_host = 0u64;
+    let mut hot_n = n_expert;
+    if want_hot < n_expert {
+        match be.alloc_host_pinned(exp_bytes) {
+            Ok(h) => {
+                experts_host = h;
+                hot_n = want_hot;
+            }
+            Err(e) => {
+                eprintln!(
+                    "[gpu] MTP experts: pinned host table ({exp_bytes} B) failed ({e}); keeping all {n_expert} experts in VRAM"
+                );
+            }
+        }
+    }
+    let experts = ar.raw(hot_n * blob_bytes, "experts")?;
     {
         use std::io::Read;
         let mut exp_file = exp_file;
-        let mut buf = vec![0u8; 64 * 1024 * 1024];
-        let mut off = 0usize;
-        while off < exp_bytes {
-            let n = (exp_bytes - off).min(buf.len());
+        if experts_host != 0 {
+            let dst = unsafe { std::slice::from_raw_parts_mut(experts_host as *mut u8, exp_bytes) };
             exp_file
-                .read_exact(&mut buf[..n])
-                .map_err(|e| format!("read experts.bin at {off}: {e}"))?;
-            be.copy_h2d(experts + off as u64, buf.as_ptr(), n)
-                .map_err(|e| format!("h2d mtp experts at {off}: {e}"))?;
-            off += n;
+                .read_exact(dst)
+                .map_err(|e| format!("read experts.bin into pinned host: {e}"))?;
+        } else {
+            let mut buf = vec![0u8; 64 * 1024 * 1024];
+            let mut off = 0usize;
+            while off < exp_bytes {
+                let n = (exp_bytes - off).min(buf.len());
+                exp_file
+                    .read_exact(&mut buf[..n])
+                    .map_err(|e| format!("read experts.bin at {off}: {e}"))?;
+                be.copy_h2d(experts + off as u64, buf.as_ptr(), n)
+                    .map_err(|e| format!("h2d mtp experts at {off}: {e}"))?;
+                off += n;
+            }
         }
     }
 
+    if experts_host != 0 {
+        eprintln!(
+            "[gpu] MTP experts: {hot_n}/{} slots hot in VRAM ({:.0} MiB) + {:.0} MiB pinned host table (miss = {:.1} MiB H2D)",
+            n_expert,
+            (hot_n * blob_bytes) as f64 / 1048576.0,
+            ((n_expert - hot_n) * blob_bytes) as f64 / 1048576.0,
+            blob_bytes as f64 / 1048576.0
+        );
+    }
     // Activation workspace.
     let emb = ar.f(n, "emb")?;
     let en = ar.f(n, "en")?;
@@ -638,6 +815,20 @@ pub(super) fn load_mtp(
     let snap_slot_bytes = off.max(256);
     let snap_buf = ar.raw(snap_slot_bytes * max_drafts, "snapshots")?;
 
+    let kvb = KVB_BATCH;
+    let kv_b_emb = ar.raw(kvb * n * 4, "kv_b_emb")?;
+    let kv_b_r = ar.raw(kvb * hc_dim * 4, "kv_b_r")?;
+    let kv_b_hnq = ar.raw(kvb * hc_dim * 4, "kv_b_hnq")?;
+    let kv_b_enq = ar.raw(kvb * n * 4, "kv_b_enq")?;
+    let kv_b_e2 = ar.raw(kvb * n * 4, "kv_b_e2")?;
+    let kv_b_h2 = ar.raw(kvb * hc_dim * 4, "kv_b_h2")?;
+    let kv_b_rm = ar.raw(kvb * hc_dim * 4, "kv_b_rm")?;
+    let kv_b_xn = ar.raw(kvb * hc_dim * 4, "kv_b_xn")?;
+    let kv_b_xq = ar.raw(kvb * hc_dim * 4, "kv_b_xq")?;
+    let kv_b_lo = ar.raw(kvb * hc_dim * 4, "kv_b_lo")?;
+    let kv_b_gate = ar.raw(kvb * hc_dim * 4, "kv_b_gate")?;
+    let kv_b_mixed = ar.raw(kvb * hc_dim * 4, "kv_b_mixed")?;
+
     bytes_used += ar.bytes;
     let dev = MtpDev {
         n,
@@ -682,9 +873,15 @@ pub(super) fn load_mtp(
         shared_down,
         gil,
         experts,
+        experts_host,
         blob_bytes,
         gu_row_bytes,
         d_row_bytes,
+        exp_slots: RefCell::new(vec![u32::MAX; hot_n]),
+        exp_lru: RefCell::new(vec![0u64; hot_n]),
+        exp_tick: Cell::new(0),
+        exp_hits: Cell::new(0),
+        exp_misses: Cell::new(0),
         ws,
         batch_attn_hc,
         batch_mlp_hc,
@@ -696,6 +893,18 @@ pub(super) fn load_mtp(
         hn,
         hnq,
         h2,
+        kv_b_emb,
+        kv_b_r,
+        kv_b_hnq,
+        kv_b_enq,
+        kv_b_e2,
+        kv_b_h2,
+        kv_b_rm,
+        kv_b_xn,
+        kv_b_xq,
+        kv_b_lo,
+        kv_b_gate,
+        kv_b_mixed,
         k_cache: Cell::new(k_cache),
         v_cache: Cell::new(v_cache),
         kv_quant,
@@ -707,11 +916,18 @@ pub(super) fn load_mtp(
         vf,
         kv_ctx: Cell::new(mtp_kv_ctx),
         verify_logits,
+        sub_tiles_dev: 0,
+        sub_n: 0,
+        sub_tiles: &[],
         arg_ids,
         arg_part,
         spec_r,
         deferred_r,
         carry_cell: Cell::new(usize::MAX),
+        plain_ref_ms: Cell::new(0.0),
+        ad_ema_mpt: Cell::new(0.0),
+        ad_rounds: Cell::new(0),
+        ad_bad: Cell::new(0),
         snap_buf,
         snap_slot_bytes,
         snap_layer,
@@ -739,10 +955,57 @@ fn ar_bytes_add(acc: &mut usize, v: usize) {
 }
 
 impl MtpDev {
+    /// Attach the draft-head short table: upload the kept 16-row tile ids of
+    /// the packed `output.weight` head to the device (the weights themselves
+    /// stay where they are; `xmx_q8_tilemap` reads just those tiles).
+    /// Returns device bytes allocated (0 = table unavailable / disabled).
+    pub(super) fn attach_short_head(
+        &mut self,
+        be: &L0Backend,
+        head: &DevWeight,
+        cfg: &crate::ModelConfig,
+    ) -> usize {
+        let Some(tiles) = short_head_tiles(head, cfg) else { return 0 };
+        let bytes = tiles.len() * 4;
+        let padded = (bytes + 255) & !255usize;
+        let ptr = match be.alloc_device(padded) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[gpu] MTP draft tile table alloc failed: {e}");
+                return 0;
+            }
+        };
+        if let Err(e) = be.copy_h2d(ptr, tiles.as_ptr() as *const u8, bytes) {
+            eprintln!("[gpu] MTP draft tile table h2d failed: {e}");
+            let _ = be.free(ptr);
+            return 0;
+        }
+        self.sub_tiles_dev = ptr;
+        self.sub_tiles = tiles;
+        self.sub_n = tiles.len() * 16;
+        self.loaded_bytes += padded;
+        eprintln!(
+            "[gpu] MTP draft tile table: {} tiles = {} rows ({:.1}% of the packed head; head read {:.0} -> {:.0} MB, +{} KiB VRAM)",
+            tiles.len(),
+            self.sub_n,
+            100.0 * tiles.len() as f64 / head.n.div_ceil(16) as f64,
+            head.n as f64 * head.k as f64 / 1e6,
+            self.sub_n as f64 * head.k as f64 / 1e6,
+            padded / 1024
+        );
+        padded
+    }
+
     /// Free the MTP draft weights/scratch when only the verify-prefix buffers
     /// (snapshots + logits + argmax ids) are needed (DFlash2 drafting mode).
     pub(super) fn release_draft_weights(&mut self, be: &L0Backend) -> usize {
         let mut ptrs: Vec<u64> = Vec::new();
+        if self.sub_tiles_dev != 0 {
+            ptrs.push(self.sub_tiles_dev);
+            self.sub_tiles_dev = 0;
+            self.sub_n = 0;
+            self.sub_tiles = &[];
+        }
         let mut push_w = |w: &mut DevWeight, ptrs: &mut Vec<u64>| {
             if w.ptr != 0 {
                 ptrs.push(w.ptr);
@@ -763,6 +1026,10 @@ impl MtpDev {
             ptrs.push(self.experts);
             self.experts = 0;
         }
+        if self.experts_host != 0 {
+            ptrs.push(self.experts_host);
+            self.experts_host = 0;
+        }
         // ws activation scratch (keep verify_logits via arg_ids/snap_buf below)
         let ws_ptrs = [
             self.ws.r, self.ws.xn, self.ws.xq, self.ws.gate, self.ws.lo,
@@ -775,6 +1042,9 @@ impl MtpDev {
             self.ws.qsa_iq, self.ws.qsa_attn, self.ws.qsa_scores, self.ws.qsa_logits,
             self.ws.qsa_ids, self.ws.bases, self.ws.cpu_partial,
             self.emb, self.en, self.enq, self.e2, self.hn, self.hnq, self.h2,
+            self.kv_b_emb, self.kv_b_r, self.kv_b_hnq, self.kv_b_enq, self.kv_b_e2, self.kv_b_h2,
+            self.kv_b_rm, self.kv_b_xn, self.kv_b_xq, self.kv_b_lo, self.kv_b_gate,
+            self.kv_b_mixed,
             self.k_cache.get(), self.v_cache.get(), self.spec_r, self.deferred_r,
             self.k_q.get(), self.k_s.get(), self.v_q.get(), self.v_s.get(), self.kf, self.vf,
         ];
@@ -817,6 +1087,68 @@ impl GpuModel {
 
     pub fn mtp_max_drafts(&self) -> usize {
         self.mtp.as_ref().map(|m| m.max_drafts).unwrap_or(0)
+    }
+
+    /// Lazy MTP activation: load the draft layer into a model that was started
+    /// without it (the worker defers MTP until the first greedy request so
+    /// sampled requests never pay for the ~1 GiB draft layer / ~600 expert
+    /// slots). Frees expert-cache pool bytes for it first; a no-op once loaded.
+    pub fn enable_mtp(&mut self, dir: &Path) -> Result<(), String> {
+        if self.mtp.is_some() {
+            return Ok(());
+        }
+        let max_drafts = self.mtp_drafts.clamp(1, MTP_MAX_ROWS - 1);
+        // Draft-layer VRAM footprint measured ~1002 MiB for drafts=1 with all
+        // 256 routed experts in VRAM. The expert table is split now: `hot_n`
+        // slots in a VRAM slab + the rest in pinned host memory, so release
+        // only what the load will actually take (the old fixed 1000 MiB left
+        // the freed-but-unused space out of the expert cache).
+        let n = self.model.cfg.hidden_size;
+        let ff = self.model.cfg.moe_intermediate_size;
+        let blob = 2 * ff * (n / 32 * 34) + n * (ff / 32 * 34);
+        let n_exp = self.model.cfg.n_expert;
+        let want_hot = std::env::var("HAOMANA_MTP_HOT_EXPERTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(64)
+            .clamp(self.model.cfg.n_expert_used.max(1), n_exp);
+        let freed = (n_exp.saturating_sub(want_hot)) * blob;
+        let sub_est = short_head_bytes(&self.head, &self.model.cfg);
+        let reserve_bytes = (1000usize * 1024 * 1024).saturating_sub(freed) + 24 * 1024 * 1024 + sub_est;
+        let pool_slots = self
+            .cache_pool_end
+            .get()
+            .saturating_sub(self.cache_pool_start);
+        let pool_bytes = pool_slots.saturating_mul(self.slot_bytes);
+        let release = reserve_bytes.min(pool_bytes);
+        if self.slot_bytes > 0 && release >= self.slot_bytes * 16 {
+            let _ = self.release_cache_pool_bytes(release);
+        }
+        let t = Instant::now();
+        let (mut dev, mut bytes) = load_mtp(
+            &self.be,
+            &self.model.cfg,
+            self.qsa_max_ctx,
+            max_drafts,
+            self.prefill_batch,
+            &self.layers,
+            self.ws.ple_ring,
+            self.rope_inv,
+            dir,
+            self.kv_quant,
+        )?;
+        bytes += dev.attach_short_head(&self.be, &self.head, &self.model.cfg);
+        self.mtp = Some(dev);
+        self.mtp_enabled = true;
+        eprintln!(
+            "[gpu] MTP draft layer (lazy): {} ({} MiB resident, drafts={}) in {:.2}s; pool_end {} slots",
+            dir.display(),
+            bytes / 1048576,
+            max_drafts,
+            t.elapsed().as_secs_f32(),
+            self.cache_pool_end.get()
+        );
+        Ok(())
     }
 
     /// Reset the MTP draft state for a new generation starting after `s`'s
@@ -922,7 +1254,20 @@ impl GpuModel {
         m.first_cell.set(0);
         m.carry_cell.set(usize::MAX);
         m.started.set(true);
+        m.plain_ref_ms.set(0.0);
+        m.ad_ema_mpt.set(0.0);
+        m.ad_rounds.set(0);
+        m.ad_bad.set(0);
         Ok(())
+    }
+
+    /// Provide the measured plain-decode ms/token baseline of the current
+    /// request (call after `spec_begin`). Enables throughput-adaptive fallback
+    /// inside `spec_step`. `0` disables it (e.g. raw benchmarks).
+    pub fn set_mtp_plain_ref_ms(&self, ms: f64) {
+        if let Some(m) = self.mtp.as_ref() {
+            m.plain_ref_ms.set(if ms.is_finite() && ms > 0.0 { ms } else { 0.0 });
+        }
     }
 
     /// Prefill hook (before the chunk layers): reset the draft K/V for a fresh
@@ -947,8 +1292,23 @@ impl GpuModel {
     pub(super) fn mtp_prefill_after(&self, pos0: usize, chunk: &[i32], wsbs: &[Ws]) -> Result<(), String> {
         let m = self.mtp.as_ref().ok_or_else(|| "MTP draft layer not loaded".to_string())?;
         let m_len = chunk.len();
-        for b in 0..m_len.saturating_sub(1) {
-            self.mtp_cell_run(chunk[b + 1], wsbs[b].r, pos0 + b, false, b)?;
+        let batch_on = m.kv_quant != 3
+            && m_len >= 16
+            && std::env::var("HAOMANA_MTP_KV_BATCH").ok().as_deref() != Some("0");
+        let mut done_kv = false;
+        if batch_on {
+            match self.mtp_kv_prefill_batched(pos0, chunk, wsbs) {
+                Ok(()) => done_kv = true,
+                Err(e) => {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| eprintln!("[mtp] batched KV prefill fallback ({e})"));
+                }
+            }
+        }
+        if !done_kv {
+            for b in 0..m_len.saturating_sub(1) {
+                self.mtp_cell_run(chunk[b + 1], wsbs[b].r, pos0 + b, false, b)?;
+            }
         }
         let last_b = m_len - 1;
         self.be
@@ -956,6 +1316,169 @@ impl GpuModel {
             .map_err(|e| format!("copy deferred_r: {e}"))?;
         self.bar()?;
         m.carry_cell.set(pos0 + last_b);
+        Ok(())
+    }
+
+    /// Batched K/V-only draft forward over a prompt chunk. Each prompt token's
+    /// KV depends only on its own main-model residual and token id (no draft
+    /// attention over other rows), so all rows of a sub-batch run through
+    /// matrix projections together instead of `m_len` single-token cells.
+    /// Writes draft K/V cells `[pos0 .. pos0 + m_len - 1]` and leaves the
+    /// carry/deferred bookkeeping to the caller.
+    fn mtp_kv_prefill_batched(&self, pos0: usize, chunk: &[i32], wsbs: &[Ws]) -> Result<(), String> {
+        let m = self.mtp.as_ref().ok_or_else(|| "MTP draft layer not loaded".to_string())?;
+        let n = m.n;
+        let hc = m.hc;
+        let hc_dim = m.hc_dim;
+        let s_stride = hc_dim;
+        let nkv = m.nkv;
+        let hd = m.hd;
+        let slot_f = nkv * hd;
+        let n_kv = chunk.len().saturating_sub(1);
+        self.ensure_mtp_kv(pos0 + n_kv.max(1))?;
+        let emb_w = Weight::new(&self.model.g, "token_embd.weight")?;
+        let inv_hc = 1.0f32 / hc as f32;
+
+        let mut b0 = 0usize;
+        while b0 < n_kv {
+            let mb = (n_kv - b0).min(KVB_BATCH);
+            if mb < 8 {
+                // Tail of fewer than 8 rows: run the single-cell path.
+                for i in b0..n_kv {
+                    self.mtp_cell_run(chunk[i + 1], wsbs[i].r, pos0 + i, false, i)?;
+                }
+                break;
+            }
+            // Drain previous sub-batch before overwriting pinned_emb staging.
+            self.be.sync_inner().map_err(|e| format!("mtp kv batch sync: {e}"))?;
+            for i in 0..mb {
+                let buf = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (m.pinned_emb + (i * n * 4) as u64) as *mut f32,
+                        n,
+                    )
+                };
+                emb_w.dequant_row(chunk[b0 + i + 1] as usize, buf)?;
+                round_bf16_inplace(buf);
+            }
+            self.be
+                .copy_h2d_async(m.kv_b_emb, m.pinned_emb as *const u8, mb * n * 4)
+                .map_err(|e| format!("mtp kv batch emb h2d: {e}"))?;
+            // Gather row residuals into a compact stride-hc_dim buffer.
+            for i in 0..mb {
+                self.be
+                    .copy_d2d_async(m.kv_b_r + (i * hc_dim * 4) as u64, wsbs[b0 + i].r, hc_dim * 4)
+                    .map_err(|e| format!("mtp kv batch r d2d: {e}"))?;
+            }
+            self.bar()?;
+            self.be
+                .launch_wg(
+                    "hm_mtp_kv_norm_b",
+                    &[
+                        KernelArg::Ptr(m.kv_b_r),
+                        KernelArg::U32(hc_dim as u32),
+                        KernelArg::Ptr(m.kv_b_emb),
+                        KernelArg::Ptr(m.pre_norm_hid),
+                        KernelArg::Ptr(m.pre_norm_emb),
+                        KernelArg::Ptr(m.kv_b_hnq),
+                        KernelArg::Ptr(m.kv_b_enq),
+                        KernelArg::U32(hc_dim as u32),
+                        KernelArg::U32(n as u32),
+                        KernelArg::F32(m.eps),
+                    ],
+                    [mb as u32, 1, 1],
+                    64,
+                )
+                .map_err(|e| format!("hm_mtp_kv_norm_b: {e}"))?;
+            self.bar()?;
+            self.launch_gemv_mt(m.fc_embedding.ty, m.kv_b_e2, m.kv_b_enq, &m.fc_embedding, 1, 0.0, mb, n, n)?;
+            self.launch_gemv_mt(m.fc_hidden.ty, m.kv_b_h2, m.kv_b_hnq, &m.fc_hidden, 1, 0.0, mb * hc, n, n)?;
+            self.bar()?;
+            self.be
+                .launch_wg(
+                    "hm_mtp_kv_add_b",
+                    &[
+                        KernelArg::Ptr(m.kv_b_rm),
+                        KernelArg::Ptr(m.kv_b_h2),
+                        KernelArg::Ptr(m.kv_b_e2),
+                        KernelArg::U32(n as u32),
+                        KernelArg::U32(hc as u32),
+                    ],
+                    [(n.div_ceil(64)) as u32, mb as u32, 1],
+                    64,
+                )
+                .map_err(|e| format!("hm_mtp_kv_add_b: {e}"))?;
+            self.bar()?;
+            // Attention hyper-connection read on Rm (no residual write-back).
+            self.be
+                .launch_wg(
+                    "hm_gr_norm_w_mt",
+                    &[
+                        KernelArg::Ptr(m.kv_b_xn),
+                        KernelArg::Ptr(m.kv_b_xq),
+                        KernelArg::Ptr(m.kv_b_rm),
+                        KernelArg::Ptr(m.attn_hc_norm),
+                        KernelArg::Ptr(m.kv_b_rm),
+                        KernelArg::Ptr(m.kv_b_rm),
+                        KernelArg::U32(n as u32),
+                        KernelArg::U32(hc as u32),
+                        KernelArg::F32(m.eps),
+                        KernelArg::U32(0),
+                        KernelArg::U32(s_stride as u32),
+                    ],
+                    [hc as u32, mb as u32, 1],
+                    256,
+                )
+                .map_err(|e| format!("mtp kv hm_gr_norm_w_mt: {e}"))?;
+            self.bar()?;
+            self.launch_gemv_mt(m.attn_hc_down.ty, m.kv_b_lo, m.kv_b_xq, &m.attn_hc_down, 2, inv_hc, mb, s_stride, s_stride)?;
+            self.launch_gemv_mt(m.attn_hc_up.ty, m.kv_b_gate, m.kv_b_lo, &m.attn_hc_up, 0, 0.0, mb, s_stride, s_stride)?;
+            self.bar()?;
+            self.be
+                .launch_wg(
+                    "hm_gr_up_apply_mt",
+                    &[
+                        KernelArg::Ptr(m.kv_b_mixed),
+                        KernelArg::Ptr(m.kv_b_gate),
+                        KernelArg::Ptr(m.kv_b_xn),
+                        KernelArg::U32(n as u32),
+                        KernelArg::U32(hc as u32),
+                        KernelArg::U32(mb as u32),
+                        KernelArg::U32(s_stride as u32),
+                        KernelArg::U32(s_stride as u32),
+                    ],
+                    [n.div_ceil(256) as u32, mb as u32, 1],
+                    256,
+                )
+                .map_err(|e| format!("mtp kv hm_gr_up_apply_mt: {e}"))?;
+            self.bar()?;
+            let k_base = m.k_cache.get() + ((pos0 + b0) * slot_f) as u64 * 4;
+            let v_base = m.v_cache.get() + ((pos0 + b0) * slot_f) as u64 * 4;
+            self.launch_gemv_mt(m.k_proj.ty, k_base, m.kv_b_mixed, &m.k_proj, 0, 0.0, mb, s_stride, slot_f)?;
+            self.launch_gemv_mt(m.v_proj.ty, v_base, m.kv_b_mixed, &m.v_proj, 0, 0.0, mb, s_stride, slot_f)?;
+            self.bar()?;
+            self.be
+                .launch_wg(
+                    "hm_mtp_kv_rope_b",
+                    &[
+                        KernelArg::Ptr(self.rope_tab),
+                        KernelArg::Ptr(k_base),
+                        KernelArg::Ptr(m.k_norm),
+                        KernelArg::Ptr(self.rope_inv),
+                        KernelArg::U32(nkv as u32),
+                        KernelArg::U32(hd as u32),
+                        KernelArg::U32(m.n_rot as u32),
+                        KernelArg::U32((pos0 + b0) as u32),
+                        KernelArg::F32(m.eps),
+                        KernelArg::U32(slot_f as u32),
+                    ],
+                    [nkv as u32, mb as u32, 1],
+                    64,
+                )
+                .map_err(|e| format!("hm_mtp_kv_rope_b: {e}"))?;
+            self.bar()?;
+            b0 += mb;
+        }
         Ok(())
     }
 
@@ -1193,7 +1716,29 @@ impl GpuModel {
         Ok(())
     }
 
+    /// Verify-window entry: switch the backend to the in-order compute list for
+    /// the whole window by default (same trick `forward_token` uses for decode:
+    /// the driver orders commands so `bar()` becomes a no-op). The window has
+    /// ~1000 barriers; measured 2026-12-26 verify 34.2-34.3 -> 31.9-33.6 ms and
+    /// decode ~-0.5..-1 ms/tok with it. `HAOMANA_VERIFY_INORDER=0` keeps the
+    /// relaxed list (which can overlap independent kernels).
     pub(super) fn verify_chunk(&self, s: &mut Session, chunk: &[i32]) -> Result<Vec<u32>, String> {
+        let ino = !self.cmd_ino_null()
+            && matches!(
+                std::env::var("HAOMANA_VERIFY_INORDER").ok().as_deref(),
+                None | Some("1") | Some("true") | Some("on")
+            );
+        if ino {
+            self.be.set_inorder(true);
+        }
+        let res = self.verify_chunk_inner(s, chunk);
+        if ino {
+            self.be.set_inorder(false);
+        }
+        res
+    }
+
+    fn verify_chunk_inner(&self, s: &mut Session, chunk: &[i32]) -> Result<Vec<u32>, String> {
         let cfg = &self.model.cfg;
         let pos0 = s.pos;
         let m = chunk.len();
@@ -1452,9 +1997,9 @@ impl GpuModel {
             }
         }
         if vprof {
-            let lc = self.be.launch_counters().0.saturating_sub(launch0);
+            let (lc, bc) = { let (a, b) = self.be.launch_counters(); (a.saturating_sub(launch0), b.saturating_sub(barrier0)) };
             eprintln!(
-                "[verify-prof] m={m} launches={lc} prelude={:.2} layers={:.2} wr={:.2} head+argmax={:.2} sync={:.2} total={:.2} | att={v_att:.2} pre={v_pre:.2} moe={v_moe:.2} | gr1={v_gr1:.2} attn={v_attn:.2} gr2={v_gr2:.2} router={v_router:.2} pump={v_pump:.2}",
+                "[verify-prof] m={m} launches={lc} bars={bc} prelude={:.2} layers={:.2} wr={:.2} head+argmax={:.2} sync={:.2} total={:.2} | att={v_att:.2} pre={v_pre:.2} moe={v_moe:.2} | gr1={v_gr1:.2} attn={v_attn:.2} gr2={v_gr2:.2} router={v_router:.2} pump={v_pump:.2}",
                 t_layers.duration_since(tv0).as_secs_f64() * 1e3,
                 d_layers,
                 d_wr,
@@ -1983,9 +2528,72 @@ impl GpuModel {
         }
         order[..topk].sort_unstable_by(cmp);
         let sel = &order[..topk];
+        if std::env::var_os("HAOMANA_MTP_ROUTE_LOG").is_some() {
+            let mut line = String::from("[mtp-route]");
+            for &e in sel {
+                line.push(' ');
+                line.push_str(&e.to_string());
+            }
+            eprintln!("{line}");
+        }
         let wsum: f32 = sel.iter().map(|&e| rlogits[e]).sum();
         let weights: Vec<f32> = sel.iter().map(|&e| rlogits[e] / wsum).collect();
-        let bases: Vec<u64> = sel.iter().map(|&e| m.experts + (e as u64) * (m.blob_bytes as u64)).collect();
+        // Resolve the routed experts against the VRAM slab (LRU replacement;
+        // a miss queues a blob H2D from the pinned host table, completed by
+        // the barrier after the bases/weights uploads below). When the full
+        // table is in VRAM (experts_host == 0) this is the old direct base.
+        let bases: Vec<u64> = if m.experts_host == 0 {
+            sel.iter().map(|&e| m.experts + (e as u64) * (m.blob_bytes as u64)).collect()
+        } else {
+            let blob = m.blob_bytes as u64;
+            let mut slots = m.exp_slots.borrow_mut();
+            let mut lru = m.exp_lru.borrow_mut();
+            let tick = m.exp_tick.get().wrapping_add(1).max(1);
+            m.exp_tick.set(tick);
+            let mut bases: Vec<u64> = Vec::with_capacity(topk);
+            let mut copies: Vec<(u64, u64)> = Vec::new();
+            for &e in sel.iter() {
+                let hit = slots.iter().position(|&v| v == e as u32);
+                let s = match hit {
+                    Some(s) => {
+                        m.exp_hits.set(m.exp_hits.get() + 1);
+                        s
+                    }
+                    None => {
+                        // Prefer an empty slot, else evict the LRU slot.
+                        let mut vic = 0usize;
+                        let mut best = u64::MAX;
+                        for (s, &v) in slots.iter().enumerate() {
+                            if v == u32::MAX {
+                                vic = s;
+                                break;
+                            }
+                            if lru[s] < best {
+                                best = lru[s];
+                                vic = s;
+                            }
+                        }
+                        slots[vic] = e as u32;
+                        m.exp_misses.set(m.exp_misses.get() + 1);
+                        copies.push((
+                            m.experts + (vic as u64) * blob,
+                            m.experts_host + (e as u64) * blob,
+                        ));
+                        vic
+                    }
+                };
+                lru[s] = tick;
+                bases.push(m.experts + (s as u64) * blob);
+            }
+            drop(lru);
+            drop(slots);
+            for (dst, src) in copies {
+                self.be
+                    .copy_h2d_async(dst, src as *const u8, m.blob_bytes)
+                    .map_err(|e| format!("mtp expert slab H2D: {e}"))?;
+            }
+            bases
+        };
         unsafe {
             let pb = m.pinned_bases as *mut u64;
             let pw = m.pinned_weights as *mut f32;
@@ -2085,13 +2693,124 @@ impl GpuModel {
         // Final hyper-connection mixer -> draft head -> greedy token.
         self.gr_read_core(&m.ws, m.mixer_hc_norm, &m.batch_mixer, &m.mixer_hc_up, false)?;
         mark("combine+hc", &mut t_prev);
-        self.enqueue_head(m.ws.mixed, m.verify_logits)?;
+        let h = &self.head;
+        let screen_n = draft_head_vocab(h.n);
+        let use_screen = h.ty == 14 && h.xmx_ptr != 0 && h.k == n && screen_n < h.n;
+        // Draft-head tile table (kept 16-row tiles of the packed head, read in
+        // place) wins over the legacy prefix screen; index -> token id below.
+        let use_table = m.sub_tiles_dev != 0 && m.sub_n >= 16;
+        if use_table {
+            let sub_n = m.sub_n;
+            let scale_off = (h.n.div_ceil(16) * 16) as u64 * (h.k as u64);
+            self.be
+                .launch_wg(
+                    "xmx_q8_tilemap",
+                    &[
+                        KernelArg::Ptr(m.ws.mixed),
+                        KernelArg::Ptr(h.xmx_ptr),
+                        KernelArg::Ptr(m.verify_logits),
+                        KernelArg::I32(1),
+                        KernelArg::I32(sub_n as i32),
+                        KernelArg::I32(h.k as i32),
+                        KernelArg::I32(h.k as i32),
+                        KernelArg::I32(sub_n as i32),
+                        KernelArg::I32(0),
+                        KernelArg::F32(0.0),
+                        KernelArg::U64(scale_off),
+                        KernelArg::Ptr(m.sub_tiles_dev),
+                    ],
+                    [sub_n.div_ceil(16) as u32, 1, 1],
+                    1,
+                )
+                .map_err(|e| format!("mtp head xmx_q8_tilemap: {e}"))?;
+        } else if use_screen {
+            let scale_off = (h.n.div_ceil(16) * 16) as u64 * (h.k as u64);
+            self.be
+                .launch_wg(
+                    "xmx_q8_screen",
+                    &[
+                        KernelArg::Ptr(m.ws.mixed),
+                        KernelArg::Ptr(h.xmx_ptr),
+                        KernelArg::Ptr(m.verify_logits),
+                        KernelArg::I32(1),
+                        KernelArg::I32(screen_n as i32),
+                        KernelArg::I32(h.k as i32),
+                        KernelArg::I32(h.k as i32),
+                        KernelArg::I32(screen_n as i32),
+                        KernelArg::I32(0),
+                        KernelArg::F32(0.0),
+                        KernelArg::U64(scale_off),
+                    ],
+                    [screen_n.div_ceil(16) as u32, 1, 1],
+                    1,
+                )
+                .map_err(|e| format!("mtp head xmx_q8_screen: {e}"))?;
+        } else {
+            self.enqueue_head(m.ws.mixed, m.verify_logits)?;
+        }
         self.bar()?;
         if timing {
             let _ = self.be.sync_inner();
             mark("head", &mut t_prev);
         }
-        self.mtp_argmax_rows(m.verify_logits, m.arg_ids, m.arg_part, m.vocab, 1)?;
+        if use_table && std::env::var_os("HAOMANA_MTP_CHECK").is_some() {
+            // Debug: compare tile-head logits against full-head logits (row 1 of verify_logits).
+            let dbg_y = m.verify_logits + m.vocab as u64 * 4;
+            self.enqueue_head(m.ws.mixed, dbg_y)?;
+            self.bar()?;
+            self.be.sync_inner().map_err(|e| e.to_string())?;
+            let mut a = vec![0f32; m.sub_n];
+            let mut b = vec![0f32; m.vocab];
+            self.be
+                .copy_d2h_async(a.as_mut_ptr() as *mut u8, m.verify_logits, a.len() * 4)
+                .map_err(|e| e.to_string())?;
+            self.be
+                .copy_d2h_async(b.as_mut_ptr() as *mut u8, dbg_y, b.len() * 4)
+                .map_err(|e| e.to_string())?;
+            self.be.sync_inner().map_err(|e| e.to_string())?;
+            let row_id = |i: usize| -> usize { m.sub_tiles[i >> 4] as usize * 16 + (i & 15) };
+            let mut maxd = 0f32;
+            let mut worst = 0usize;
+            let mut ti = 0usize;
+            for i in 0..a.len() {
+                let d = (a[i] - b[row_id(i)]).abs();
+                if d > maxd {
+                    maxd = d;
+                    worst = i;
+                }
+                if a[i] > a[ti] {
+                    ti = i;
+                }
+            }
+            let mut fi = 0usize;
+            for i in 0..b.len() {
+                if b[i] > b[fi] {
+                    fi = i;
+                }
+            }
+            let full_in_tiles = m.sub_tiles.iter().any(|&t| t as usize == fi / 16);
+            eprintln!(
+                "[mtp-check] n={} tile_argmax id={} val={:.6} full_at_id={:.6} | full_argmax id={} val={:.6} in_tiles={} maxdiff={:.6} at row {} (id {})",
+                a.len(),
+                row_id(ti),
+                a[ti],
+                b[row_id(ti)],
+                fi,
+                b[fi],
+                full_in_tiles,
+                maxd,
+                row_id(worst),
+                row_id(worst),
+            );
+        }
+        let arg_vocab = if use_table {
+            m.sub_n
+        } else if use_screen {
+            screen_n
+        } else {
+            m.vocab
+        };
+        self.mtp_argmax_rows(m.verify_logits, m.arg_ids, m.arg_part, arg_vocab, 1)?;
         self.bar()?;
         if timing {
             let _ = self.be.sync_inner();
@@ -2102,7 +2821,16 @@ impl GpuModel {
             .map_err(|e| format!("mtp copy argmax: {e}"))?;
         self.be.sync_inner().map_err(|e| e.to_string())?;
         mark("moe+head", &mut t_prev);
-        let tok = unsafe { *(m.pinned_ids as *const u32) } as i32;
+        let idx = unsafe { *(m.pinned_ids as *const u32) } as usize;
+        let tok = if use_table {
+            let tile = *m
+                .sub_tiles
+                .get(idx >> 4)
+                .ok_or_else(|| format!("mtp draft tile index {idx} outside {}", m.sub_n))?;
+            (tile * 16 + (idx & 15) as u32) as i32
+        } else {
+            idx as i32
+        };
         Ok(Some(tok))
     }
 
@@ -2125,6 +2853,7 @@ impl GpuModel {
     /// pending token, verify them with the main model and commit the accepted
     /// prefix (rolling the recurrent state back on rejection).
     pub fn spec_step(&self, s: &mut Session, pending_token: i32) -> Result<SpecStepOut, String> {
+        let t_round0 = Instant::now();
         let _op = self.op_begin();
         let m = self.mtp.as_ref().ok_or_else(|| "MTP draft layer not loaded".to_string())?;
         if !m.started.get() || s.pos != m.cursor.get() + 1 {
@@ -2205,6 +2934,52 @@ impl GpuModel {
                 t_verify.elapsed().as_secs_f64() * 1e3 - d_verify
             );
         }
-        Ok(SpecStepOut { emitted: x[..accepted_len].to_vec(), next_token })
+        // Throughput-adaptive guard: compare MTP wall ms per emitted token
+        // (including trailing GPU work, synced here) with the measured plain
+        // ms/token of this request. Only flag fallback after two consecutive
+        // 4-round windows above +1% of baseline to avoid noise triggers.
+        let mut fb_flag = false;
+        if m.plain_ref_ms.get() > 0.0 {
+            self.be.sync_inner().map_err(|e| e.to_string())?;
+            let rms = t_round0.elapsed().as_secs_f64() * 1e3;
+            let mpt = rms / accepted_len.max(1) as f64;
+            let r = m.ad_rounds.get();
+            let prev = m.ad_ema_mpt.get();
+            let ema = if r == 0 { mpt } else { prev * 0.75 + mpt * 0.25 };
+            m.ad_ema_mpt.set(ema);
+            m.ad_rounds.set(r + 1);
+            if (r + 1) % 4 == 0 && r + 1 >= 8 {
+                if ema > m.plain_ref_ms.get() * 1.01 {
+                    m.ad_bad.set(m.ad_bad.get() + 1);
+                } else {
+                    m.ad_bad.set(0);
+                }
+                if m.ad_bad.get() >= 2 {
+                    fb_flag = true;
+                    eprintln!(
+                        "[mtp] adaptive: MTP {:.2} ms/tok > plain baseline {:.2} ms/tok; falling back to plain",
+                        ema, m.plain_ref_ms.get()
+                    );
+                }
+            }
+        }
+        Ok(SpecStepOut { emitted: x[..accepted_len].to_vec(), next_token, fallback: fb_flag })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Draft tile table: strictly ascending, inside the Qwen4 head's 15520
+    /// tiles, and covering the whole Chinese block plus bytes/control tokens.
+    #[test]
+    fn draft_tile_table_well_formed() {
+        let t = super::draft_tile_table().expect("qwen4 draft tile table");
+        assert!(t.len() > 1000);
+        assert!(t.windows(2).all(|w| w[0] < w[1]), "tiles not strictly ascending");
+        let head_tiles = 248320usize.div_ceil(16) as u32;
+        assert!(t.iter().all(|&x| x < head_tiles));
+        for id in [0u32, 255, 3709, 95726, 100000, 120000, 148274, 248044, 248076] {
+            assert!(t.binary_search(&(id / 16)).is_ok(), "tile for id {id} missing");
+        }
     }
 }

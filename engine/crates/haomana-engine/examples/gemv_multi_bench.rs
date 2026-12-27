@@ -40,7 +40,7 @@ fn main() {
         ("1 expert x3", vec![3usize]),
         ("2 experts x3", vec![3usize, 3]),
     ] {
-        let nu = shares.iter().filter(|let nu = shares.len();let nu = shares.len();s| s > 0).count(); let _ = shares.len();
+        let nu = shares.iter().filter(|s| **s > 0).count(); let _ = shares.len();
         let np: usize = shares.iter().sum();
         for min_chunk in [128usize, 64, 32] {
             let reps = 5;

@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use std::time::Instant;
 
 fn main() {
-    let g = Gguf::open("../strata/models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf").expect("open");
+    let g = Gguf::open(&std::env::args().nth(1).unwrap_or_else(|| "G:/AI/strata/models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf".into())).expect("open");
     let ff = 512usize;
     let n = 2048usize;
     let mut gates = Vec::new();

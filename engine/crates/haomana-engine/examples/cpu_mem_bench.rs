@@ -5,7 +5,8 @@ use rayon::prelude::*;
 use std::time::Instant;
 
 fn main() {
-    let path = "../strata/models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf";
+    let path = std::env::args().nth(1).unwrap_or_else(|| "G:/AI/strata/models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf".into());
+    let path = path.as_str();
     let g = Gguf::open(path).expect("open");
     let layers = 40usize;
     let ff = 512usize;

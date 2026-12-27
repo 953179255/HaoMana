@@ -45,19 +45,37 @@ fn main() {
     let mut tot_g = 0f64;
     let mut tot_a = 0f64;
     let mut tot_d = 0f64;
+    let warm = std::env::var_os("WARM").is_some();
+    let warm_sets: Vec<Vec<usize>> = (0..layers)
+        .map(|_| {
+            let mut u: Vec<usize> = Vec::new();
+            while u.len() < nu_t {
+                let e = (rnd() % 256) as usize;
+                if !u.contains(&e) {
+                    u.push(e);
+                }
+            }
+            u
+        })
+        .collect();
     for r in 0..=rounds {
         let rt = Instant::now();
         let mut rg = 0f64;
         let mut ra = 0f64;
         let mut rd = 0f64;
         for l in 0..layers {
-            let mut uniq: Vec<usize> = Vec::new();
-            while uniq.len() < nu_t {
-                let e = (rnd() % 256) as usize;
-                if !uniq.contains(&e) {
-                    uniq.push(e);
+            let uniq: Vec<usize> = if warm {
+                warm_sets[l].clone()
+            } else {
+                let mut u: Vec<usize> = Vec::new();
+                while u.len() < nu_t {
+                    let e = (rnd() % 256) as usize;
+                    if !u.contains(&e) {
+                        u.push(e);
+                    }
                 }
-            }
+                u
+            };
             let nu = uniq.len();
             let np = nu * tok_n;
             let bases: Vec<(usize, usize, usize)> = uniq

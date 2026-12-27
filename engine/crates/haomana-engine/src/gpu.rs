@@ -1384,9 +1384,9 @@ pub fn resolve_mtp_dir(trunk: &std::path::Path, flag: bool) -> Option<std::path:
 
 static NEXT_STATE_TAG: AtomicU64 = AtomicU64::new(1);
 
-/// Available physical RAM in bytes (0 when the query fails).
+/// (total, available) physical RAM in bytes, (0, 0) when the query fails.
 #[cfg(windows)]
-fn available_phys_bytes() -> u64 {
+fn phys_mem_bytes() -> (u64, u64) {
     #[repr(C)]
     struct MemStatusEx {
         dw_length: u32,
@@ -1407,16 +1407,21 @@ fn available_phys_bytes() -> u64 {
         let mut m: MemStatusEx = std::mem::zeroed();
         m.dw_length = std::mem::size_of::<MemStatusEx>() as u32;
         if GlobalMemoryStatusEx(&mut m) != 0 {
-            m.ull_avail_phys
+            (m.ull_total_phys, m.ull_avail_phys)
         } else {
-            0
+            (0, 0)
         }
     }
 }
 
 #[cfg(not(windows))]
+fn phys_mem_bytes() -> (u64, u64) {
+    (0, 0)
+}
+
+/// Available physical RAM in bytes (0 when the query fails).
 fn available_phys_bytes() -> u64 {
-    0
+    phys_mem_bytes().1
 }
 
 /// Ask the OS to prefetch file-backed mmap pages in parallel (Windows
@@ -1663,6 +1668,11 @@ pub struct GpuModel {
     /// `qsa_max_ctx`. Short sessions allocate only a fraction of the max context
     /// and the freed VRAM becomes expert cache slots.
     qsa_kv_ctx: Cell<usize>,
+    /// Load-time baseline capacity; `shrink_qsa_kv_capacity` returns to it when
+    /// a new session starts so grown KV does not permanently eat the pool.
+    qsa_kv_base: usize,
+    /// Configured draft count for a deferred (lazy) MTP load.
+    mtp_drafts: usize,
     /// P0-8: QSA KV/raw/pooled caches live in pinned host memory (long-context rk4v4).
     host_kv: bool,
     /// Per-layer position up to which `k16`/`v16` are packed (`qsa_sparse_mt`).
@@ -1746,6 +1756,8 @@ pub struct GpuModel {
     qsa_scores_mt: Cell<u64>,
     qsa_ids_mt: Cell<u64>,
     qsa_dec_part: u64,
+    // Decode LUT (512 x u32) of the ESIMD rk4v4 sparse attention kernel.
+    qsa_rk4_lut: Cell<u64>,
     pinned_scores_mt: Cell<u64>,
     pinned_ids_mt: Cell<u64>,
     qsa_score_row: usize,
@@ -1791,6 +1803,10 @@ pub struct GpuModel {
     /// (u32::MAX when resident). Resident experts are read in place from the
     /// expert cache; the rest are packed contiguously in the stream bank.
     stream_res_slots: RefCell<Vec<usize>>,
+    /// Incremented whenever pool slots are released; paired with stream_bank_gen
+    /// so speculative stream selections made before a shrink are never reused.
+    pool_shrink_gen: Cell<u64>,
+    stream_bank_gen: Cell<u64>,
     stream_bank_slot: RefCell<Vec<u32>>,
     stream_copy_ids: RefCell<Vec<usize>>,
     stream_bank_count: Cell<usize>,
@@ -1833,6 +1849,14 @@ pub struct GpuModel {
     cache_lfu: bool,
     cache_margin: u32,
     cache_freq: RefCell<Vec<u32>>,
+    /// Adaptive cross-layer exchange (basalt-style): every `swap_every` decode
+    /// tokens, rank all experts by the decayed LFU score and move up to
+    /// `swap_budget` hot non-residents into VRAM by evicting the lowest-score
+    /// residents anywhere in the cache (0 = off).
+    swap_every: u64,
+    swap_budget: usize,
+    swap_margin: u32,
+    swap_min_freq: u32,
     /// Prompt-fill recency tracker (`prompt_fill_layer_cache`, `HAOMANA_PFILL_RECENCY=0` disables).
     pf_recency: RefCell<PfRecency>,
     cache_layer_start: Vec<usize>,
@@ -1886,6 +1910,13 @@ pub struct GpuModel {
     perf: PerfCounters,
     // P2: CPU expert path + selective cache admission
     cpu_expert: bool,
+    /// B1 pilot: missed experts held in the pinned host pool are computed on
+    /// the GPU (routed MoE kernels read their weights over PCIe) while the
+    /// CPU computes the remaining misses in parallel.
+    bus_misses: bool,
+    /// B1 diagnostics: misses offered to the bus path and how many moved.
+    bus_moved: Cell<u64>,
+    bus_offered: Cell<u64>,
     admit_threshold: u16,
     admit_max: usize,
     admit_left: Cell<usize>,
@@ -1966,6 +1997,18 @@ impl GpuModel {
         let mtp_dir = mtp::resolve_mtp_dir_env(trunk.as_ref());
         let dflash_dir = dflash::resolve_dflash_dir(trunk.as_ref(), false);
         Self::load_inner(trunk, ple_path, max_ctx_req, mtp_dir, mtp::env_drafts(), dflash_dir, None)
+    }
+
+    /// Load with `max_ctx_req` and no MTP/D flash draft layer; the worker can
+    /// call `enable_mtp` later, on the first greedy request that needs it.
+    /// Sampling requests (temperature > 0) never trigger it, so the ~1 GiB
+    /// draft layer no longer costs ~600 expert-cache slots up front.
+    pub fn load_with_ctx_deferred_mtp(
+        trunk: impl AsRef<std::path::Path>,
+        ple_path: Option<impl AsRef<std::path::Path>>,
+        max_ctx_req: usize,
+    ) -> Result<Self, String> {
+        Self::load_inner(trunk, ple_path, max_ctx_req, None, mtp::env_drafts(), None, None)
     }
 
     /// Load with an explicit MTP draft layer directory (`None` = plain decode).
@@ -2050,16 +2093,19 @@ impl GpuModel {
         if dflash_dir.is_some() && mtp_dir.is_none() {
             mtp_dir = Some(mtp::default_mtp_dir(trunk.as_ref()));
         }
-        // P1-8: long prompts / long contexts run plain decode: do not load the
-        // ~0.98 GiB MTP draft weights (they cost ~600 expert-cache slots) and
-        // skip the per-token draft prefill pass (2 s on a 7.8K prompt).
-        // `HAOMANA_MTP_FORCE=1` keeps MTP for those cases.
+        // MTP is opt-in: when the caller explicitly enables it, load the draft
+        // layer even at large ctx (draft KV grows lazily and prompt KV fill is
+        // batched). `HAOMANA_MTP_AUTOSKIP=1` restores the old auto-skip on long
+        // prompts / long ctx; `HAOMANA_MTP_FORCE=1` still forces loading.
         let mtp_force = std::env::var("HAOMANA_MTP_FORCE")
+            .map(|v| !matches!(v.trim(), "0" | "false" | "off" | ""))
+            .unwrap_or(false);
+        let mtp_autoskip = std::env::var("HAOMANA_MTP_AUTOSKIP")
             .map(|v| !matches!(v.trim(), "0" | "false" | "off" | ""))
             .unwrap_or(false);
         let long_prompt = prefill_hint.map_or(false, |n| n >= 4096);
         let long_ctx = max_ctx_req >= 16384;
-        if mtp_dir.is_some() && dflash_dir.is_none() && !mtp_force && (long_prompt || long_ctx) {
+        if mtp_dir.is_some() && dflash_dir.is_none() && !mtp_force && mtp_autoskip && (long_prompt || long_ctx) {
             eprintln!(
                 "[gpu] long {} (ctx={}, prompt_hint={:?}): MTP draft weights not loaded (auto drafts=0; +~600 cache slots; HAOMANA_MTP_FORCE=1 overrides)",
                 if long_prompt { "prompt" } else { "context" },
@@ -2075,8 +2121,17 @@ impl GpuModel {
             max_drafts = max_drafts.max(MTP_MAX_ROWS - 1);
         }
         // Query the WDDM budget before our own allocations so CurrentUsage only
-        // reflects other desktop applications.
-        let (budget, budget_src) = crate::vram::effective_budget();
+        // reflects other desktop applications. Dynamic: card capacity minus
+        // other processes' resident bytes minus desktop/driver headroom, capped
+        // by HAOMANA_VRAM_BUDGET_MB (a ceiling, not a hard target).
+        let plan = crate::vram::effective_budget_plan();
+        let (budget, budget_src) = (plan.bytes, plan.source);
+        eprintln!(
+            "[gpu] vram budget {} MiB ({}) [{}]",
+            budget / 1048576,
+            budget_src,
+            plan.detail
+        );
         let model = Model::load(trunk, ple_path)?;
         let cfg = model.cfg.clone();
         let g = &model.g;
@@ -2104,17 +2159,39 @@ impl GpuModel {
         let hd = cfg.head_dim;
         let ikh = cfg.idx_heads;
         let idim = cfg.idx_dim;
-        // Optional quantized QSA KV cache (STRATA-style): 0 f32 (default),
-        // 1 int8 codes + fp16 scale/64, 2 K8V4 (int8 K + FWHT-rotated q4_0 V),
-        // 3 rk4v4 (Hadamard-256 + G64 Lloyd-Max 4-bit K, G32 absmax INT4 V).
-        let kv_quant_req: u8 = match std::env::var("HAOMANA_KV_QUANT") {
-            Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+        let max_ctx = max_ctx_req.clamp(QSA_MIN_CTX, QSA_MAX_CTX_LIMIT);
+        // Optional quantized QSA KV cache (STRATA-style): 0 f32, 1 int8 codes +
+        // fp16 scale/64, 2 K8V4 (int8 K + FWHT-rotated q4_0 V), 3 rk4v4
+        // (Hadamard-256 + G64 Lloyd-Max 4-bit K, G32 absmax INT4 V).
+        // Default: auto — rk4v4 at >= 16K context, f32 below. f32 KV at 128K
+        // is 5.2 GB and cannot live in the 6500 MiB budget: every doubling of
+        // the lazy KV cache eats expert-cache slots (up to ~4.2 GiB at 128K,
+        // leaving ~80 slots), so a long prompt would permanently slow every
+        // later request. rk4v4 is 560 B/token/layer (0.72 GB at 128K). An
+        // explicit HAOMANA_KV_QUANT always wins ("f32"/"none"/"0" = f32).
+        let kv_env = std::env::var("HAOMANA_KV_QUANT").ok();
+        let kv_auto = max_ctx >= 16384 && hd == 256 && nkv > 0;
+        let kv_quant_req: u8 = match kv_env.as_deref() {
+            Some(v) => match v.trim().to_ascii_lowercase().as_str() {
                 "int8" | "q8" => 1,
                 "k8v4" | "hybrid" => 2,
                 "rk4v4" | "rk44" | "rk4" => 3,
+                "auto" | "" => {
+                    if kv_auto {
+                        3
+                    } else {
+                        0
+                    }
+                }
                 _ => 0,
             },
-            Err(_) => 0,
+            None => {
+                if kv_auto {
+                    3
+                } else {
+                    0
+                }
+            }
         };
         let kv_quant: u8 = if kv_quant_req == 0 {
             0
@@ -2132,28 +2209,27 @@ impl GpuModel {
         };
         if kv_quant != 0 {
             eprintln!(
-                "[gpu] QSA KV cache quant: {} (nkv={nkv}, hd={hd})",
+                "[gpu] QSA KV cache quant: {} (nkv={nkv}, hd={hd}){}",
                 match kv_quant {
                     1 => "int8",
                     2 => "k8v4",
                     _ => "rk4v4",
+                },
+                if kv_env.is_none() && kv_quant == 3 {
+                    format!(" [auto: ctx {max_ctx} >= 16384; f32 KV would not fit the budget]")
+                } else {
+                    String::new()
                 }
             );
         }
-        let max_ctx = max_ctx_req.clamp(QSA_MIN_CTX, QSA_MAX_CTX_LIMIT);
         // P0-8 pinned host KV tier: for long-context rk4v4 sessions keep the
         // QSA KV/raw/pooled caches in pinned host memory (device kernels access
         // it over PCIe; ~11.5 MB read per decode token fits the PCIe budget).
-        // Short prompts keep KV in VRAM: auto-on only when max_ctx >= 16K,
-        // HAOMANA_HOST_KV=1 forces it, =0 disables it.
-        let host_kv = kv_quant == 3
-            && match std::env::var("HAOMANA_HOST_KV").ok().as_deref() {
-                Some("1") => true,
-                Some("0") => false,
-                // Auto: long-context configuration AND (known long prompt, or
-                // no prompt hint at load time such as the server's -s ctx).
-                _ => max_ctx >= 16384 && prefill_hint.map_or(true, |n| n >= 4096),
-            };
+        // Opt-in only (`HAOMANA_HOST_KV=1`): it costs ~3 ms/token decode and
+        // ~3x prefill time, so the default keeps rk4v4 KV in VRAM (0.72 GB at
+        // 128K) and lets the pool shrink path give its bytes back on new
+        // sessions.
+        let host_kv = kv_quant == 3 && std::env::var("HAOMANA_HOST_KV").ok().as_deref() == Some("1");
         if host_kv {
             eprintln!(
                 "[gpu] host KV tier: rk4v4 KV/raw/pooled in pinned host memory (ctx={max_ctx}, device kernels access host memory over PCIe)"
@@ -2483,6 +2559,10 @@ impl GpuModel {
                 .unwrap_or(default)
         };
         let cpu_expert = env_flag("HAOMANA_CPU_EXPERT", true);
+        // B1 pilot (opt-in): let the GPU compute missed experts that live in
+        // the pinned host pool (reads their weights over PCIe) instead of the
+        // CPU, with the CPU computing the remaining misses concurrently.
+        let bus_misses = env_flag("HAOMANA_BUS_MISSES", false);
         let admit_threshold = std::env::var("HAOMANA_CACHE_ADMIT")
             .ok()
             .and_then(|v| v.trim().parse::<u16>().ok())
@@ -2796,6 +2876,13 @@ impl GpuModel {
             }
         }
 
+        if bus_misses {
+            eprintln!(
+                "[gpu] bus misses: ON (GPU computes misses held in the pinned host pool, {} pinned slots; rest on CPU)",
+                host_pool_pinned_slots
+            );
+        }
+
         // Device activation workspace.
         let f32buf = |count: usize, what: &str| -> Result<u64, String> {
             be.alloc_device(count.max(1) * 4).map_err(|e| format!("alloc ws {what}: {e}"))
@@ -2862,6 +2949,36 @@ impl GpuModel {
         let qsa_dec_part = be
             .alloc_device(nh * QSA_DEC_MAXSPLIT * (hd + 4) * 4)
             .map_err(|e| format!("alloc qsa_dec_part: {e}"))?;
+        // Decode LUT of the ESIMD rk4v4 sparse attention kernel
+        // (xmx_qsa_sparse_rk4): 256 K entries (the two nibbles of a packed
+        // byte as signed levels), then 256 V entries ((nib - 7)); two fp16
+        // per entry.
+        let qsa_rk4_lut = if kv_quant == 3 && cfg.idx_top_k > 0 {
+            let mut bytes = Vec::with_capacity(2048);
+            for v in 0..512u32 {
+                let byte = v & 0xff;
+                let (lo, hi) = (byte & 15, byte >> 4);
+                let w = if v < 256 {
+                    let k = |c: u32| {
+                        let lv = crate::rk4v4::RK4V4_LEVELS[(c & 7) as usize];
+                        dflash::f32_to_f16(if c & 8 != 0 { -lv } else { lv }) as u32
+                    };
+                    k(lo) | (k(hi) << 16)
+                } else {
+                    (dflash::f32_to_f16(lo as f32 - 7.0) as u32)
+                        | ((dflash::f32_to_f16(hi as f32 - 7.0) as u32) << 16)
+                };
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            let p = be
+                .alloc_device(bytes.len())
+                .map_err(|e| format!("alloc qsa_rk4_lut: {e}"))?;
+            be.copy_h2d(p, bytes.as_ptr(), bytes.len())
+                .map_err(|e| format!("upload qsa_rk4_lut: {e}"))?;
+            Cell::new(p)
+        } else {
+            Cell::new(0)
+        };
         // Per-token workspace layout for batched prefill (one arena of
         // prefill_batch contiguous token slots). Only `r` (the residual), the
         // `mixed`/`block_out` handoff pair and four tiny per-layer handoff
@@ -3295,8 +3412,9 @@ impl GpuModel {
         if let Some(dir) = mtp_dir.as_ref() {
             let t = Instant::now();
             let max_drafts = max_drafts.clamp(1, MTP_MAX_ROWS - 1);
-            let (mut dev, bytes) =
+            let (mut dev, mut bytes) =
                 mtp::load_mtp(&be, &cfg, max_ctx, max_drafts, prefill_batch, &layers, ws.ple_ring, rope_inv, dir, kv_quant)?;
+            bytes += dev.attach_short_head(&be, &head, &cfg);
             eprintln!(
                 "[gpu] MTP draft layer: {} ({} MiB resident, drafts={}) in {:.2}s",
                 dir.display(),
@@ -3620,6 +3738,8 @@ impl GpuModel {
             prefill_qsa_ok: Cell::new(prefill_qsa_ok),
             qsa_devs: RefCell::new(qsa_devs),
             qsa_kv_ctx: Cell::new(kv_ctx),
+            qsa_kv_base: kv_ctx,
+            mtp_drafts: max_drafts,
             host_kv,
             qsa_kv16_upto: RefCell::new(vec![0usize; cfg.n_layer]),
             rope_inv,
@@ -3688,6 +3808,7 @@ impl GpuModel {
             qsa_scores_mt: Cell::new(qsa_scores_mt),
             qsa_ids_mt: Cell::new(qsa_ids_mt),
             qsa_dec_part,
+            qsa_rk4_lut,
             pinned_scores_mt: Cell::new(pinned_scores_mt),
             pinned_ids_mt: Cell::new(pinned_ids_mt),
             qsa_score_row,
@@ -3714,6 +3835,8 @@ impl GpuModel {
             stream_layer_bytes,
             stream_job: RefCell::new(None),
             stream_res_slots: RefCell::new(Vec::new()),
+            pool_shrink_gen: Cell::new(0),
+            stream_bank_gen: Cell::new(0),
             stream_bank_slot: RefCell::new(Vec::new()),
             stream_copy_ids: RefCell::new(Vec::new()),
             stream_bank_count: Cell::new(0),
@@ -3742,6 +3865,23 @@ impl GpuModel {
             cache_lfu,
             cache_margin,
             cache_freq,
+            swap_every: std::env::var("HAOMANA_CACHE_SWAP_EVERY")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0),
+            swap_budget: std::env::var("HAOMANA_CACHE_SWAP_BUDGET")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(4)
+                .max(1),
+            swap_margin: std::env::var("HAOMANA_CACHE_SWAP_MARGIN")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(1),
+            swap_min_freq: std::env::var("HAOMANA_CACHE_SWAP_MIN")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(2),
             pf_recency,
             cache_layer_start,
             cache_layer_quota,
@@ -3783,6 +3923,9 @@ impl GpuModel {
                 .map(|v| !matches!(v.trim(), "0" | "false" | "off" | ""))
                 .unwrap_or(true),
             cpu_expert,
+            bus_misses,
+            bus_moved: Cell::new(0),
+            bus_offered: Cell::new(0),
             admit_threshold,
             admit_max,
             admit_left: Cell::new(admit_max),
@@ -3924,6 +4067,22 @@ impl GpuModel {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(3000);
+        // Only trim when the machine is actually short on free RAM: the trim
+        // makes the next request re-fault its expert pages (~0.2-0.3 s extra
+        // first token; 0.7-1.4 s if the request lands mid-trim), and normal
+        // chat leaves 8-10 GiB free. Default: trim only below 15% of physical
+        // RAM (min 4 GiB) available. `HAOMANA_TRIM_FREE_MB=0` restores the old
+        // always-trim behaviour; a larger value trims earlier.
+        let free_threshold_mb: u64 = match std::env::var("HAOMANA_TRIM_FREE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            Some(v) => v,
+            None => {
+                let (total, _) = phys_mem_bytes();
+                (total / 1048576 * 15 / 100).max(4096)
+            }
+        };
         let stop = Arc::clone(&self.trim_stop);
         let activity = Arc::clone(&self.trim_activity);
         let active = Arc::clone(&self.trim_active);
@@ -3943,6 +4102,14 @@ impl GpuModel {
                 if active.load(AtomicOrdering::SeqCst) != 0 {
                     continue;
                 }
+                // Memory-pressure gate (A3): keep the working set warm while
+                // free RAM is comfortable; only hand pages back when needed.
+                if free_threshold_mb > 0 {
+                    let (_, avail) = phys_mem_bytes();
+                    if avail / 1048576 >= free_threshold_mb {
+                        continue;
+                    }
+                }
                 if flag
                     .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
                     .is_err()
@@ -3955,6 +4122,14 @@ impl GpuModel {
                     flag.store(false, AtomicOrdering::SeqCst);
                     continue;
                 }
+                if free_threshold_mb > 0 {
+                    let (_, avail) = phys_mem_bytes();
+                    if avail / 1048576 >= free_threshold_mb {
+                        flag.store(false, AtomicOrdering::SeqCst);
+                        continue;
+                    }
+                }
+                let (_, avail_before) = phys_mem_bytes();
                 let t = Instant::now();
                 #[cfg(windows)]
                 trim_working_set();
@@ -3962,8 +4137,10 @@ impl GpuModel {
                 activity.store(Self::now_ms(), AtomicOrdering::SeqCst);
                 flag.store(false, AtomicOrdering::SeqCst);
                 eprintln!(
-                    "[trim] idle trim after {} ms idle took {:.2}s",
+                    "[trim] idle trim after {} ms idle (avail {} MiB < threshold {} MiB) took {:.2}s",
                     idle_ms,
+                    avail_before / 1048576,
+                    free_threshold_mb,
                     t.elapsed().as_secs_f32()
                 );
             })
@@ -4395,6 +4572,39 @@ impl GpuModel {
                 let total_n: usize = (i..j).map(|k| b.ns[k] as usize).sum();
                 if let Some(name) = typed(ty) {
                     let ks = esimd_batch_ks(ty, total_n);
+                    // P1-6 dual-row batch kernels: the multi-token launcher
+                    // already uses them; bring them to the single-token dense
+                    // batches as well (same-type runs >= r2_min rows, ks == 1).
+                    let r2_min = std::env::var("HAOMANA_BATCH_R2_MIN")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(2048);
+                    let r2 = std::env::var("HAOMANA_BATCH_R2").ok().as_deref() != Some("0")
+                        && ks == 1
+                        && total_n >= r2_min
+                        && (ty == 8 || ty == 13);
+                    if r2 {
+                        let name2 = if ty == 8 { "esimd_batch_q8_r2" } else { "esimd_batch_q5k_r2" };
+                        let pairs: usize = (i..j).map(|k| (b.ns[k] as usize + 1) / 2).sum();
+                        let pack: u64 = (cnt as u64)
+                            | (1u64 << 8)
+                            | ((pos as u64) << 14)
+                            | ((total_n as u64) << 34);
+                        let grid = (pairs.div_ceil(32).max(1)) as u32;
+                        let mut args = vec![
+                            KernelArg::Ptr(b.desc_buf + (i * 64) as u64),
+                            KernelArg::U64(pack),
+                        ];
+                        for k in 0..8 {
+                            let idx = if k < cnt { i + k } else { i };
+                            args.push(KernelArg::Ptr(b.ys[idx]));
+                        }
+                        self.be
+                            .launch_wg(name2, &args, [grid, 1, 1], 32)
+                            .map_err(|e| format!("{name2}: {e}"))?;
+                        i = j;
+                        continue;
+                    }
                     let rows_per_wg = 32 / ks as usize;
                     let pack: u64 = (cnt as u64)
                         | ((ks as u64) << 8)
@@ -5449,6 +5659,139 @@ impl GpuModel {
         Ok(())
     }
 
+    /// Shrink the lazy QSA KV/raw caches back toward the load-time baseline
+    /// when a new session starts (position 0): the old rows are dead, so this
+    /// reallocates smaller buffers without copying and hands the freed bytes
+    /// back to the expert-cache pool. Without it the capacity only ever grew
+    /// (2x steps) and one long prompt permanently took expert slots away from
+    /// every later request in the same worker process.
+    fn shrink_qsa_kv_capacity(&self, target: usize) -> Result<(), String> {
+        let old_cap = self.qsa_kv_ctx.get();
+        let target = target.max(self.qsa_kv_base);
+        if self.host_kv || old_cap <= target || target == 0 {
+            return Ok(());
+        }
+        let cfg = &self.model.cfg;
+        let nkv = cfg.n_head_kv;
+        let hd = cfg.head_dim;
+        let idim = cfg.idx_dim;
+        let rblk = cfg.idx_block.max(1);
+        if nkv == 0 || hd == 0 {
+            return Ok(());
+        }
+        let n_layer = self.qsa_devs.borrow().len();
+        // No request is in flight (pos == 0 of a fresh session), but make sure
+        // any copy/DMA left over from the previous request is complete before
+        // freeing buffers.
+        self.pump_wait()?;
+        self.be.sync_inner().map_err(|e| e.to_string())?;
+        let alloc = |bytes: usize, what: &str| -> Result<u64, String> {
+            self.be
+                .alloc_device(bytes.max(1))
+                .map_err(|e| format!("shrink qsa {what}: {e}"))
+        };
+        let mut freed: usize = 0;
+        for layer in 0..n_layer {
+            let qd = match self.qsa_devs.borrow().get(layer).and_then(|d| *d) {
+                Some(q) => q,
+                None => continue,
+            };
+            let mut nq = qd;
+            if self.kv_quant == 0 {
+                let new_b = target * nkv * hd * 4;
+                let old_b = old_cap * nkv * hd * 4;
+                let nk = alloc(new_b, "k_cache")?;
+                let nv = alloc(new_b, "v_cache")?;
+                let _ = self.be.free(qd.k_cache);
+                let _ = self.be.free(qd.v_cache);
+                nq.k_cache = nk;
+                nq.v_cache = nv;
+                freed += old_b.saturating_sub(new_b) * 2;
+                if qd.k16 != 0 {
+                    let n16 = target * nkv * hd * 2;
+                    let o16 = old_cap * nkv * hd * 2;
+                    let nk16 = alloc(n16, "k16")?;
+                    let nv16 = alloc(n16, "v16")?;
+                    let _ = self.be.free(qd.k16);
+                    let _ = self.be.free(qd.v16);
+                    nq.k16 = nk16;
+                    nq.v16 = nv16;
+                    freed += o16.saturating_sub(n16) * 2;
+                    // The bf16 copies are packed lazily up to `upto`; the new
+                    // buffers start empty, so reset the watermark.
+                    self.qsa_kv16_upto.borrow_mut()[layer] = 0;
+                }
+            } else if self.kv_quant == 3 {
+                let code = nkv * (hd / 2);
+                let ks = nkv * (hd / 64) * 2;
+                let vs = nkv * (hd / 32) * 2;
+                let nkq = alloc(target * code, "k_q")?;
+                let nks = alloc(target * ks, "k_s")?;
+                let nvq = alloc(target * code, "v_q")?;
+                let nvs = alloc(target * vs, "v_s")?;
+                let _ = self.be.free(qd.k_q);
+                let _ = self.be.free(qd.k_s);
+                let _ = self.be.free(qd.v_q);
+                let _ = self.be.free(qd.v_s);
+                nq.k_q = nkq;
+                nq.k_s = nks;
+                nq.v_q = nvq;
+                nq.v_s = nvs;
+                freed += (old_cap - target) * (code * 2 + ks + vs);
+            } else {
+                let ngrp = hd / 64;
+                let code = nkv * hd;
+                let scale = nkv * ngrp * 2;
+                let vq_b = if self.kv_quant == 1 { code } else { nkv * (hd / 32) * 18 };
+                let nkq = alloc(target * code, "k_q")?;
+                let nks = alloc(target * scale, "k_s")?;
+                let nvq = alloc(target * vq_b, "v_q")?;
+                let nvs = alloc(target * scale, "v_s")?;
+                let _ = self.be.free(qd.k_q);
+                let _ = self.be.free(qd.k_s);
+                let _ = self.be.free(qd.v_q);
+                let _ = self.be.free(qd.v_s);
+                nq.k_q = nkq;
+                nq.k_s = nks;
+                nq.v_q = nvq;
+                nq.v_s = nvs;
+                freed += (old_cap - target) * (code + vq_b + scale * 2);
+            }
+            let raw_new = target * idim * 2;
+            let raw_old = old_cap * idim * 2;
+            let raw = alloc(raw_new, "raw_cache")?;
+            let _ = self.be.free(qd.raw_cache);
+            nq.raw_cache = raw;
+            freed += raw_old.saturating_sub(raw_new);
+            let pooled_new = (target / rblk + 2) * idim * 2;
+            let pooled_old = (old_cap / rblk + 2) * idim * 2;
+            let pooled = alloc(pooled_new, "pooled")?;
+            let _ = self.be.free(qd.pooled);
+            nq.pooled = pooled;
+            freed += pooled_old.saturating_sub(pooled_new);
+            if let Some(slot) = self.qsa_devs.borrow_mut().get_mut(layer) {
+                *slot = Some(nq);
+            }
+        }
+        self.qsa_kv_ctx.set(target);
+        // Hand the freed VRAM back to the expert cache pool (whole chunks).
+        let mut added = 0usize;
+        if self.slot_bytes > 0 {
+            let slots = (freed / self.slot_bytes) / CACHE_POOL_CHUNK * CACHE_POOL_CHUNK;
+            if slots > 0 {
+                if let Ok(a) = self.grow_cache_pool_chunks(slots) {
+                    added = a;
+                }
+            }
+        }
+        eprintln!(
+            "[gpu] QSA KV cache shrunk {old_cap} -> {target} tokens (freed {:.1} MiB -> +{added} slots, pool_end {} slots)",
+            freed as f64 / 1048576.0,
+            self.cache_pool_end.get()
+        );
+        Ok(())
+    }
+
     /// Full QSA attention/indexer layer on device: projections, per-head
     /// weighted RMSNorm + RoPE, KV/raw cache append, indexer block pooling and
     /// scoring, top-k selection (host only past the top-k cell width) and
@@ -6386,6 +6729,18 @@ impl GpuModel {
         }
     }
 
+    /// Pinned host pool slot for (layer, expert): ready and in pinned RAM (not
+    /// the anonymous mirror), so GPU kernels can read it over PCIe.
+    #[inline]
+    fn host_pool_pinned_slot(&self, layer: usize, e: usize) -> Option<usize> {
+        let s = self.host_pool_slot(layer, e)?;
+        if s < self.host_pool_pinned_slots {
+            Some(s)
+        } else {
+            None
+        }
+    }
+
     /// True when (layer, expert) is reserved for the host pool (ready or still
     /// being copied by the background preload thread).
     #[inline]
@@ -6694,6 +7049,111 @@ impl GpuModel {
         }
     }
 
+    /// Global LFU rebalancing used by the adaptive exchange: every
+    /// `swap_every` decode tokens, move up to `swap_budget` hot non-resident
+    /// experts into the cache, evicting the lowest-score residents anywhere
+    /// (across all layers and the shared pool). Free slots are used first.
+    /// Admitted experts are queued on `pending_staging`; the caller flushes
+    /// them right after, so the next token sees them as hits.
+    fn adaptive_swap(&self, ntok: u64) -> usize {
+        if !self.cache_lfu || self.swap_every == 0 || ntok % self.swap_every != 0 {
+            return 0;
+        }
+        let n_exp = self.model.cfg.n_expert;
+        let n_layer = self.model.cfg.n_layer;
+        let end = self.cache_pool_end.get().min(self.cache_slots.get());
+        if end == 0 || n_exp == 0 || n_exp > 256 {
+            return 0;
+        }
+        let freq = self.cache_freq.borrow();
+        let mut map = self.cache_map.borrow_mut();
+        let mut slot_key = self.cache_slot_key.borrow_mut();
+        let mut inflight = self.cache_inflight.borrow_mut();
+        // Candidates: non-resident experts with a score worth caching.
+        let mut cands: Vec<(u32, u16, u16)> = Vec::new();
+        for l in 0..n_layer {
+            let base = l * n_exp;
+            for e in 0..n_exp {
+                let f = freq[base + e];
+                if f < self.swap_min_freq {
+                    continue;
+                }
+                let key = ((l as u32) << 8) | e as u32;
+                if map.contains_key(&key) {
+                    continue;
+                }
+                cands.push((f, l as u16, e as u16));
+            }
+        }
+        if cands.is_empty() {
+            return 0;
+        }
+        cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        // Free slots (no eviction needed) and evictable residents sorted by
+        // ascending score.
+        let mut free_slots: Vec<usize> = Vec::new();
+        let mut victims: Vec<(u32, usize)> = Vec::new();
+        for s in 0..end {
+            if inflight[s] {
+                continue;
+            }
+            match slot_key[s] {
+                None => free_slots.push(s),
+                Some(k) => {
+                    let ol = (k >> 8) as usize;
+                    let oe = (k & 0xff) as usize;
+                    if ol < n_layer && oe < n_exp {
+                        victims.push((freq[ol * n_exp + oe], s));
+                    }
+                }
+            }
+        }
+        victims.sort_unstable_by_key(|&(f, s)| (f, s));
+        let mut pending: Vec<(u32, u32, u32)> = Vec::new();
+        let mut fi = 0usize;
+        let mut vi = 0usize;
+        for &(cf, l, e) in cands.iter() {
+            if pending.len() >= self.swap_budget {
+                break;
+            }
+            let slot = if fi < free_slots.len() {
+                let s = free_slots[fi];
+                fi += 1;
+                Some(s)
+            } else {
+                while vi < victims.len()
+                    && victims[vi].0.saturating_add(self.swap_margin) >= cf
+                {
+                    vi += 1;
+                }
+                if vi < victims.len() {
+                    let s = victims[vi].1;
+                    vi += 1;
+                    Some(s)
+                } else {
+                    None
+                }
+            };
+            let Some(slot) = slot else { break };
+            let key = ((l as u32) << 8) | e as u32;
+            if let Some(old) = slot_key[slot].take() {
+                map.remove(&old);
+            }
+            map.insert(key, slot);
+            slot_key[slot] = Some(key);
+            inflight[slot] = true;
+            pending.push((l as u32, e as u32, slot as u32));
+        }
+        let n = pending.len();
+        if n > 0 {
+            self.pending_staging.borrow_mut().extend(pending);
+            if std::env::var_os("HAOMANA_SWAP_LOG").is_some() {
+                eprintln!("[gpu] adaptive swap: {n} experts in (tok {ntok})");
+            }
+        }
+        n
+    }
+
     /// Device address of expert cache slot `slot`: base slots live in one
     /// contiguous allocation, pool slots in 16-slot chunks.
     #[inline]
@@ -6715,12 +7175,16 @@ impl GpuModel {
         if bytes == 0 || self.cache_pool_start >= self.cache_slots.get() {
             return Ok(());
         }
+        // Drain outstanding pump/copy-queue DMA before freeing pool chunks, so
+        // neither the worker nor pump_entries targets released VRAM.
+        self.pump_wait()?;
         let sb = self.slot_bytes;
         let mut need_slots = bytes.div_ceil(sb);
         let start = self.cache_pool_start;
         let mut chunks = self.dev_pool_chunks.borrow_mut();
         let mut slot_key = self.cache_slot_key.borrow_mut();
         let mut map = self.cache_map.borrow_mut();
+        let old_end = self.cache_pool_end.get();
         while need_slots > 0 && !chunks.is_empty() {
             let n = chunks.len();
             let chunk_start = start + (n - 1) * CACHE_POOL_CHUNK;
@@ -6735,6 +7199,31 @@ impl GpuModel {
             self.cache_pool_end.set(chunk_start);
             need_slots = need_slots.saturating_sub(chunk_end - chunk_start);
         }
+        let new_end = self.cache_pool_end.get();
+        if new_end < old_end {
+            self.pool_shrink_gen.set(self.pool_shrink_gen.get() + 1);
+        }
+        // Invariant: cache_slots == cache_pool_end (live total slots). Several
+        // call sites (stream_select_bank, moe_layer_stream_mt) use cache_slots as
+        // the live pool boundary; leaving it at the old capacity let them pick
+        // slots >= pool_end whose chunks were freed (panic in slot_addr / DMA
+        // into freed VRAM).
+        self.cache_slots.set(new_end);
+        map.retain(|_, &mut s| s < new_end);
+        self.pending_staging
+            .borrow_mut()
+            .retain(|&(_, _, slot)| (slot as usize) < new_end);
+        self.pump_entries
+            .borrow_mut()
+            .retain(|&(slot, _)| (slot as usize) < new_end);
+        for s in new_end..slot_key.len() {
+            slot_key[s] = None;
+        }
+        let mut inflight = self.cache_inflight.borrow_mut();
+        for v in inflight.iter_mut().skip(new_end) {
+            *v = false;
+        }
+        let _ = old_end;
         if need_slots > 0 {
             return Err(format!(
                 "QSA KV growth needs {bytes} bytes but the expert cache pool is exhausted"
@@ -7570,6 +8059,96 @@ impl GpuModel {
     /// Expert bytes come from the host RAM pool when present (loading missing
     /// experts from the mmap in parallel first), otherwise straight from the
     /// mmap.
+    /// Best-effort readahead for the non-resident experts' mmap'd weights:
+    /// first touch of a cold page is a serial disk read (`[cpu-prof]` cold
+    /// calls run 1.8-4.5 ms vs ~0.2 ms warm). PrefetchVirtualMemory asks the OS
+    /// to read the ranges in parallel just before the AVX2 kernels touch them.
+    /// Opt-in `HAOMANA_CPU_PREFETCH=1` (default off, see the note below).
+    fn prefetch_miss_weights(&self, info: &ExpertInfo, bases: &[(usize, usize, usize)]) {
+        #[derive(Clone, Copy)]
+        enum Mode {
+            Off,
+            Sync,
+            Async,
+        }
+        static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+        let mode = *MODE.get_or_init(|| match std::env::var("HAOMANA_CPU_PREFETCH").ok().as_deref() {
+            Some("0") | Some("false") | Some("off") => Mode::Off,
+            Some("sync") => Mode::Sync,
+            _ => Mode::Async,
+        });
+        if matches!(mode, Mode::Off) || bases.is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            #[repr(C)]
+            struct Range {
+                addr: *mut std::ffi::c_void,
+                bytes: usize,
+            }
+            extern "system" {
+                fn PrefetchVirtualMemory(
+                    process: *mut std::ffi::c_void,
+                    count: usize,
+                    ranges: *const Range,
+                    flags: u32,
+                ) -> i32;
+            }
+            if matches!(mode, Mode::Sync) {
+                let mut ranges: Vec<Range> = Vec::with_capacity(bases.len() * 3);
+                for &(gp, up, dn) in bases {
+                    ranges.push(Range { addr: gp as *mut _, bytes: info.gate_bytes });
+                    ranges.push(Range { addr: up as *mut _, bytes: info.up_bytes });
+                    ranges.push(Range { addr: dn as *mut _, bytes: info.down_bytes });
+                }
+                let _ = unsafe {
+                    PrefetchVirtualMemory(-1isize as *mut std::ffi::c_void, ranges.len(), ranges.as_ptr(), 0)
+                };
+                return;
+            }
+            use std::sync::mpsc::{channel, Sender};
+            static TX: std::sync::OnceLock<Sender<Vec<(usize, usize)>>> = std::sync::OnceLock::new();
+            let tx = TX.get_or_init(|| {
+                let (tx, rx) = channel::<Vec<(usize, usize)>>();
+                let _ = std::thread::Builder::new()
+                    .name("hm-prefetch".into())
+                    .spawn(move || {
+                        while let Ok(first) = rx.recv() {
+                            let mut all = first;
+                            while let Ok(more) = rx.try_recv() {
+                                all.extend(more);
+                            }
+                            let ranges: Vec<Range> = all
+                                .iter()
+                                .map(|&(a, b)| Range { addr: a as *mut _, bytes: b })
+                                .collect();
+                            let _ = unsafe {
+                                PrefetchVirtualMemory(
+                                    -1isize as *mut std::ffi::c_void,
+                                    ranges.len(),
+                                    ranges.as_ptr(),
+                                    0,
+                                )
+                            };
+                        }
+                    });
+                tx
+            });
+            let mut msg: Vec<(usize, usize)> = Vec::with_capacity(bases.len() * 3);
+            for &(gp, up, dn) in bases {
+                msg.push((gp, info.gate_bytes));
+                msg.push((up, info.up_bytes));
+                msg.push((dn, info.down_bytes));
+            }
+            let _ = tx.send(msg);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (info, bases);
+        }
+    }
+
     fn cpu_experts_partial(&self, layer: usize, mixed: &[f32], misses: &[(usize, f32)]) -> Result<Vec<f32>, String> {
         use rayon::prelude::*;
         let info = &self.expert_info[layer];
@@ -7596,18 +8175,25 @@ impl GpuModel {
 
         // Per-expert source pointers: (gate, up, down), each pointing at the
         // expert's first row inside the mmap'd tensors.
-        let mut bases: Vec<(usize, usize, usize)> = Vec::with_capacity(nm);
+        let mut bases_v: Vec<(usize, usize, usize)> = Vec::with_capacity(nm);
         for &(e, _) in misses {
-            bases.push(self.expert_host_bases(layer, e));
+            bases_v.push(self.expert_host_bases(layer, e));
         }
+        let bases = std::sync::Arc::new(bases_v);
+        self.prefetch_miss_weights(info, &bases);
 
         let tg0 = Instant::now();
+        let pool_on = crate::cpu_pool::enabled();
         // Rows are grouped into chunks (a power-of-two divisor of ff) so each
-        // rayon task streams a block of consecutive rows. The AVX2 GEMV only
+        // task streams a block of consecutive rows. The AVX2 GEMV only
         // reaches DRAM bandwidth when there are many independent tasks in
         // flight (measured 10 GB/s at ~20 tasks vs 24 GB/s at ~80), so aim for
-        // 16 tasks per rayon thread and cap a chunk at 128 rows.
-        let chunk = {
+        // 16 tasks per rayon thread and cap a chunk at 128 rows. With the
+        // dedicated pool (`cpu_pool`) chunks are 32 rows: tasks are stolen
+        // dynamically so fine chunks keep every worker busy to the end.
+        let chunk = if pool_on {
+            ff.min(32).max(1)
+        } else {
             let target = (16 * rayon::current_num_threads()).div_ceil((nm.max(1) * 2).min(128)).max(1);
             let mut chunks = 1usize;
             // 32-row chunks (2-8 KiB per task) keep all rayon threads busy for
@@ -7619,7 +8205,20 @@ impl GpuModel {
         };
         let mut gu = vec![0f32; nm * 2 * ff];
         let gu_chunks_per_mat = ff / chunk;
-        {
+        if pool_on {
+            let bases = bases.clone();
+            let gu_base = gu.as_mut_ptr() as usize;
+            crate::cpu_pool::run(nm * 2 * gu_chunks_per_mat, move |ci| unsafe {
+                let m = ci / gu_chunks_per_mat;
+                let r0 = (ci % gu_chunks_per_mat) * chunk;
+                let mi = m / 2;
+                let (gp, up_p, _) = bases[mi];
+                let (ptr, rb) = if m & 1 == 0 { (gp, gate_rb) } else { (up_p, up_rb) };
+                let slice = std::slice::from_raw_parts((ptr + r0 * rb) as *const u8, chunk * rb);
+                let out = std::slice::from_raw_parts_mut((gu_base as *mut f32).add(ci * chunk), chunk);
+                cpu_gemv::gemv_iq4_xs_q8(slice, chunk, &xq, out);
+            });
+        } else {
             let bases = &bases;
             gu.par_chunks_mut(chunk).enumerate().for_each(|(ci, chunk_out)| {
                 let m = ci / gu_chunks_per_mat;
@@ -7633,8 +8232,9 @@ impl GpuModel {
         }
         let tgu = tg0.elapsed();
         let ta0 = Instant::now();
+        // Serial on purpose: each expert's activation is 512 values (a few µs);
+        // a parallel dispatch for 1–3 experts costs more than it saves.
         let acts_q: Vec<cpu_gemv::Q8Vec> = (0..nm)
-            .into_par_iter()
             .map(|mi| {
                 let base = mi * 2 * ff;
                 let acts: Vec<f32> = (0..ff)
@@ -7647,9 +8247,12 @@ impl GpuModel {
                 cpu_gemv::quantize_q8(&acts)
             })
             .collect();
+        let acts_q = std::sync::Arc::new(acts_q);
         let tacts = ta0.elapsed();
         let td0 = Instant::now();
-        let dchunk = {
+        let dchunk = if pool_on {
+            n.min(32).max(1)
+        } else {
             let target = (16 * rayon::current_num_threads()).div_ceil(nm.max(1).min(128)).max(1);
             let mut chunks = 1usize;
             while chunks * 2 <= target && n % (chunks * 2) == 0 && n / (chunks * 2) >= 32 {
@@ -7659,7 +8262,19 @@ impl GpuModel {
         };
         let mut downs = vec![0f32; nm * n];
         let dn_chunks_per_mat = n / dchunk;
-        {
+        if pool_on {
+            let bases = bases.clone();
+            let acts_q = acts_q.clone();
+            let downs_base = downs.as_mut_ptr() as usize;
+            crate::cpu_pool::run(nm * dn_chunks_per_mat, move |ci| unsafe {
+                let mi = ci / dn_chunks_per_mat;
+                let r0 = (ci % dn_chunks_per_mat) * dchunk;
+                let (_, _, dp) = bases[mi];
+                let slice = std::slice::from_raw_parts((dp + r0 * down_rb) as *const u8, dchunk * down_rb);
+                let out = std::slice::from_raw_parts_mut((downs_base as *mut f32).add(ci * dchunk), dchunk);
+                cpu_gemv::gemv_q4_k_q8(slice, dchunk, &acts_q[mi], out);
+            });
+        } else {
             let bases = &bases;
             downs.par_chunks_mut(dchunk).enumerate().for_each(|(ci, chunk_out)| {
                 let mi = ci / dn_chunks_per_mat;
@@ -7745,14 +8360,27 @@ impl GpuModel {
         let gate_rb = info.gate_rb;
         let up_rb = info.up_rb;
         let down_rb = info.down_rb;
-        let xqs: Vec<cpu_gemv::Q8Vec> =
-            mixed_hosts.iter().map(|x| cpu_gemv::quantize_q8(&x[..n])).collect();
-        let bases: Vec<(usize, usize, usize)> =
-            uniq.iter().map(|&e| self.expert_host_bases(layer, e)).collect();
+        let xqs: std::sync::Arc<Vec<cpu_gemv::Q8Vec>> = std::sync::Arc::new(
+            mixed_hosts.iter().map(|x| cpu_gemv::quantize_q8(&x[..n])).collect(),
+        );
+        let bases: std::sync::Arc<Vec<(usize, usize, usize)>> =
+            std::sync::Arc::new(uniq.iter().map(|&e| self.expert_host_bases(layer, e)).collect());
+        self.prefetch_miss_weights(info, &bases);
+        let uses = std::sync::Arc::new(uses);
         let cprof = std::env::var_os("HAOMANA_CPU_PROF").is_some();
         let t_setup = t_entry.elapsed();
         let tc0 = Instant::now();
-        let chunk = {
+        // Multi-token (verify/prefill) path: opt-in only. Measured on 2026-12-27
+        // (MTP timing ABBA) verify median 47.08->48.11 / 41.5->43.1 ms with the
+        // pool on, so keep rayon here by default (HAOMANA_CPU_POOL_MT=1 tests it).
+        let pool_on = crate::cpu_pool::enabled()
+            && matches!(
+                std::env::var("HAOMANA_CPU_POOL_MT").ok().as_deref(),
+                Some("1") | Some("true") | Some("on")
+            );
+        let chunk = if pool_on {
+            ff.min(32).max(1)
+        } else {
             // Aim for 16 tasks per rayon thread across experts x matrices, and
             // cap a chunk at 128 rows so memory-level parallelism saturates.
             let target = (16 * rayon::current_num_threads()).div_ceil((nu.max(1) * 2).min(128)).max(1);
@@ -7766,14 +8394,58 @@ impl GpuModel {
             (ff / chunks).max(1)
         };
         let gcp = ff / chunk;
-        // Compact per-(expert, token) use buffers: only the actual miss pairs
-        // are allocated, so large prefill chunks (m up to 64) stay small.
-        let mut gu: Vec<f32> = vec![0f32; np * 2 * ff];
-        let gu_base = gu.as_mut_ptr() as usize;
-        {
-            let bases = &bases;
-            let uses = &uses;
-            let xqs = &xqs;
+        // Reused thread-local scratch for gu/dn (pure overwrite per call):
+        // avoids allocating and zero-filling ~1.5 MiB per layer per verify round.
+        thread_local! {
+            static CPU_MT_GU: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+            static CPU_MT_DN: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let gulen = np * 2 * ff;
+        let gu_ptr = CPU_MT_GU.with(|c| {
+            let mut v = c.borrow_mut();
+            if v.len() < gulen { v.resize(gulen, 0.0); }
+            v.as_mut_ptr()
+        });
+        let gu_base = gu_ptr as usize;
+        if pool_on {
+            let bases = bases.clone();
+            let uses = uses.clone();
+            let xqs = xqs.clone();
+            crate::cpu_pool::run(nu * 2 * gcp, move |ci| unsafe {
+                let u = ci / (2 * gcp);
+                let rem = ci % (2 * gcp);
+                let mat = rem / gcp;
+                let r0 = (rem % gcp) * chunk;
+                let (gp, up_p, _) = bases[u];
+                let (ptr, rb) = if mat == 0 { (gp, gate_rb) } else { (up_p, up_rb) };
+                let slice = std::slice::from_raw_parts((ptr + r0 * rb) as *const u8, chunk * rb);
+                let uz = &uses[u];
+                let mut q0 = 0usize;
+                while q0 < uz.len() {
+                    let q1 = (q0 + 4).min(uz.len());
+                    let nq = q1 - q0;
+                    if nq == 1 {
+                        let (t, _, pid) = uz[q0];
+                        let idx = pid * 2 * ff + mat * ff + r0;
+                        let out = std::slice::from_raw_parts_mut((gu_base as *mut f32).add(idx), chunk);
+                        cpu_gemv::gemv_iq4_xs_q8(slice, chunk, &xqs[t], out);
+                    } else {
+                        let mut qrefs: Vec<&cpu_gemv::Q8Vec> = Vec::with_capacity(nq);
+                        let mut outs: Vec<&mut [f32]> = Vec::with_capacity(nq);
+                        for &(t, _, pid) in uz[q0..q1].iter() {
+                            qrefs.push(&xqs[t]);
+                            let idx = pid * 2 * ff + mat * ff + r0;
+                            outs.push(std::slice::from_raw_parts_mut((gu_base as *mut f32).add(idx), chunk));
+                        }
+                        cpu_gemv::gemv_iq4_xs_q8_multi(slice, chunk, &qrefs, &mut outs);
+                    }
+                    q0 = q1;
+                }
+            });
+        } else {
+            let bases = &*bases;
+            let uses = &*uses;
+            let xqs = &*xqs;
             (0..nu * 2 * gcp).into_par_iter().for_each(|ci| {
                 let u = ci / (2 * gcp);
                 let rem = ci % (2 * gcp);
@@ -7810,24 +8482,48 @@ impl GpuModel {
             });
         }
         let tgu = tc0.elapsed();
+        let gu = unsafe { std::slice::from_raw_parts(gu_ptr as *const f32, gulen) };
         let ta0 = Instant::now();
-        let mut act_qs: Vec<Option<cpu_gemv::Q8Vec>> = (0..np).map(|_| None).collect();
-        {
-            let gu = &gu;
-            act_qs.par_iter_mut().enumerate().for_each(|(pid, slot)| {
+        let act_qs: Vec<cpu_gemv::Q8Vec> = if pool_on {
+            let mut slots: Vec<Option<cpu_gemv::Q8Vec>> = (0..np).map(|_| None).collect();
+            let slots_base = slots.as_mut_ptr() as usize;
+            let gu_s_base = gu.as_ptr() as usize;
+            crate::cpu_pool::run(np, move |pid| unsafe {
+                let gu_s = std::slice::from_raw_parts(gu_s_base as *const f32, gulen);
                 let gb = pid * 2 * ff;
                 let acts: Vec<f32> = (0..ff)
                     .map(|j| {
-                        let gv = gu[gb + j];
-                        let uv = gu[gb + ff + j];
+                        let gv = gu_s[gb + j];
+                        let uv = gu_s[gb + ff + j];
                         round_bf16(crate::weight::silu(gv) * uv)
                     })
                     .collect();
-                *slot = Some(cpu_gemv::quantize_q8(&acts));
+                *((slots_base as *mut Option<cpu_gemv::Q8Vec>).add(pid)) =
+                    Some(cpu_gemv::quantize_q8(&acts));
             });
-        }
+            slots.into_iter().map(|o| o.unwrap()).collect()
+        } else {
+            let mut slots: Vec<Option<cpu_gemv::Q8Vec>> = (0..np).map(|_| None).collect();
+            {
+                let gu = &gu;
+                slots.par_iter_mut().enumerate().for_each(|(pid, slot)| {
+                    let gb = pid * 2 * ff;
+                    let acts: Vec<f32> = (0..ff)
+                        .map(|j| {
+                            let gv = gu[gb + j];
+                            let uv = gu[gb + ff + j];
+                            round_bf16(crate::weight::silu(gv) * uv)
+                        })
+                        .collect();
+                    *slot = Some(cpu_gemv::quantize_q8(&acts));
+                });
+            }
+            slots.into_iter().map(|o| o.unwrap()).collect()
+        };
         let tacts = ta0.elapsed();
-        let dchunk = {
+        let dchunk = if pool_on {
+            n.min(32).max(1)
+        } else {
             let target = (16 * rayon::current_num_threads()).div_ceil(nu.max(1).min(128)).max(1);
             let mut chunks = 1usize;
             while chunks * 2 <= target && n % (chunks * 2) == 0 && n / (chunks * 2) >= 64 {
@@ -7836,12 +8532,49 @@ impl GpuModel {
             (n / chunks).max(1)
         };
         let dcp = n / dchunk;
-        let mut dn: Vec<f32> = vec![0f32; np * n];
-        let dn_base = dn.as_mut_ptr() as usize;
+        let dn_ptr = CPU_MT_DN.with(|c| {
+            let mut v = c.borrow_mut();
+            if v.len() < np * n { v.resize(np * n, 0.0); }
+            v.as_mut_ptr()
+        });
+        let dn = unsafe { std::slice::from_raw_parts(dn_ptr as *const f32, np * n) };
+        let dn_base = dn_ptr as usize;
         let td0 = Instant::now();
-        {
-            let bases = &bases;
-            let uses = &uses;
+        if pool_on {
+            let bases = bases.clone();
+            let uses = uses.clone();
+            let act_qs = std::sync::Arc::new(act_qs);
+            crate::cpu_pool::run(nu * dcp, move |ci| unsafe {
+                let u = ci / dcp;
+                let r0 = (ci % dcp) * dchunk;
+                let (_, _, dp) = bases[u];
+                let slice = std::slice::from_raw_parts((dp + r0 * down_rb) as *const u8, dchunk * down_rb);
+                let uz = &uses[u];
+                let mut q0 = 0usize;
+                while q0 < uz.len() {
+                    let q1 = (q0 + 4).min(uz.len());
+                    let nq = q1 - q0;
+                    if nq == 1 {
+                        let (_, _, pid) = uz[q0];
+                        let idx = pid * n + r0;
+                        let out = std::slice::from_raw_parts_mut((dn_base as *mut f32).add(idx), dchunk);
+                        cpu_gemv::gemv_q4_k_q8(slice, dchunk, &act_qs[pid], out);
+                    } else {
+                        let mut qrefs: Vec<&cpu_gemv::Q8Vec> = Vec::with_capacity(nq);
+                        let mut outs: Vec<&mut [f32]> = Vec::with_capacity(nq);
+                        for &(_, _, pid) in uz[q0..q1].iter() {
+                            qrefs.push(&act_qs[pid]);
+                            let idx = pid * n + r0;
+                            outs.push(std::slice::from_raw_parts_mut((dn_base as *mut f32).add(idx), dchunk));
+                        }
+                        cpu_gemv::gemv_q4_k_q8_multi(slice, dchunk, &qrefs, &mut outs);
+                    }
+                    q0 = q1;
+                }
+            });
+        } else {
+            let bases = &*bases;
+            let uses = &*uses;
             let act_qs = &act_qs;
             (0..nu * dcp).into_par_iter().for_each(|ci| {
                 let u = ci / dcp;
@@ -7855,7 +8588,7 @@ impl GpuModel {
                     let nq = q1 - q0;
                     if nq == 1 {
                         let (_, _, pid) = uz[q0];
-                        let aq = act_qs[pid].as_ref().unwrap();
+                        let aq = &act_qs[pid];
                         let idx = pid * n + r0;
                         let out =
                             unsafe { std::slice::from_raw_parts_mut((dn_base as *mut f32).add(idx), dchunk) };
@@ -7864,7 +8597,7 @@ impl GpuModel {
                         let mut qrefs: Vec<&cpu_gemv::Q8Vec> = Vec::with_capacity(nq);
                         let mut outs: Vec<&mut [f32]> = Vec::with_capacity(nq);
                         for &(_, _, pid) in uz[q0..q1].iter() {
-                            qrefs.push(act_qs[pid].as_ref().unwrap());
+                            qrefs.push(&act_qs[pid]);
                             let idx = pid * n + r0;
                             outs.push(unsafe {
                                 std::slice::from_raw_parts_mut((dn_base as *mut f32).add(idx), dchunk)
@@ -8028,7 +8761,7 @@ impl GpuModel {
         let seg: Vec<f64> = (0..8).map(|i| p.sum_seg_ns[i].get() as f64 / n / 1e6).collect();
         let dense_ms = seg[0] + seg[1] + seg[2] + seg[3] + seg[4] + seg[6];
         let line = format!(
-            "{{\"tokens\":{},\"token_ms\":{:.3},\"tok_s\":{:.2},\"hit_rate\":{:.4},\"stage_ms\":{:.3},\"h2d_ms\":{:.3},\"cpu_ms\":{:.3},\"head_ms\":{:.3},\"moe_ms\":{:.3},\"dense_ms\":{:.3},\"miss_mb_per_tok\":{:.2},\"launches\":{:.1},\"barriers\":{:.1},\"seg_ms\":{{\"gr1\":{:.3},\"gdn\":{:.3},\"qsa\":{:.3},\"grw1\":{:.3},\"gr2\":{:.3},\"moe\":{:.3},\"grw2\":{:.3},\"head\":{:.3}}}}}",
+            "{{\"tokens\":{},\"token_ms\":{:.3},\"tok_s\":{:.2},\"hit_rate\":{:.4},\"stage_ms\":{:.3},\"h2d_ms\":{:.3},\"cpu_ms\":{:.3},\"head_ms\":{:.3},\"moe_ms\":{:.3},\"dense_ms\":{:.3},\"miss_mb_per_tok\":{:.2},\"launches\":{:.1},\"barriers\":{:.1},\"bus_moved\":{},\"bus_offered\":{},\"seg_ms\":{{\"gr1\":{:.3},\"gdn\":{:.3},\"qsa\":{:.3},\"grw1\":{:.3},\"gr2\":{:.3},\"moe\":{:.3},\"grw2\":{:.3},\"head\":{:.3}}}}}",
             p.tokens.get(),
             token_ms,
             1000.0 / token_ms.max(1e-9),
@@ -8042,8 +8775,12 @@ impl GpuModel {
             p.sum_miss_bytes.get() as f64 / n / 1048576.0,
             p.sum_launches.get() as f64 / n,
             p.sum_barriers.get() as f64 / n,
+            self.bus_moved.get(),
+            self.bus_offered.get(),
             seg[0], seg[1], seg[2], seg[3], seg[4], seg[5], seg[6], seg[7],
         );
+        self.bus_moved.set(0);
+        self.bus_offered.set(0);
         p.tokens.set(0);
         p.sum_hits.set(0);
         p.sum_misses.set(0);
@@ -8221,6 +8958,26 @@ impl GpuModel {
             let bases = self.resolve_experts_stream(layer, sel)?;
             (bases, weights.clone(), Vec::new())
         };
+        // B1 pilot: misses whose expert blob sits in the pinned host pool are
+        // appended to the GPU hit list; the routed MoE kernels read those
+        // weights straight from pinned host memory over PCIe, while the CPU
+        // computes the remaining misses in parallel (cost split).
+        if cpu_path && self.bus_misses && !misses.is_empty() && self.host_pool_pinned_slots > 0 {
+            let offered = misses.len() as u64;
+            let mut keep = Vec::with_capacity(misses.len());
+            for &(e, w) in misses.iter() {
+                if let Some(s) = self.host_pool_pinned_slot(layer, e) {
+                    hit_bases.push(self.pool_ptr(s));
+                    hit_weights.push(w);
+                } else {
+                    keep.push((e, w));
+                }
+            }
+            let moved = offered - keep.len() as u64;
+            self.bus_offered.set(self.bus_offered.get() + offered);
+            self.bus_moved.set(self.bus_moved.get() + moved);
+            misses = keep;
+        }
         if cpu_path && !misses.is_empty() {
             let mut ml = vec![std::mem::take(&mut misses)];
             let mut hb = vec![std::mem::take(&mut hit_bases)];
@@ -8882,7 +9639,7 @@ impl GpuModel {
             return Ok(0);
         }
         let base = self.cache_pool_end.get();
-        let old_len = self.cache_slots.get();
+        let old_len = base;
         let mut added = 0usize;
         {
             let mut chunks = self.dev_pool_chunks.borrow_mut();
@@ -9313,6 +10070,7 @@ impl GpuModel {
                     }
                 }
                 let k = base_k + extra.len();
+                self.stream_bank_gen.set(self.pool_shrink_gen.get());
                 *self.stream_res_slots.borrow_mut() = res;
                 *self.stream_bank_slot.borrow_mut() = bank;
                 *self.stream_copy_ids.borrow_mut() = extra;
@@ -9348,6 +10106,7 @@ impl GpuModel {
             }
         }
         let k = copy.len();
+        self.stream_bank_gen.set(self.pool_shrink_gen.get());
         *self.stream_res_slots.borrow_mut() = res;
         *self.stream_bank_slot.borrow_mut() = bank;
         *self.stream_copy_ids.borrow_mut() = copy;
@@ -10524,7 +11283,15 @@ impl GpuModel {
         let stride = self.ws_off.total;
         let cpu_path = self.cpu_expert && !self.quiet.get();
         let prof = std::env::var_os("HAOMANA_MOE_PROF").is_some();
-        let stream_moe = self.stream_eligible(layer, m);
+        let routed_copy = self.stream_routed_mode(m);
+        // The bank mapping must postdate the last pool release: a released
+        // slot's index must never be handed to a kernel. Routed-only mode
+        // rebuilds its mapping below, after the routing, from the live cache
+        // map, so a release since the previous mapping does not matter there.
+        // The eager-prefetch mode depends on the mapping its worker started
+        // with and still falls back to the cache path when it is stale.
+        let stream_moe = self.stream_eligible(layer, m)
+            && (routed_copy || self.stream_bank_gen.get() == self.pool_shrink_gen.get());
         let mut tphase = Instant::now();
 
         // 1. one host round trip for all router logits (+ mixed on the CPU path)
@@ -10728,7 +11495,6 @@ impl GpuModel {
                 }
             }
             let prompt_fill = bump_all && self.cache_lfu && self.cpu_expert && !self.quiet.get();
-            let routed_copy = self.stream_routed_mode(m);
             if routed_copy {
                 let mut used = vec![false; n_exp];
                 for b in 0..m {
@@ -10761,7 +11527,9 @@ impl GpuModel {
                 // In speculative verify only slot 0 is the real pending token;
                 // draft rows may be rejected, so keep their routes out of the
                 // LFU frequency table to avoid polluting the hot set.
-                if bump_all || b == 0 {
+                static VBUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let vbump = *VBUMP.get_or_init(|| std::env::var_os("HAOMANA_VERIFY_BUMP_ALL").is_some());
+                if bump_all || b == 0 || vbump {
                     self.bump_freq(layer, &sels[b]);
                 }
                 let (hb, hw, ms) = self.resolve_experts_cpu(layer, &sels[b], &wvecs[b], &admits[b]);
@@ -10779,6 +11547,34 @@ impl GpuModel {
                 if b + 1 < m {
                     self.be.sync_inner().map_err(|e| e.to_string())?;
                 }
+            }
+        }
+        // B2 / B1-bus for verify windows: missed experts held in the pinned
+        // host pool are appended to each row's GPU hit list (the routed MoE
+        // kernels read those weights over PCIe), while the CPU computes the
+        // remaining misses. In a window the GPU leg is otherwise idle while
+        // the CPU dissects the misses, so moving pinned misses to the bus
+        // relieves the CPU-side memory bandwidth instead of lengthening the
+        // GPU leg (unlike warm single-token decode, where the pilot lost).
+        if cpu_path && self.bus_misses && self.host_pool_pinned_slots > 0 {
+            for b in 0..m {
+                if misses[b].is_empty() {
+                    continue;
+                }
+                let offered = misses[b].len() as u64;
+                let mut keep = Vec::with_capacity(misses[b].len());
+                for &(e, w) in misses[b].iter() {
+                    if let Some(s) = self.host_pool_pinned_slot(layer, e) {
+                        hit_bases[b].push(self.pool_ptr(s));
+                        hit_weights[b].push(w);
+                    } else {
+                        keep.push((e, w));
+                    }
+                }
+                let moved = offered - keep.len() as u64;
+                self.bus_offered.set(self.bus_offered.get() + offered);
+                self.bus_moved.set(self.bus_moved.get() + moved);
+                misses[b] = keep;
             }
         }
         if cpu_path {
@@ -12563,7 +13359,26 @@ impl GpuModel {
             self.be
                 .copy_d2h_async(self.pinned_scores_mt.get() as *mut u8, self.qsa_scores_mt.get(), score_bytes)
                 .map_err(|e| format!("d2h indexer scores (mt): {e}"))?;
-            self.be.sync_inner().map_err(|e| e.to_string())?;
+            // Spin on a device timestamp instead of blocking zeCommandListHostSynchronize
+            // (10 blocking syncs per verify round cost several ms of host OS latency).
+            let qts_ptr = (self.pinned_seq + (ROUTER_TS_SLOT as u64) * 8) as *const u64;
+            let qts_prev = unsafe { std::ptr::read_volatile(qts_ptr) };
+            self.bar()?;
+            let qts_ok = self
+                .be
+                .append_timestamp(self.pinned_seq + (ROUTER_TS_SLOT as u64) * 8)
+                .is_ok();
+            if qts_ok {
+                let t0 = std::time::Instant::now();
+                while unsafe { std::ptr::read_volatile(qts_ptr) } == qts_prev
+                    && t0.elapsed().as_secs_f64() < 2.0
+                {
+                    std::hint::spin_loop();
+                }
+            }
+            if !qts_ok || unsafe { std::ptr::read_volatile(qts_ptr) } == qts_prev {
+                self.be.sync_inner().map_err(|e| e.to_string())?;
+            }
             if sprof {
                 let now = std::time::Instant::now();
                 t_sk += now.duration_since(tp).as_secs_f64() * 1e3;
@@ -12576,8 +13391,10 @@ impl GpuModel {
             let scores_host =
                 unsafe { std::slice::from_raw_parts(self.pinned_scores_mt.get() as *const f32, sb * row) };
             let ids_addr = self.pinned_ids_mt.get() as usize;
-            wide_pool().install(|| {
-                (0..sb).into_par_iter().for_each_init(Vec::new, |buf, bb| {
+            let qserial = sb <= 4 && std::env::var("HAOMANA_QSA_SERIAL_SEL").ok().as_deref() != Some("0");
+            if qserial {
+                let mut buf: Vec<u32> = Vec::new();
+                for bb in 0..sb {
                     let b = b0 + bb;
                     let n_kv = pos0 + b + 1;
                     let out = unsafe {
@@ -12588,11 +13405,29 @@ impl GpuModel {
                             *v = t as u32;
                         }
                     } else {
-                        qsa_select_cells(&scores_host[bb * row..], n_kv, rblock, width_cap, buf);
-                        out[..buf.len()].copy_from_slice(buf);
+                        qsa_select_cells(&scores_host[bb * row..], n_kv, rblock, width_cap, &mut buf);
+                        out[..buf.len()].copy_from_slice(&buf);
                     }
-                })
-            });
+                }
+            } else {
+                wide_pool().install(|| {
+                    (0..sb).into_par_iter().for_each_init(Vec::new, |buf, bb| {
+                        let b = b0 + bb;
+                        let n_kv = pos0 + b + 1;
+                        let out = unsafe {
+                            std::slice::from_raw_parts_mut((ids_addr + b * width_cap * 4) as *mut u32, width_cap)
+                        };
+                        if n_kv <= width_cap {
+                            for (t, v) in out.iter_mut().enumerate().take(n_kv) {
+                                *v = t as u32;
+                            }
+                        } else {
+                            qsa_select_cells(&scores_host[bb * row..], n_kv, rblock, width_cap, buf);
+                            out[..buf.len()].copy_from_slice(buf);
+                        }
+                    })
+                });
+            }
             if sprof {
                 let now = std::time::Instant::now();
                 t_sel += now.duration_since(tp).as_secs_f64() * 1e3;
@@ -12759,6 +13594,239 @@ impl GpuModel {
             return Ok(());
         }
         if self.kv_quant == 3 {
+            // Prefill rows (m > 4) with the 8-head group run the ESIMD DPAS
+            // kernel on the packed cache (~5x the OpenCL rk4 kernel). Q and the
+            // K levels are rounded to fp16 for DPAS, which moves ~4% of the
+            // bf16 outputs by one ulp against the f32 OpenCL kernel.
+            // `HAOMANA_QSA_RK4_XMX=0` keeps the OpenCL kernel; short rows
+            // always take it.
+            let xmx = group == 8
+                && hd == 256
+                && m > 4
+                && self.qsa_rk4_lut.get() != 0
+                && std::env::var("HAOMANA_QSA_RK4_XMX").ok().as_deref() != Some("0");
+            if xmx {
+                // Debug (HAOMANA_QSA_RK4_CHECK=1, first QSA layer only): run the
+                // OpenCL kernel, read its output back per token, then run the
+                // ESIMD kernel twice and compare all three results. The ESIMD
+                // output stays in place afterwards. HAOMANA_QSA_RK4_CHECK=<path>
+                // also dumps the layer's inputs for offline reproduction.
+                let check = std::env::var_os("HAOMANA_QSA_RK4_CHECK").is_some()
+                    && group == 8
+                    && hd % 128 == 0
+                    && layer == 3;
+                if check {
+                    let attn = self.ws_field0(o.qsa_attn);
+                    let oargs = || {
+                        vec![
+                            KernelArg::Ptr(attn),
+                            KernelArg::Ptr(self.qsa_ids_mt.get()),
+                            KernelArg::Ptr(qn0),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
+                            KernelArg::Ptr(qd.k_q),
+                            KernelArg::Ptr(qd.k_s),
+                            KernelArg::Ptr(qd.v_q),
+                            KernelArg::Ptr(qd.v_s),
+                            KernelArg::U32(pos0 as u32),
+                            KernelArg::U32(nkv as u32),
+                            KernelArg::U32(hd as u32),
+                            KernelArg::U32(group as u32),
+                            KernelArg::U32(width_cap as u32),
+                            KernelArg::F32(scale),
+                            KernelArg::U32(stride as u32),
+                        ]
+                    };
+                    let xargs = || {
+                        let mut a = oargs();
+                        a.push(KernelArg::Ptr(self.qsa_rk4_lut.get()));
+                        a
+                    };
+                    self.be
+                        .launch_wg("hm_qsa_attn_v2_rk4_sel_grp8b", &oargs(), [nkv as u32, m as u32, 1], 256)
+                        .map_err(|e| format!("hm_qsa_attn_v2_rk4_sel_grp8b (check): {e}"))?;
+                    self.bar()?;
+                    let hbuf = self
+                        .be
+                        .alloc_host_pinned(nh * hd * 4)
+                        .map_err(|e| format!("alloc rk4 check host: {e}"))?;
+                    let row: &[f32] = unsafe { std::slice::from_raw_parts(hbuf as *const f32, nh * hd) };
+                    let readback = |be: &dyn KernelBackend| -> Result<Vec<f32>, String> {
+                        let mut v = Vec::with_capacity(m * nh * hd);
+                        for b in 0..m {
+                            be.copy_d2h(hbuf as *mut u8, attn + (b * stride) as u64 * 4, nh * hd * 4)
+                                .map_err(|e| format!("d2h rk4 check: {e}"))?;
+                            v.extend_from_slice(row);
+                        }
+                        Ok(v)
+                    };
+                    let ra = readback(self.be.as_ref())?;
+                    self.be
+                        .launch_wg("hm_qsa_attn_v2_rk4_sel_grp8b", &oargs(), [nkv as u32, m as u32, 1], 256)
+                        .map_err(|e| format!("opencl 2nd (check): {e}"))?;
+                    self.bar()?;
+                    let ra2 = readback(self.be.as_ref())?;
+                    self.be
+                        .launch_wg("xmx_qsa_sparse_rk4", &xargs(), [(nkv * m) as u32, 1, 1], 32)
+                        .map_err(|e| format!("xmx_qsa_sparse_rk4: {e}"))?;
+                    self.bar()?;
+                    let rb = readback(self.be.as_ref())?;
+                    self.be
+                        .launch_wg("xmx_qsa_sparse_rk4", &xargs(), [(nkv * m) as u32, 1, 1], 32)
+                        .map_err(|e| format!("xmx 2nd (check): {e}"))?;
+                    self.bar()?;
+                    let rc = readback(self.be.as_ref())?;
+                    let _ = self.be.free(hbuf);
+                    let stab = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                    let (mut ndiff, mut nbig, mut maxd, mut maxref) = (0usize, 0usize, 0f32, 0f32);
+                    let mut bigdim = [0usize; 256];
+                    let mut sample_b = usize::MAX;
+                    for b in 0..m {
+                        for h in 0..nh {
+                            for d in 0..hd {
+                                let i = b * nh * hd + h * hd + d;
+                                let x = ra[i];
+                                let y = rb[i];
+                                maxref = maxref.max(x.abs());
+                                if x.to_bits() != y.to_bits() {
+                                    ndiff += 1;
+                                    let dd = (x - y).abs();
+                                    maxd = maxd.max(dd);
+                                    if dd > 0.05 * (1.0 + x.abs()) {
+                                        nbig += 1;
+                                        bigdim[d] += 1;
+                                        if sample_b == usize::MAX && h == 0 {
+                                            sample_b = b;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let total = nh * hd * m;
+                    eprintln!(
+                        "[rk4-check] L{layer} pos0={pos0} m={m} stride={stride} width={width_cap} scale={scale:.6} differ={ndiff}/{total} big={nbig} max_abs={maxd:.4} max_ref={maxref:.3} | opencl rerun diffs={} esimd rerun diffs={}",
+                        stab(&ra, &ra2),
+                        stab(&rb, &rc)
+                    );
+                    eprintln!("[rk4-check] big per dim: {:?}", bigdim);
+                    if sample_b != usize::MAX {
+                        let b = sample_b;
+                        for h in 0..2 {
+                            let at = |arr: &[f32], d: usize| arr[b * nh * hd + h * hd + d];
+                            eprintln!(
+                                "[rk4-check] tok {b} head {h} ocl d0..8={:?} d124..132={:?} d248..256={:?}",
+                                (0..8).map(|d| at(&ra, d)).collect::<Vec<_>>(),
+                                (124..132).map(|d| at(&ra, d)).collect::<Vec<_>>(),
+                                (248..256).map(|d| at(&ra, d)).collect::<Vec<_>>()
+                            );
+                            eprintln!(
+                                "[rk4-check] tok {b} head {h} xmx d0..8={:?} d124..132={:?} d248..256={:?}",
+                                (0..8).map(|d| at(&rb, d)).collect::<Vec<_>>(),
+                                (124..132).map(|d| at(&rb, d)).collect::<Vec<_>>(),
+                                (248..256).map(|d| at(&rb, d)).collect::<Vec<_>>()
+                            );
+                        }
+                    }
+                    // Optional one-shot input dump for offline reproduction.
+                    static RK4_DUMPED: AtomicBool = AtomicBool::new(false);
+                    let dump = std::env::var("HAOMANA_QSA_RK4_DUMP").ok();
+                    if let Some(path) = dump {
+                        if m >= 1024 && !RK4_DUMPED.swap(true, AtomicOrdering::SeqCst) {
+                            let n_kv = pos0 + m;
+                            let grab = |bytes: usize, src: u64| -> Result<Vec<u8>, String> {
+                                let h = self
+                                    .be
+                                    .alloc_host_pinned(bytes)
+                                    .map_err(|e| format!("alloc dump host: {e}"))?;
+                                self.be
+                                    .copy_d2h(h as *mut u8, src, bytes)
+                                    .map_err(|e| format!("d2h dump: {e}"))?;
+                                let v = unsafe { std::slice::from_raw_parts(h as *const u8, bytes) }.to_vec();
+                                let _ = self.be.free(h);
+                                Ok(v)
+                            };
+                            // qn / q_full: per-token strided rows, gathered into
+                            // compact [m][nh*hd] / [m][nh*2*hd] blocks.
+                            let mut qn = vec![0u8; m * nh * hd * 4];
+                            let mut qf = vec![0u8; m * nh * 2 * hd * 4];
+                            let hrow = self
+                                .be
+                                .alloc_host_pinned(nh * 2 * hd * 4)
+                                .map_err(|e| format!("alloc dump row: {e}"))?;
+                            let rowb: &[u8] =
+                                unsafe { std::slice::from_raw_parts(hrow as *const u8, nh * 2 * hd * 4) };
+                            for b in 0..m {
+                                self.be
+                                    .copy_d2h(hrow as *mut u8, qn0 + (b * stride) as u64 * 4, nh * hd * 4)
+                                    .map_err(|e| format!("d2h dump qn: {e}"))?;
+                                qn[b * nh * hd * 4..][..nh * hd * 4].copy_from_slice(&rowb[..nh * hd * 4]);
+                                self.be
+                                    .copy_d2h(
+                                        hrow as *mut u8,
+                                        self.ws_field0(o.qsa_qfull) + (b * stride) as u64 * 4,
+                                        nh * 2 * hd * 4,
+                                    )
+                                    .map_err(|e| format!("d2h dump qf: {e}"))?;
+                                qf[b * nh * 2 * hd * 4..][..nh * 2 * hd * 4].copy_from_slice(rowb);
+                            }
+                            let _ = self.be.free(hrow);
+                            let ids = grab(m * width_cap * 4, self.qsa_ids_mt.get())?;
+                            let kq = grab(n_kv * nkv * 128, qd.k_q)?;
+                            let ks = grab(n_kv * nkv * 4 * 2, qd.k_s)?;
+                            let vq = grab(n_kv * nkv * 128, qd.v_q)?;
+                            let vs = grab(n_kv * nkv * 8 * 2, qd.v_s)?;
+                            fn push_le(out: &mut Vec<u8>, bytes: &[u8]) {
+                                out.extend_from_slice(bytes);
+                            }
+                            let mut out: Vec<u8> = Vec::with_capacity(64 + qn.len() + qf.len() + ids.len() + kq.len() + ks.len() + vq.len() + vs.len());
+                            push_le(&mut out, b"HMRK");
+                            push_le(&mut out, &1u32.to_le_bytes());
+                            push_le(&mut out, &(pos0 as u32).to_le_bytes());
+                            push_le(&mut out, &(m as u32).to_le_bytes());
+                            push_le(&mut out, &(nkv as u32).to_le_bytes());
+                            push_le(&mut out, &(hd as u32).to_le_bytes());
+                            push_le(&mut out, &(group as u32).to_le_bytes());
+                            push_le(&mut out, &(width_cap as u32).to_le_bytes());
+                            push_le(&mut out, &(stride as u64).to_le_bytes());
+                            push_le(&mut out, &scale.to_le_bytes());
+                            for blob in [&qn, &qf, &ids, &kq, &ks, &vq, &vs] {
+                                push_le(&mut out, &(blob.len() as u64).to_le_bytes());
+                                push_le(&mut out, blob);
+                            }
+                            std::fs::write(&path, &out).map_err(|e| format!("write dump: {e}"))?;
+                            eprintln!("[rk4-dump] wrote {path} ({} bytes)", out.len());
+                        }
+                    }
+                    return Ok(());
+                }
+                self.be
+                    .launch_wg(
+                        "xmx_qsa_sparse_rk4",
+                        &[
+                            KernelArg::Ptr(self.ws_field0(o.qsa_attn)),
+                            KernelArg::Ptr(self.qsa_ids_mt.get()),
+                            KernelArg::Ptr(qn0),
+                            KernelArg::Ptr(self.ws_field0(o.qsa_qfull)),
+                            KernelArg::Ptr(qd.k_q),
+                            KernelArg::Ptr(qd.k_s),
+                            KernelArg::Ptr(qd.v_q),
+                            KernelArg::Ptr(qd.v_s),
+                            KernelArg::U32(pos0 as u32),
+                            KernelArg::U32(nkv as u32),
+                            KernelArg::U32(hd as u32),
+                            KernelArg::U32(group as u32),
+                            KernelArg::U32(width_cap as u32),
+                            KernelArg::F32(scale),
+                            KernelArg::U32(stride as u32),
+                            KernelArg::Ptr(self.qsa_rk4_lut.get()),
+                        ],
+                        [(nkv * m) as u32, 1, 1],
+                        32,
+                    )
+                    .map_err(|e| format!("xmx_qsa_sparse_rk4: {e}"))?;
+                self.bar()?;
+                return Ok(());
+            }
             let grp8 = group == 8 && hd % 128 == 0;
             let (kname, gx) = if grp8 {
                 ("hm_qsa_attn_v2_rk4_sel_grp8b", nkv)
@@ -13918,6 +14986,14 @@ impl GpuModel {
     /// the single-token path.
     pub fn prefill_tokens(&self, s: &mut Session, tokens: &[i32]) -> Result<Vec<f32>, String> {
         let _op = self.op_begin();
+        // New session (position 0): give back any QSA KV capacity that a
+        // previous long prompt grew, so its VRAM returns to the expert pool
+        // instead of slowing every later request in this worker process.
+        if s.pos == 0 && self.qsa_kv_ctx.get() > self.qsa_kv_base {
+            if let Err(e) = self.shrink_qsa_kv_capacity(self.qsa_kv_base) {
+                eprintln!("[gpu] QSA KV shrink skipped: {e}");
+            }
+        }
         if tokens.is_empty() {
             return Err("prefill_tokens: empty token list".into());
         }
@@ -13995,6 +15071,13 @@ impl GpuModel {
     fn forward_token_inner(&self, s: &mut Session, token: i32) -> Result<Vec<f32>, String> {
         let cfg = &self.model.cfg;
         let pos = s.pos;
+        // New session (position 0): shrink grown QSA KV capacity back to the
+        // load-time baseline and return its VRAM to the expert cache pool.
+        if pos == 0 && self.qsa_kv_ctx.get() > self.qsa_kv_base {
+            if let Err(e) = self.shrink_qsa_kv_capacity(self.qsa_kv_base) {
+                eprintln!("[gpu] QSA KV shrink skipped: {e}");
+            }
+        }
         self.ensure_qsa_kv_capacity(pos + 1)?;
         let n = cfg.hidden_size;
         let hc = cfg.hc;
@@ -14220,6 +15303,11 @@ impl GpuModel {
         self.be
             .copy_d2h_async(self.pinned_r as *mut u8, self.ws.r, hc_dim * 4)
             .map_err(|e| format!("copy final r: {e}"))?;
+        // Adaptive cross-layer exchange: hot non-residents move in at token
+        // boundaries (queued on pending_staging, flushed with the rest below).
+        if !quiet && self.cpu_expert {
+            let _ = self.adaptive_swap(self.token_count.get() + 1);
+        }
         // P2: stage any experts admitted this token that have not been flushed yet.
         self.flush_staging()?;
         self.be.sync_inner().map_err(|e| e.to_string())?;

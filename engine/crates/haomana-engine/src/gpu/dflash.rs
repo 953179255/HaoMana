@@ -1474,6 +1474,6 @@ impl GpuModel {
         st.verify_ms += d_verify;
         st.inject_ms += d_inject;
         *d.stats.borrow_mut() = st;
-        Ok(SpecStepOut { emitted, next_token })
+        Ok(SpecStepOut { emitted, next_token, fallback: false })
     }
 }

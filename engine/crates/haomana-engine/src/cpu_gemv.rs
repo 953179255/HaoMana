@@ -185,6 +185,16 @@ mod avx2 {
         let mut acc0 = _mm256_setzero_ps();
         let mut acc1 = _mm256_setzero_ps();
         for blk in 0..nb {
+            if blk + 1 < nb {
+                let n0 = w0.add((blk + 1) * 136);
+                let n1 = w1.add((blk + 1) * 136);
+                _mm_prefetch(n0 as *const i8, _MM_HINT_T0);
+                _mm_prefetch(n0.add(64) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(n0.add(128) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(n1 as *const i8, _MM_HINT_T0);
+                _mm_prefetch(n1.add(64) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(n1.add(128) as *const i8, _MM_HINT_T0);
+            }
             let b0 = w0.add(blk * 136);
             let b1 = w1.add(blk * 136);
             let d0 = fp16_to_f32(read_u16_ptr(b0));
@@ -269,6 +279,14 @@ mod avx2 {
         let mut acc3 = _mm256_setzero_ps();
         let wp = [w0, w1, w2, w3];
         for blk in 0..nb {
+            if blk + 1 < nb {
+                for r in 0..4 {
+                    let np = wp[r].add((blk + 1) * 136);
+                    _mm_prefetch(np as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(np.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(np.add(128) as *const i8, _MM_HINT_T0);
+                }
+            }
             let mut b = [std::ptr::null::<u8>(); 4];
             let mut dl = [[0f32; 8]; 4];
             for r in 0..4 {
@@ -319,6 +337,24 @@ mod avx2 {
     pub unsafe fn gemv_iq4_xs_q8_avx2(w: &[u8], nrows: usize, q: &Q8Vec, out: &mut [f32]) {
         let rb = q.q.len() / 256 * 136;
         let wp = w.as_ptr();
+        if std::env::var("HAOMANA_CPU_R1").ok().as_deref() != Some("0") {
+            let pf: usize = std::env::var("HAOMANA_CPU_PF")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2);
+            for r in 0..nrows {
+                if pf > 0 && r + pf < nrows {
+                    let np = wp.add((r + pf) * rb);
+                    let mut off = 0usize;
+                    while off < rb {
+                        _mm_prefetch(np.add(off) as *const i8, _MM_HINT_T0);
+                        off += 64;
+                    }
+                }
+                out[r] = dot_iq4_xs_row_q8_avx2(&w[r * rb..(r + 1) * rb], q);
+            }
+            return;
+        }
         let mut r = 0usize;
         while r + 3 < nrows {
             let (a0, a1, a2, a3) = dot4_iq4_xs_row_q8_avx2(
@@ -360,6 +396,16 @@ mod avx2 {
         let mut total0 = 0f32;
         let mut total1 = 0f32;
         for blk in 0..nb {
+            if blk + 1 < nb {
+                let n0 = w0.add((blk + 1) * 144);
+                let n1 = w1.add((blk + 1) * 144);
+                _mm_prefetch(n0 as *const i8, _MM_HINT_T0);
+                _mm_prefetch(n0.add(64) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(n0.add(128) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(n1 as *const i8, _MM_HINT_T0);
+                _mm_prefetch(n1.add(64) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(n1.add(128) as *const i8, _MM_HINT_T0);
+            }
             let b0 = w0.add(blk * 144);
             let b1 = w1.add(blk * 144);
             let d0 = fp16_to_f32(read_u16_ptr(b0));
@@ -435,6 +481,24 @@ mod avx2 {
     pub unsafe fn gemv_q4_k_q8_avx2(w: &[u8], nrows: usize, q: &Q8Vec, out: &mut [f32]) {
         let rb = q.q.len() / 256 * 144;
         let wp = w.as_ptr();
+        if std::env::var("HAOMANA_CPU_R1").ok().as_deref() != Some("0") {
+            let pf: usize = std::env::var("HAOMANA_CPU_PF")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2);
+            for r in 0..nrows {
+                if pf > 0 && r + pf < nrows {
+                    let np = wp.add((r + pf) * rb);
+                    let mut off = 0usize;
+                    while off < rb {
+                        _mm_prefetch(np.add(off) as *const i8, _MM_HINT_T0);
+                        off += 64;
+                    }
+                }
+                out[r] = dot_q4_k_row_q8_avx2(&w[r * rb..(r + 1) * rb], q);
+            }
+            return;
+        }
         let mut r = 0usize;
         while r + 1 < nrows {
             let (a0, a1) = dot2_q4_k_row_q8_avx2(wp.add(r * rb), wp.add((r + 1) * rb), q);

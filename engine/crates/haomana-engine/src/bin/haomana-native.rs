@@ -133,8 +133,8 @@ fn sample(logits: &[f32], temp: f32, rng: &mut Rng) -> u32 {
     })
 }
 
-/// Python-style `json.dumps(v, ensure_ascii=False)` — the Jinja `tojson`
-/// filter the Qwen4 chat template uses for tool specs.
+/// Matches Jinja's `| tojson` filter (`htmlsafe_json_dumps` with
+/// `sort_keys=True`, Python `ensure_ascii=True` and `<`, `>`, `&`, `'` escaped).
 fn json_py(v: &Value) -> String {
     match v {
         Value::Null => "null".to_string(),
@@ -146,20 +146,77 @@ fn json_py(v: &Value) -> String {
             }
         }
         Value::Number(n) => n.to_string(),
-        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()),
+        Value::String(s) => json_str_py(s),
         Value::Array(a) => format!("[{}]", a.iter().map(json_py).collect::<Vec<_>>().join(", ")),
-        Value::Object(o) => format!(
-            "{{{}}}",
-            o.iter()
-                .map(|(k, v)| format!(
-                    "{}: {}",
-                    serde_json::to_string(k).unwrap_or_default(),
-                    json_py(v)
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        Value::Object(o) => {
+            let mut kv: Vec<(&String, &Value)> = o.iter().collect();
+            kv.sort_by(|a, b| a.0.cmp(b.0));
+            format!(
+                "{{{}}}",
+                kv.iter()
+                    .map(|(k, v)| format!("{}: {}", json_str_py(k), json_py(v)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
     }
+}
+
+fn json_str_py(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\'' => out.push_str("\\u0027"),
+            c if (c as u32) < 0x20 || (c as u32) > 0x7e => {
+                let u = c as u32;
+                if u <= 0xffff {
+                    out.push_str(&format!("\\u{:04x}", u));
+                } else {
+                    let v = u - 0x10000;
+                    out.push_str(&format!("\\u{:04x}\\u{:04x}", 0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff)));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Qwen4 template `effort` word (`off`, `low`, `high`, `xhigh`) from request kwargs.
+fn chat_effort_from(ctk: Option<&Value>, top_effort: Option<&Value>) -> String {
+    let enable_opt = ctk
+        .and_then(|v| v.get("enable_thinking"))
+        .and_then(Value::as_bool);
+    let eff_raw = ctk
+        .and_then(|v| v.get("reasoning_effort"))
+        .or(top_effort)
+        .and_then(Value::as_str);
+    let eff_norm = eff_raw.map(|e| match e.trim().to_ascii_lowercase().as_str() {
+        "none" | "minimal" | "off" => "off",
+        "low" => "low",
+        "medium" | "high" => "high",
+        "xhigh" | "max" | "maximum" => "xhigh",
+        _ => "high",
+    });
+    if enable_opt == Some(false) || eff_norm == Some("off") {
+        return "off".to_string();
+    }
+    if enable_opt == Some(true) || eff_norm.is_some() {
+        return eff_norm.unwrap_or("high").to_string();
+    }
+    "off".to_string()
 }
 
 /// Prompt piece. `Lit` is template text, tokenized with special tokens
@@ -443,20 +500,7 @@ fn order_messages(msgs: &[Value]) -> Vec<Value> {
 /// Qwen4 chat template (mirrors the `tokenizer.chat_template` GGUF metadata):
 /// reasoning-effort system header, tools block, message rendering (including
 /// assistant `tool_calls` and `tool` results) and the generation prompt.
-fn render_chat(
-    msgs: &[Value],
-    tools: &[Value],
-    thinking: bool,
-    reasoning_effort: Option<&str>,
-) -> Vec<Seg> {
-    let effort = if thinking {
-        match reasoning_effort {
-            Some("xhigh") | Some("low") => reasoning_effort.unwrap(),
-            _ => "high",
-        }
-    } else {
-        "off"
-    };
+fn render_chat(msgs: &[Value], tools: &[Value], effort: &str) -> Vec<Seg> {
     let mut out: Vec<Seg> = Vec::new();
     lit(&mut out, "<|im_start|>system\n");
     data(&mut out, &format!("Reasoning effort is set to {effort}."));
@@ -599,14 +643,28 @@ impl Backend {
             Backend::Gpu(g) => g.spec_begin(s),
         }
     }
-    fn spec_step(&self, s: &mut Session, pending: i32) -> Result<(Vec<i32>, i32), String> {
+    fn spec_step(&self, s: &mut Session, pending: i32) -> Result<(Vec<i32>, i32, bool), String> {
         match self {
             Backend::Cpu(_) => Err("spec unavailable".into()),
             #[cfg(windows)]
             Backend::Gpu(g) => {
                 let out = g.spec_step(s, pending)?;
-                Ok((out.emitted, out.next_token))
+                Ok((out.emitted, out.next_token, out.fallback))
             }
+        }
+    }
+    fn set_mtp_plain_ref_ms(&self, ms: f64) {
+        #[cfg(windows)]
+        if let Backend::Gpu(g) = self {
+            g.set_mtp_plain_ref_ms(ms);
+        }
+    }
+    /// Load the deferred MTP draft layer on demand (first greedy request).
+    fn enable_mtp(&mut self, dir: &std::path::Path) -> Result<(), String> {
+        match self {
+            Backend::Cpu(_) => Err("MTP requires the GPU backend".into()),
+            #[cfg(windows)]
+            Backend::Gpu(g) => g.enable_mtp(dir),
         }
     }
     fn tokenizer(&self) -> &haomana_gguf::tokenizer::Tokenizer {
@@ -720,31 +778,38 @@ struct Engine {
     abort_epoch: Arc<AtomicU64>,
     /// Recurrent/KV state after the previous request (prefix cache).
     sess: RefCell<Option<Session>>,
+    /// Draft directory configured at launch; consumed by the first greedy
+    /// request that turns MTP on (lazy load, see `enable_mtp`).
+    pending_mtp: Option<std::path::PathBuf>,
 }
 
 impl Engine {
-    fn handle(&self, req: &Value) {
+    fn handle(&mut self, req: &Value) {
         let start_epoch = self.abort_epoch.load(Ordering::SeqCst);
         let msgs = req.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
-        let thinking = req
-            .get("chat_template_kwargs")
-            .and_then(|v| v.get("enable_thinking"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let max_tokens = req.get("max_tokens").and_then(Value::as_u64).unwrap_or(512) as usize;
         let temp = req.get("temperature").and_then(Value::as_f64).unwrap_or(0.7) as f32;
+        // Lazy MTP: the draft layer is only loaded when a greedy request can
+        // actually use it. Sampled requests (the server default 0.7) never
+        // trigger the load and keep the ~600 extra expert-cache slots.
+        if temp <= 0.0 {
+            if let Some(dir) = self.pending_mtp.take() {
+                match self.backend.enable_mtp(&dir) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        eprintln!("[native] lazy MTP load failed ({e}); using plain decode");
+                    }
+                }
+            }
+        }
         let tools: Vec<Value> = req
             .get("tools")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let reasoning_effort = req
-            .get("chat_template_kwargs")
-            .and_then(|v| v.get("reasoning_effort"))
-            .and_then(Value::as_str)
-            .map(|s| s.to_string());
+        let effort = chat_effort_from(req.get("chat_template_kwargs"), req.get("reasoning_effort"));
 
-        let prompt_segs = render_chat(&msgs, &tools, thinking, reasoning_effort.as_deref());
+        let prompt_segs = render_chat(&msgs, &tools, &effort);
         let ids: Vec<i32> = self.backend.encode_segs(&prompt_segs);
         let t0 = Instant::now();
         let req_start = Instant::now();
@@ -803,21 +868,62 @@ impl Engine {
         let mut emitted = 0usize; // bytes of the append-only decode stream already emitted
         let mut finish = "length";
         let mut spec_ok = temp <= 0.0 && !logits.is_empty() && self.backend.mtp_loaded();
+        // Throughput-adaptive speculation: run the first 4 greedy tokens plain
+        // (they are real output tokens, so nothing is wasted) to measure this
+        // prompt's plain ms/token, then run MTP and fall back permanently once
+        // MTP's rolling ms/tok stays above that baseline. `HAOMANA_MTP_ADAPTIVE=0`
+        // disables both calibration and the throughput fallback.
+        let adaptive = std::env::var("HAOMANA_MTP_ADAPTIVE").ok().as_deref() != Some("0");
+        let mut pending = sample(&logits, temp, &mut rng);
+        let mut plain_base_ms = 0.0f64;
+        if spec_ok && adaptive && max_tokens >= 32 {
+            let mut fwd_ms: Vec<f64> = Vec::with_capacity(4);
+            let mut cal_ok = true;
+            for _ in 0..4 {
+                if self.abort_epoch.load(Ordering::SeqCst) != start_epoch {
+                    emit(serde_json::json!({"type": "aborted"}));
+                    return;
+                }
+                let id = sample(&logits, temp, &mut rng);
+                if self.backend.is_eos(id) {
+                    finish = "stop";
+                    cal_ok = false;
+                    break;
+                }
+                produced.push(id);
+                emit_delta_bytes(&self.backend, &produced, &mut emitted);
+                if produced.len() >= max_tokens {
+                    finish = "length";
+                    cal_ok = false;
+                    break;
+                }
+                let tf = Instant::now();
+                match self.backend.forward(sess, id as i32) {
+                    Ok(l) => logits = l,
+                    Err(e) => {
+                        eprintln!("[native] baseline decode error: {e}");
+                        finish = "error";
+                        cal_ok = false;
+                        break;
+                    }
+                }
+                fwd_ms.push(tf.elapsed().as_secs_f64() * 1e3);
+            }
+            if cal_ok && !fwd_ms.is_empty() {
+                plain_base_ms = fwd_ms.iter().sum::<f64>() / fwd_ms.len() as f64;
+                pending = sample(&logits, temp, &mut rng);
+            } else {
+                spec_ok = false;
+            }
+        }
         if spec_ok {
             if let Err(e) = self.backend.spec_begin(sess) {
                 eprintln!("[native] spec_begin unavailable: {e}");
                 spec_ok = false;
+            } else if plain_base_ms > 0.0 {
+                self.backend.set_mtp_plain_ref_ms(plain_base_ms);
             }
         }
-        // Adaptive speculation: MTP verify costs ~1.7x a plain decode token, so
-        // when the draft acceptance rate is low (short prompts with a cold
-        // expert cache, free-form prose) speculation loses to plain decode.
-        // Track a rolling acceptance rate over the first rounds and, when it
-        // stays below the break-even rate, fall back to the plain in-order
-        // decode loop for the rest of the request (one-way: MTP state is not
-        // needed by the plain path). `HAOMANA_MTP_ADAPTIVE=0` disables it.
-        let adaptive = std::env::var("HAOMANA_MTP_ADAPTIVE").ok().as_deref() != Some("0");
-        let mut pending = sample(&logits, temp, &mut rng);
         let mut spec_rounds = 0usize;
         let mut spec_acc = 0usize;
         let mut spec_dr = 0usize;
@@ -873,17 +979,17 @@ impl Engine {
                     }
                 }
                 pending = out.1 as u32;
-                // Only switch away from MTP when the acceptance rate is far
-                // below break-even: switching costs a plain-mode re-sync and
-                // the verify path's rounding ties would otherwise cause the
-                // emitted prefix to differ from plain greedy.
+                // Switch to plain decode when the throughput guard flags MTP as
+                // slower than plain, or when draft acceptance collapses below 55%.
                 if adaptive
-                    && spec_rounds >= 8
-                    && spec_acc * 100 < spec_dr * 55
-                    && produced.len() + 8 < max_tokens
+                    && (out.2
+                        || (spec_rounds >= 8
+                            && spec_acc * 100 < spec_dr * 55
+                            && produced.len() + 8 < max_tokens))
                 {
                     eprintln!(
-                        "[native] mtp acceptance {:.2} below break-even; falling back to plain decode",
+                        "[native] mtp underperforms plain (fallback flag={}, acceptance {:.2}); falling back to plain decode",
+                        out.2,
                         spec_acc as f64 / spec_dr.max(1) as f64
                     );
                     spec_ok = false;
@@ -963,7 +1069,12 @@ impl Engine {
             }
         }
         self.backend.emit_telemetry();
-        emit(serde_json::json!({"type": "final", "finish_reason": finish}));
+        emit(serde_json::json!({
+            "type": "final",
+            "finish_reason": finish,
+            "prompt_tokens": ids.len(),
+            "completion_tokens": produced.len(),
+        }));
     }
 }
 
@@ -1059,17 +1170,8 @@ fn main() {
         });
         let msgs = req.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
         let tools = req.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
-        let thinking = req
-            .get("chat_template_kwargs")
-            .and_then(|v| v.get("enable_thinking"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let effort = req
-            .get("chat_template_kwargs")
-            .and_then(|v| v.get("reasoning_effort"))
-            .and_then(Value::as_str)
-            .map(|s| s.to_string());
-        let segs = render_chat(&msgs, &tools, thinking, effort.as_deref());
+        let effort = chat_effort_from(req.get("chat_template_kwargs"), req.get("reasoning_effort"));
+        let segs = render_chat(&msgs, &tools, &effort);
         let ids = encode_segs_tok(&tok, &segs);
         let mut text = String::new();
         for s in &segs {
@@ -1105,22 +1207,35 @@ fn main() {
     } else {
         haomana_engine::gpu::resolve_mtp_dir(&trunk, false)
     };
+    // MTP draft layer (when configured) is loaded lazily on the first greedy
+    // request (`temperature <= 0`), never at startup: sampled requests (the
+    // server default is 0.7) do not use it, so the ~1 GiB draft layer no
+    // longer takes ~600 expert-cache slots for nothing.
+    let mut pending_mtp: Option<PathBuf> = None;
     let backend = if want_gpu {
         #[cfg(windows)]
         {
             let ctx = max_seq.unwrap_or(8192);
             eprintln!("[native] gpu ctx={ctx}");
-            let loaded = if let Some(dir) = mtp_dir.as_ref() {
-                match haomana_engine::gpu::GpuModel::load_with_mtp(&trunk, ple.as_deref(), ctx, Some(dir), None) {
-                    Ok(g) => Ok(g),
-                    Err(e) => {
-                        eprintln!("[native] mtp load failed ({e}); falling back to plain decode");
-                        haomana_engine::gpu::GpuModel::load_with_ctx(&trunk, ple.as_deref(), ctx)
-                    }
+            if let Some(dir) = mtp_dir.as_ref() {
+                let auto_skip = ctx >= 16384
+                    && std::env::var("HAOMANA_MTP_AUTOSKIP")
+                        .map(|v| !matches!(v.trim(), "0" | "false" | "off" | ""))
+                        .unwrap_or(false);
+                if auto_skip {
+                    eprintln!(
+                        "[native] MTP auto-skipped at ctx {ctx} (HAOMANA_MTP_AUTOSKIP=1)"
+                    );
+                } else {
+                    eprintln!(
+                        "[native] MTP configured ({}); draft layer loads lazily on the first greedy request",
+                        dir.display()
+                    );
+                    pending_mtp = Some(dir.clone());
                 }
-            } else {
-                haomana_engine::gpu::GpuModel::load_with_ctx(&trunk, ple.as_deref(), ctx)
-            };
+            }
+            let loaded =
+                haomana_engine::gpu::GpuModel::load_with_ctx_deferred_mtp(&trunk, ple.as_deref(), ctx);
             match loaded {
                 Ok(g) => Backend::Gpu(g),
                 Err(e) => {
@@ -1149,7 +1264,7 @@ fn main() {
     if loop_mode || jsonl {
         emit(serde_json::json!({"type": "_ready"}));
         backend.emit_telemetry();
-        let engine = Arc::new(Engine { backend, abort_epoch: abort_epoch.clone(), sess: RefCell::new(None) });
+        let mut engine = Engine { backend, abort_epoch: abort_epoch.clone(), sess: RefCell::new(None), pending_mtp };
         let (tx, rx) = mpsc::channel::<Value>();
         let ae = abort_epoch.clone();
         std::thread::spawn(move || {
@@ -1178,7 +1293,7 @@ fn main() {
         let mut buf = String::new();
         let _ = std::io::stdin().read_to_string(&mut buf);
         if let Ok(req) = serde_json::from_str::<Value>(&buf) {
-            let engine = Engine { backend, abort_epoch, sess: RefCell::new(None) };
+            let mut engine = Engine { backend, abort_epoch, sess: RefCell::new(None), pending_mtp };
             engine.handle(&req);
             if let Some(line) = engine.backend.stats_report() {
                 eprintln!("[gpu-stats] {line}");
