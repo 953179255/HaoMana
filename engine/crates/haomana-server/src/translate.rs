@@ -66,6 +66,22 @@ fn reasoning_text(v: &Value) -> Option<String> {
     }
 }
 
+fn tools_enabled_names(body: &Value) -> Vec<&str> {
+    body.get("tools")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| {
+                    t.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        .or_else(|| t.get("name").and_then(Value::as_str))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn to_engine_request(body: &Value, default_max_tokens: u64) -> Result<Value, String> {
     let messages = match body.get("messages") {
         Some(Value::Array(a)) if !a.is_empty() => a,
@@ -148,13 +164,35 @@ pub fn to_engine_request(body: &Value, default_max_tokens: u64) -> Result<Value,
         .and_then(Value::as_f64)
         .unwrap_or(0.7);
 
-    // Thinking is off unless the client asks for it.
+    // Thinking / reasoning effort (Qwen4 dialect):
+    // - enable_thinking=false (or reasoning_effort=off) -> off
+    // - enable_thinking=true or a non-off reasoning_effort -> on with that effort
+    // - client sent reasoning_effort without enable_thinking -> effort decides
+    // - otherwise server default: thinking off.
     let ctk = body.get("chat_template_kwargs");
-    let thinking = ctk
+    let enable_opt = ctk
         .and_then(|v| v.get("enable_thinking"))
         .map(truthy)
-        .or_else(|| body.get("enable_thinking").map(truthy))
-        .unwrap_or(false);
+        .or_else(|| body.get("enable_thinking").map(truthy));
+    let eff_raw = ctk
+        .and_then(|v| v.get("reasoning_effort"))
+        .or_else(|| body.get("reasoning_effort"))
+        .or_else(|| body.get("reasoning").and_then(|r| r.get("effort")))
+        .and_then(Value::as_str);
+    let eff_norm = eff_raw.map(|e| match e.trim().to_ascii_lowercase().as_str() {
+        "none" | "minimal" | "off" => "off",
+        "low" => "low",
+        "medium" | "high" => "high",
+        "xhigh" | "max" | "maximum" => "xhigh",
+        _ => "high",
+    });
+    let (thinking, effort_sel): (bool, Option<&str>) = if enable_opt == Some(false) || eff_norm == Some("off") {
+        (false, None)
+    } else if enable_opt == Some(true) || eff_norm.is_some() {
+        (true, Some(eff_norm.unwrap_or("high")))
+    } else {
+        (false, None)
+    };
 
     let mut req = Map::new();
     req.insert("messages".into(), Value::Array(clean));
@@ -163,14 +201,25 @@ pub fn to_engine_request(body: &Value, default_max_tokens: u64) -> Result<Value,
 
     let mut kwargs = Map::new();
     kwargs.insert("enable_thinking".into(), json!(thinking));
-    if let Some(e) = ctk
-        .and_then(|v| v.get("reasoning_effort"))
-        .or_else(|| body.get("reasoning_effort"))
-        .and_then(Value::as_str)
-    {
+    if let Some(e) = effort_sel {
         kwargs.insert("reasoning_effort".into(), json!(e));
     }
     req.insert("chat_template_kwargs".into(), Value::Object(kwargs));
+
+    // tool_choice "required" (or Anthropic "any" mapped by proto): instruct the
+    // model that a tool call must be produced.
+    if matches!(body.get("tool_choice"), Some(Value::String(s)) if s == "required") {
+        let hint = "Tool use is required for this turn: respond with a tool call, not plain text.";
+        if let Some(arr) = req.get_mut("messages").and_then(Value::as_array_mut) {
+            let names: Vec<&str> = tools_enabled_names(body);
+            let extra = if names.is_empty() {
+                hint.to_string()
+            } else {
+                format!("{hint} Available tools: {}.", names.join(", "))
+            };
+            arr.push(json!({"role": "system", "content": extra}));
+        }
+    }
 
     if tools_enabled(body) {
         if let Some(Value::Array(tools)) = body.get("tools") {

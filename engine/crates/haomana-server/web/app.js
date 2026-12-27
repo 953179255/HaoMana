@@ -615,8 +615,8 @@
     $('apiPort').value = cfg.port || '';
     $('apiModelName').value = cfg.model_name || '';
     $('apiKey').value = cfg.api_key || '';
-    $('vramRange').value = cfg.vram_mb || 6500;
-    $('vramVal').textContent = String(cfg.vram_mb || 6500);
+    $('vramRange').value = cfg.vram_mb || 7000;
+    $('vramVal').textContent = String(cfg.vram_mb || 7000);
     setCtxPills(cfg.ctx || 8192);
     const mtpOn = !!cfg.mtp;
     $('mtpSwitch').classList.toggle('on', mtpOn);

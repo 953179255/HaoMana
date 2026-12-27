@@ -5,6 +5,7 @@
 //! HTTP, so they run unchanged against this binary.
 
 mod backend;
+mod proto;
 mod telemetry;
 mod tools;
 mod translate;
@@ -56,7 +57,7 @@ impl Default for Settings {
         Settings {
             ctx: 0,
             mtp: false,
-            vram_mb: 6500,
+            vram_mb: 7000,
             model: String::new(),
             folder: String::new(),
             model_name: String::new(),
@@ -222,10 +223,12 @@ fn launch_from_settings(app: &App, st: &Settings) -> (Runtime, EngineLaunch) {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| rt.model_name.clone())
     };
+    // HAOMANA_STATS is not forced on: the per-token device timestamp marks
+    // cost ~0.4-0.8 ms/token on this GPU (measured 2026-12-26). Users who want
+    // the stats lines can still set HAOMANA_STATS=1 in their own environment.
     let env_extra = vec![
         ("HAOMANA_VRAM_BUDGET_MB".to_string(), vram_mb.to_string()),
         ("HAOMANA_MTP".to_string(), if st.mtp { "1".to_string() } else { "0".to_string() }),
-        ("HAOMANA_STATS".to_string(), "1".to_string()),
     ];
     let launch = EngineLaunch {
         model: model.clone(),
@@ -403,7 +406,7 @@ async fn api_config_post(State(_app): State<Arc<App>>, body: Bytes) -> Response 
         st.ctx = ((x.clamp(2048, 131072) as u32) / 1024) * 1024;
     }
     if let Some(x) = v.get("mtp").and_then(Value::as_bool) { st.mtp = x; }
-    if let Some(x) = v.get("vram_mb").and_then(Value::as_u64) { st.vram_mb = x.clamp(3500, 9000) as u32; }
+    if let Some(x) = v.get("vram_mb").and_then(Value::as_u64) { st.vram_mb = x.clamp(3500, 7000) as u32; }
     if let Some(x) = v.get("model").and_then(Value::as_str) { st.model = x.to_string(); }
     if let Some(x) = v.get("folder").and_then(Value::as_str) { st.folder = x.to_string(); }
     if let Some(x) = v.get("model_name").and_then(Value::as_str) { st.model_name = x.to_string(); }
@@ -421,7 +424,7 @@ async fn api_reload(State(app): State<Arc<App>>, body: Bytes) -> Response {
             let mut st = load_settings();
             if let Some(x) = v.get("ctx").and_then(Value::as_u64) { st.ctx = ((x.clamp(2048, 131072) as u32) / 1024) * 1024; }
             if let Some(x) = v.get("mtp").and_then(Value::as_bool) { st.mtp = x; }
-            if let Some(x) = v.get("vram_mb").and_then(Value::as_u64) { st.vram_mb = x.clamp(3500, 9000) as u32; }
+            if let Some(x) = v.get("vram_mb").and_then(Value::as_u64) { st.vram_mb = x.clamp(3500, 7000) as u32; }
             if let Some(x) = v.get("model").and_then(Value::as_str) { st.model = x.to_string(); }
             if let Some(x) = v.get("model_name").and_then(Value::as_str) {
                 if !x.trim().is_empty() { st.model_name = x.trim().to_string(); }
@@ -550,23 +553,9 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let want_stream = parsed.get("stream").map(truthy_json).unwrap_or(false);
 
     if !want_stream {
-        let req = match translate::to_engine_request(&parsed, DEFAULT_MAX_TOKENS) {
-            Ok(r) => r,
-            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, &e, "engine_error"),
-        };
-        let tools_on = translate::tools_enabled(&parsed);
-        let _guard = app.gpu_lock.lock().await;
-        let backend = app.backend.clone();
-        let timeout = Duration::from_secs_f64(app.timeout_s);
-        let model_name = app.rt().model_name;
-        let res = tokio::task::spawn_blocking(move || {
-            collect_completion(backend, req, timeout, model_name, rid, tools_on)
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("join error: {e}")));
-        return match res {
+        return match collect_openai_response(&app, &parsed, rid).await {
             Ok(v) => Json(v).into_response(),
-            Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &e, "engine_error"),
+            Err(resp) => resp,
         };
     }
 
@@ -589,7 +578,33 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let h = resp.headers_mut();
     h.insert("x-accel-buffering", HeaderValue::from_static("no"));
     h.insert("access-control-allow-origin", HeaderValue::from_static("*"));
+    h.insert("cache-control", HeaderValue::from_static("no-cache"));
     resp
+}
+
+async fn collect_openai_response(
+    app: &Arc<App>,
+    parsed: &Value,
+    rid: String,
+) -> Result<Value, Response> {
+    let req = match translate::to_engine_request(parsed, DEFAULT_MAX_TOKENS) {
+        Ok(r) => r,
+        Err(e) => return Err(err_json(StatusCode::BAD_REQUEST, &e, "invalid_request_error")),
+    };
+    let tools_on = translate::tools_enabled(parsed);
+    let _guard = app.gpu_lock.lock().await;
+    let backend = app.backend.clone();
+    let timeout = Duration::from_secs_f64(app.timeout_s);
+    let model_name = app.rt().model_name;
+    let res = tokio::task::spawn_blocking(move || {
+        collect_completion(backend, req, timeout, model_name, rid, tools_on)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("join error: {e}")));
+    match res {
+        Ok(v) => Ok(v),
+        Err(e) => Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, &e, "engine_error")),
+    }
 }
 
 fn collect_completion(
@@ -600,20 +615,37 @@ fn collect_completion(
     rid: String,
     tools_on: bool,
 ) -> Result<Value, String> {
+    let thinking = req
+        .get("chat_template_kwargs")
+        .and_then(|k| k.get("enable_thinking"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let schemas = tools::ToolSchemas::from_tools(
+        req.get("tools").and_then(Value::as_array).map(|a| a.as_slice()).unwrap_or(&[]),
+    );
     let rx = backend.stream(req);
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut finish = "stop".to_string();
-    let mut chunks: u64 = 0;
+    let mut prompt_tokens = 0u64;
+    let mut completion_tokens = 0u64;
+    let mut tf = tools::ThinkFilter::new(thinking);
     loop {
         match rx.recv_timeout(timeout) {
             Ok(ev) => match ev.get("type").and_then(Value::as_str).unwrap_or("") {
                 "content_delta" => {
-                    text.push_str(ev.get("text").and_then(Value::as_str).unwrap_or(""));
-                    chunks += 1;
+                    let (r, c) = tf.push(ev.get("text").and_then(Value::as_str).unwrap_or(""));
+                    reasoning.push_str(&r);
+                    text.push_str(&c);
                 }
                 "reasoning_delta" => {
                     reasoning.push_str(ev.get("text").and_then(Value::as_str).unwrap_or(""));
+                }
+                "_prefill" => {
+                    prompt_tokens = ev.get("prompt").and_then(Value::as_u64).unwrap_or(prompt_tokens);
+                }
+                "_tick" => {
+                    completion_tokens = ev.get("out").and_then(Value::as_u64).unwrap_or(completion_tokens);
                 }
                 "final" => {
                     finish = ev
@@ -621,6 +653,8 @@ fn collect_completion(
                         .and_then(Value::as_str)
                         .unwrap_or("stop")
                         .to_string();
+                    prompt_tokens = ev.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(prompt_tokens);
+                    completion_tokens = ev.get("completion_tokens").and_then(Value::as_u64).unwrap_or(completion_tokens);
                     break;
                 }
                 "aborted" => {
@@ -638,15 +672,20 @@ fn collect_completion(
                 _ => {}
             },
             Err(RecvTimeoutError::Timeout) => {
-                return Err(format!("engine timed out after {:.0}s", timeout.as_secs_f64()))
+                backend.abort();
+                return Err(format!("engine timed out after {:.0}s", timeout.as_secs_f64()));
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+    let (r_tail, c_tail) = tf.finish();
+    reasoning.push_str(&r_tail);
+    text.push_str(&c_tail);
+
     let mut calls: Vec<tools::ToolCall> = Vec::new();
     let mut content = text;
     if tools_on && (finish == "stop" || finish == "length") {
-        let (rest, parsed) = tools::parse_tool_calls(&content);
+        let (rest, parsed) = tools::parse_tool_calls(&content, &schemas);
         if !parsed.is_empty() {
             content = rest;
             calls = parsed;
@@ -655,9 +694,16 @@ fn collect_completion(
             }
         }
     }
+    if completion_tokens == 0 {
+        completion_tokens = (content.len() / 4).max(1) as u64;
+    }
     let mut message = serde_json::Map::new();
     message.insert("role".into(), json!("assistant"));
-    message.insert("content".into(), json!(content));
+    if content.is_empty() && !calls.is_empty() {
+        message.insert("content".into(), Value::Null);
+    } else {
+        message.insert("content".into(), json!(content));
+    }
     if !calls.is_empty() {
         message.insert(
             "tool_calls".into(),
@@ -674,10 +720,9 @@ fn collect_completion(
         "model": model_name,
         "choices": [{"index": 0, "message": message, "finish_reason": finish}],
         "usage": {
-            "prompt_tokens": 0,
-            "completion_tokens": chunks,
-            "total_tokens": chunks,
-            "note": "token counts are chunk-approximate",
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
         },
     }))
 }
@@ -699,6 +744,145 @@ fn chunk_event(rid: &str, created: u64, model: &str, delta: Value, finish: Optio
     })
 }
 
+/// Shared engine event pump: runs the engine worker stream, applies think-tag
+/// splitting and tool-call parsing, and forwards protocol-neutral events via
+/// `on_out`. Returns `Err("")` for client disconnect (no error frame to send).
+fn pump_engine(
+    backend: &Arc<dyn Backend>,
+    req: Value,
+    timeout: Duration,
+    on_out: &mut dyn FnMut(proto::StreamOut) -> bool,
+) -> Result<proto::StreamEnd, String> {
+    use proto::StreamOut;
+    let thinking = req
+        .get("chat_template_kwargs")
+        .and_then(|k| k.get("enable_thinking"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let tools_on = req.get("tools").and_then(Value::as_array).map_or(false, |a| !a.is_empty());
+    let schemas = tools::ToolSchemas::from_tools(
+        req.get("tools").and_then(Value::as_array).map(|a| a.as_slice()).unwrap_or(&[]),
+    );
+    let mut ts = tools::ToolStream::new(tools_on, schemas);
+    let mut tf = tools::ThinkFilter::new(thinking);
+    let rx = backend.stream(req);
+    let mut finish = "stop".to_string();
+    let mut prompt_tokens = 0u64;
+    let mut completion_tokens = 0u64;
+    let mut deltas_seen = 0u64;
+    loop {
+        match rx.recv_timeout(timeout) {
+            Ok(ev) => {
+                let t = ev.get("type").and_then(Value::as_str).unwrap_or("");
+                match t {
+                    "content_delta" => {
+                        let raw = ev.get("text").and_then(Value::as_str).unwrap_or("");
+                        deltas_seen += 1;
+                        let (r, c) = tf.push(raw);
+                        if !r.is_empty() && !on_out(StreamOut::Reasoning(r)) {
+                            backend.abort();
+                            return Err(String::new());
+                        }
+                        let text = ts.push(&c);
+                        if !text.is_empty() && !on_out(StreamOut::Text(text)) {
+                            backend.abort();
+                            return Err(String::new());
+                        }
+                    }
+                    "reasoning_delta" => {
+                        let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
+                        if !text.is_empty() && !on_out(StreamOut::Reasoning(text.to_string())) {
+                            backend.abort();
+                            return Err(String::new());
+                        }
+                    }
+                    "_prefill" => {
+                        prompt_tokens = ev.get("prompt").and_then(Value::as_u64).unwrap_or(prompt_tokens);
+                    }
+                    "_tick" => {
+                        completion_tokens = ev.get("out").and_then(Value::as_u64).unwrap_or(completion_tokens);
+                    }
+                    "warning" => {
+                        eprintln!("[warn] {}", ev.get("warnings").cloned().unwrap_or(Value::Null));
+                    }
+                    "final" => {
+                        finish = ev.get("finish_reason").and_then(Value::as_str).unwrap_or("stop").to_string();
+                        prompt_tokens = ev.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(prompt_tokens);
+                        completion_tokens = ev.get("completion_tokens").and_then(Value::as_u64).unwrap_or(completion_tokens);
+                        break;
+                    }
+                    "aborted" => {
+                        finish = "cancelled".to_string();
+                        break;
+                    }
+                    "_error" => {
+                        return Err(ev.get("error").and_then(Value::as_str).unwrap_or("engine failed").to_string());
+                    }
+                    "_end" => break,
+                    _ => {}
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                backend.abort();
+                return Err(format!("engine timed out after {:.0}s", timeout.as_secs_f64()));
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let (r_tail, c_tail) = tf.finish();
+    if !r_tail.is_empty() && !on_out(StreamOut::Reasoning(r_tail)) {
+        backend.abort();
+        return Err(String::new());
+    }
+    let pushed_tail = if c_tail.is_empty() { String::new() } else { ts.push(&c_tail) };
+    if !pushed_tail.is_empty() && !on_out(StreamOut::Text(pushed_tail)) {
+        backend.abort();
+        return Err(String::new());
+    }
+    let (tail, calls) = ts.finish(&finish);
+    if !tail.is_empty() && finish != "cancelled" && !on_out(StreamOut::Text(tail)) {
+        backend.abort();
+        return Err(String::new());
+    }
+    let n_calls = calls.len() as u64;
+    for c in calls {
+        if !on_out(StreamOut::Call(c)) {
+            backend.abort();
+            return Err(String::new());
+        }
+    }
+    if n_calls > 0 && finish == "stop" {
+        finish = "tool_calls".to_string();
+    }
+    if completion_tokens == 0 {
+        completion_tokens = deltas_seen.max(n_calls).max(1);
+    }
+    Ok(proto::StreamEnd { finish, prompt_tokens, completion_tokens })
+}
+
+struct OpenAIFormat {
+    rid: String,
+    created: u64,
+    model: String,
+    next_tc: usize,
+}
+
+impl OpenAIFormat {
+    fn on(&mut self, ev: proto::StreamOut, tx: &Sender<Result<Event, Infallible>>) -> bool {
+        use proto::StreamOut;
+        let delta = match ev {
+            StreamOut::Text(t) => json!({"content": t}),
+            StreamOut::Reasoning(r) => json!({"reasoning_content": r}),
+            StreamOut::Call(c) => {
+                let d = c.to_delta(self.next_tc);
+                self.next_tc += 1;
+                json!({"tool_calls": [d]})
+            }
+        };
+        send_json(tx, &chunk_event(&self.rid, self.created, &self.model, delta, None))
+    }
+}
+
 fn stream_worker(
     backend: Arc<dyn Backend>,
     body: Value,
@@ -709,10 +893,7 @@ fn stream_worker(
 ) {
     let created = now_secs();
     let fail = |msg: String| {
-        let _ = send_json(
-            &tx,
-            &json!({"error": {"message": msg, "type": "engine_error"}}),
-        );
+        let _ = send_json(&tx, &json!({"error": {"message": msg, "type": "engine_error"}}));
         let _ = tx.blocking_send(Ok(Event::default().data("[DONE]")));
     };
     let req = match translate::to_engine_request(&body, DEFAULT_MAX_TOKENS) {
@@ -722,142 +903,208 @@ fn stream_worker(
             return;
         }
     };
-    let mut ts = tools::ToolStream::new(translate::tools_enabled(&body));
-    let rx = backend.stream(req);
-    if !send_json(
-        &tx,
-        &chunk_event(
-            &rid,
-            created,
-            &model_name,
-            json!({"role": "assistant", "content": ""}),
-            None,
-        ),
-    ) {
+    let include_usage = body
+        .get("stream_options")
+        .and_then(|s| s.get("include_usage"))
+        .map(truthy_json)
+        .unwrap_or(false);
+    if !send_json(&tx, &chunk_event(&rid, created, &model_name, json!({"role": "assistant", "content": ""}), None)) {
         eprintln!("[cancel {rid}] client disconnected");
         backend.abort();
         return;
     }
-    let mut finish = "stop".to_string();
-    loop {
-        match rx.recv_timeout(timeout) {
-            Ok(ev) => {
-                let t = ev.get("type").and_then(Value::as_str).unwrap_or("");
-                match t {
-                    "content_delta" => {
-                        let raw = ev.get("text").and_then(Value::as_str).unwrap_or("");
-                        let text = ts.push(raw);
-                        if !text.is_empty()
-                            && !send_json(
-                                &tx,
-                                &chunk_event(
-                                    &rid,
-                                    created,
-                                    &model_name,
-                                    json!({"content": text}),
-                                    None,
-                                ),
-                            )
-                        {
-                            backend.abort();
-                            return;
-                        }
-                    }
-                    "reasoning_delta" => {
-                        let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
-                        if !send_json(
-                            &tx,
-                            &chunk_event(
-                                &rid,
-                                created,
-                                &model_name,
-                                json!({"reasoning_content": text}),
-                                None,
-                            ),
-                        ) {
-                            backend.abort();
-                            return;
-                        }
-                    }
-                    "warning" => {
-                        eprintln!(
-                            "[warn {rid}] {}",
-                            ev.get("warnings").cloned().unwrap_or(Value::Null)
-                        );
-                    }
-                    "final" => {
-                        finish = ev
-                            .get("finish_reason")
-                            .and_then(Value::as_str)
-                            .unwrap_or("stop")
-                            .to_string();
-                        break;
-                    }
-                    "aborted" => {
-                        finish = "cancelled".to_string();
-                        break;
-                    }
-                    "_error" => {
-                        let msg = ev
-                            .get("error")
-                            .and_then(Value::as_str)
-                            .unwrap_or("engine failed")
-                            .to_string();
-                        fail(msg);
-                        return;
-                    }
-                    "_end" => break,
-                    _ => {}
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                let msg = format!("engine timed out after {:.0}s", timeout.as_secs_f64());
-                eprintln!("[error {rid}] {msg}");
-                fail(msg);
+    let mut fmt = OpenAIFormat { rid: rid.clone(), created, model: model_name.clone(), next_tc: 0 };
+    match pump_engine(&backend, req, timeout, &mut |ev| fmt.on(ev, &tx)) {
+        Ok(end) => {
+            if !send_json(&tx, &chunk_event(&rid, created, &model_name, json!({}), Some(&end.finish))) {
+                backend.abort();
                 return;
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+            if include_usage {
+                let _ = send_json(&tx, &json!({
+                    "id": rid, "object": "chat.completion.chunk", "created": created, "model": model_name,
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": end.prompt_tokens,
+                        "completion_tokens": end.completion_tokens,
+                        "total_tokens": end.prompt_tokens + end.completion_tokens,
+                    }
+                }));
+            }
+            let _ = tx.blocking_send(Ok(Event::default().data("[DONE]")));
+        }
+        Err(msg) => {
+            if !msg.is_empty() {
+                eprintln!("[error {rid}] {msg}");
+                fail(msg);
+            }
         }
     }
-    // Flush held-back content and emit any parsed tool calls before the
-    // finish chunk.
-    let (tail, calls) = ts.finish(&finish);
-    if !tail.is_empty() && finish != "cancelled" && finish != "error" {
-        if !send_json(
-            &tx,
-            &chunk_event(&rid, created, &model_name, json!({"content": tail}), None),
-        ) {
-            backend.abort();
-            return;
-        }
-    }
-    if !calls.is_empty() {
-        let deltas: Vec<Value> = calls.iter().enumerate().map(|(i, c)| c.to_delta(i)).collect();
-        if !send_json(
-            &tx,
-            &chunk_event(
-                &rid,
-                created,
-                &model_name,
-                json!({"tool_calls": deltas}),
-                None,
-            ),
-        ) {
-            backend.abort();
-            return;
-        }
-        if finish == "stop" {
-            finish = "tool_calls".to_string();
-        }
-    }
-    if !send_json(
-        &tx,
-        &chunk_event(&rid, created, &model_name, json!({}), Some(&finish)),
-    ) {
+}
+
+fn stream_worker_anthropic(
+    backend: Arc<dyn Backend>,
+    req: Value,
+    model_name: String,
+    timeout: Duration,
+    tx: Sender<Result<Event, Infallible>>,
+) {
+    let mut fmt = proto::AnthropicStream::new();
+    if !fmt.start(&tx, &model_name) {
         backend.abort();
         return;
     }
-    let _ = tx.blocking_send(Ok(Event::default().data("[DONE]")));
+    match pump_engine(&backend, req, timeout, &mut |ev| fmt.on(ev, &tx)) {
+        Ok(end) => {
+            if !fmt.end(&end, &tx) {
+                backend.abort();
+            }
+        }
+        Err(msg) => {
+            if !msg.is_empty() {
+                AnthropicErrSink::send(&tx, &msg);
+            }
+        }
+    }
+}
+
+struct AnthropicErrSink;
+impl AnthropicErrSink {
+    fn send(tx: &Sender<Result<Event, Infallible>>, msg: &str) {
+        proto::AnthropicStream::error(tx, msg);
+    }
+}
+
+fn stream_worker_responses(
+    backend: Arc<dyn Backend>,
+    req: Value,
+    model_name: String,
+    timeout: Duration,
+    tx: Sender<Result<Event, Infallible>>,
+) {
+    let mut fmt = proto::ResponsesStream::new(model_name);
+    if !fmt.start(&tx) {
+        backend.abort();
+        return;
+    }
+    match pump_engine(&backend, req, timeout, &mut |ev| fmt.on(ev, &tx)) {
+        Ok(end) => {
+            if !fmt.end(&end, &tx) {
+                backend.abort();
+            }
+        }
+        Err(msg) => {
+            if !msg.is_empty() {
+                proto::ResponsesStream::error(&tx, &msg);
+            }
+        }
+    }
+}
+
+fn sse_response(rx: tokio::sync::mpsc::Receiver<Result<Event, Infallible>>) -> Response {
+    let stream = ReceiverStream::new(rx);
+    let mut resp = Sse::new(stream).into_response();
+    let h = resp.headers_mut();
+    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    h.insert("cache-control", HeaderValue::from_static("no-cache"));
+    h.insert("access-control-allow-origin", HeaderValue::from_static("*"));
+    resp
+}
+
+fn spawn_proto_stream(
+    app: &Arc<App>,
+    req: Value,
+    proto_kind: u8, // 1 = anthropic, 2 = responses
+) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
+    let app2 = app.clone();
+    let model_name = app.rt().model_name;
+    let timeout = Duration::from_secs_f64(app.timeout_s);
+    tokio::spawn(async move {
+        let _guard = app2.gpu_lock.lock().await;
+        let backend = app2.backend.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if proto_kind == 1 {
+                stream_worker_anthropic(backend, req, model_name, timeout, tx);
+            } else {
+                stream_worker_responses(backend, req, model_name, timeout, tx);
+            }
+        })
+        .await;
+    });
+    sse_response(rx)
+}
+
+async fn messages_anthropic(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    let parsed: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return err_json(StatusCode::BAD_REQUEST, &format!("bad json: {e}"), "invalid_request_error");
+            }
+        }
+    };
+    let obody = proto::anthropic_to_openai(&parsed);
+    let want_stream = obody.get("stream").map(truthy_json).unwrap_or(false);
+    if want_stream {
+        match translate::to_engine_request(&obody, DEFAULT_MAX_TOKENS) {
+            Ok(req) => spawn_proto_stream(&app, req, 1),
+            Err(e) => err_json(StatusCode::BAD_REQUEST, &e, "invalid_request_error"),
+        }
+    } else {
+        let rid = new_rid();
+        match collect_openai_response(&app, &obody, rid).await {
+            Ok(v) => Json(proto::openai_to_anthropic(&v)).into_response(),
+            Err(r) => r,
+        }
+    }
+}
+
+async fn messages_count_tokens(body: Bytes) -> Response {
+    let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let mut chars = 0usize;
+    if let Some(s) = v.get("system") {
+        chars += serde_json::to_string(s).map(|x| x.len()).unwrap_or(0);
+    }
+    if let Some(arr) = v.get("messages").and_then(Value::as_array) {
+        for m in arr {
+            chars += m.get("content").map(|c| match c {
+                Value::String(s) => s.len(),
+                other => other.to_string().len(),
+            }).unwrap_or(0);
+        }
+    }
+    Json(json!({"input_tokens": (chars / 4).max(1)})).into_response()
+}
+
+async fn responses_api(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    let parsed: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return err_json(StatusCode::BAD_REQUEST, &format!("bad json: {e}"), "invalid_request_error");
+            }
+        }
+    };
+    let obody = proto::responses_to_openai(&parsed);
+    let want_stream = obody.get("stream").map(truthy_json).unwrap_or(false);
+    let model_name = app.rt().model_name;
+    if want_stream {
+        match translate::to_engine_request(&obody, DEFAULT_MAX_TOKENS) {
+            Ok(req) => spawn_proto_stream(&app, req, 2),
+            Err(e) => err_json(StatusCode::BAD_REQUEST, &e, "invalid_request_error"),
+        }
+    } else {
+        let rid = new_rid();
+        match collect_openai_response(&app, &obody, rid).await {
+            Ok(v) => Json(proto::openai_to_responses(&v, &model_name)).into_response(),
+            Err(r) => r,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,18 +1349,17 @@ async fn main() {
     // Saved console settings take precedence for launch parameters; CLI args
     // are the defaults when no settings file exists yet.
     let saved = load_settings();
-    let saved_any = !saved.model.is_empty() || saved.ctx != 0 || saved.mtp || saved.vram_mb != 6500 || !saved.model_name.is_empty();
+    let saved_any = !saved.model.is_empty() || saved.ctx != 0 || saved.mtp || saved.vram_mb != 7000 || !saved.model_name.is_empty();
     let launch_model = if !saved.model.is_empty() { PathBuf::from(&saved.model) } else { args.model.clone() };
     let launch_ctx = if saved.ctx != 0 { saved.ctx } else { args.ctx };
     let env_mtp = std::env::var("HAOMANA_MTP")
         .map(|v| !matches!(v.trim(), "0" | "false" | "off" | ""))
         .unwrap_or(false);
     let launch_mtp = if saved_any { saved.mtp } else { env_mtp && !args.no_mtp };
-    let launch_vram = if saved.vram_mb != 0 { saved.vram_mb } else { 6500 };
+    let launch_vram = if saved.vram_mb != 0 { saved.vram_mb } else { 7000 };
     let launch_env: Vec<(String, String)> = vec![
         ("HAOMANA_VRAM_BUDGET_MB".to_string(), launch_vram.to_string()),
         ("HAOMANA_MTP".to_string(), if launch_mtp { "1".to_string() } else { "0".to_string() }),
-        ("HAOMANA_STATS".to_string(), "1".to_string()),
     ];
     let model_name = if !saved.model_name.is_empty() {
         saved.model_name.clone()
@@ -1204,7 +1450,18 @@ async fn main() {
     let router = Router::new()
         .route("/health", get(health).options(preflight))
         .route("/v1/models", get(models).options(preflight))
+        .route("/models", get(models).options(preflight))
         .route("/v1/chat/completions", post(chat).options(preflight))
+        .route("/v1/chat/completions/", post(chat).options(preflight))
+        .route("/v1/v1/chat/completions", post(chat).options(preflight))
+        .route("/v1/messages", post(messages_anthropic).options(preflight))
+        .route("/v1/messages/", post(messages_anthropic).options(preflight))
+        .route("/v1/v1/messages", post(messages_anthropic).options(preflight))
+        .route("/v1/messages/count_tokens", post(messages_count_tokens).options(preflight))
+        .route("/v1/v1/messages/count_tokens", post(messages_count_tokens).options(preflight))
+        .route("/v1/responses", post(responses_api).options(preflight))
+        .route("/v1/responses/", post(responses_api).options(preflight))
+        .route("/v1/v1/responses", post(responses_api).options(preflight))
         .route("/api/telemetry", get(api_telemetry).options(preflight))
         .route("/api/config", get(api_config_get).post(api_config_post).options(preflight))
         .route("/api/models", get(api_models).options(preflight))

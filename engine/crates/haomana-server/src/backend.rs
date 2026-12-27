@@ -64,6 +64,14 @@ pub fn engine_env(exe: &Path, extra: &[(String, String)]) -> Vec<(String, String
     for (k, v) in extra {
         vars.push((k.clone(), v.clone()));
     }
+    // The server always runs the GPU engine: previously the worker only used
+    // the GPU when the launching shell happened to set HAOMANA_GPU=1, so a
+    // shortcut launch silently fell back to CPU tokens/s. Force it unless the
+    // caller's `extra` (tests) overrides it explicitly.
+    if !extra.iter().any(|(k, _)| k.eq_ignore_ascii_case("HAOMANA_GPU")) {
+        vars.retain(|(k, _)| !k.eq_ignore_ascii_case("HAOMANA_GPU"));
+        vars.push(("HAOMANA_GPU".to_string(), "1".to_string()));
+    }
     let cur_path = vars
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
