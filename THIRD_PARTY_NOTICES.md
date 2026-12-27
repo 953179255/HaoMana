@@ -14,8 +14,6 @@ Derived portions in this repository include:
 
 - `engine/kernels/src/xmx_gemm.cpp` — BF16 grouped GEMM (`GroupedGemmBf16Xe2SlmKernel` port) and related kernel
   layouts adapted from Aila/Aurex.
-- `patches/` — patches against the Aila engine tree. The patch files contain no standalone upstream source;
-  apply them to a checkout of the upstream project obtained separately.
 
 The upstream MIT license text is reproduced below and applies to those portions:
 
@@ -45,7 +43,4 @@ SOFTWARE.
 
 ## Other references
 
-- `docs/借鉴-engine-tuning-kit-可迁移思路-2026-12-20.md` discusses ideas from
-  <https://github.com/1314521gjy/engine-tuning-kit> (Apache-2.0). No code from that project is included;
-  the document is an analysis only.
 - Model weights are not included in this repository.
