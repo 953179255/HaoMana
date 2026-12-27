@@ -1,10 +1,10 @@
-# HaoMana engine/（Rust 自研引擎，方案 A）
+# HaoMana engine/（Rust 自研引擎）
 
 服务层与引擎本体用 Rust；GPU 内核不用 Rust（OpenCL C / DPC++ ESIMD 体系，构建期用
 `ocloc` 离线编译为 bmg_g21 原生二进制，运行期经 `ze_loader.dll` 走 Level Zero，不需要
 oneAPI 运行环境）。
 
-方案与任务书见 `../docs/Rust引擎方案-方案A与方案B.md`（§11 是开工任务书）。
+设计与使用说明见仓库根 `README.md`。
 
 ## 目录
 
@@ -35,7 +35,7 @@ engine/
       src/tokenizer.rs           GPT-2 字节级 BPE（含特殊 token 切分，对齐参考实现）
       examples/inspect.rs        打印任意 GGUF 的结构
     haomana-kernels/             trait KernelBackend + CPU 参考算子（数值对拍用）
-    haomana-kernels-l0/          方案 A 后端：Level Zero FFI、AOT 模块加载、多内核注册与通用 launch、barrier
+    haomana-kernels-l0/          Level Zero FFI、AOT 模块加载、多内核注册与通用 launch、barrier
   scripts/cpu_smoke.py           纯 CPU 验收（mock 引擎，覆盖 /health、SSE、取消、崩溃重启）
 ```
 
@@ -64,20 +64,20 @@ target\release\examples\gpu_kernels_check.exe
 
 :: 3) 单机 GPU 生成
 target\release\examples\gpu_gen.exe ^
-  --model ../strata/models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf ^
-  --ple   ../strata/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf ^
+  --model ../models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf ^
+  --ple   ../models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf ^
   --tokens "9419" --max-new 8 --greedy
 
 :: 4) 原生 worker + Rust HTTP 服务（OpenAI 兼容契约）
 set HAOMANA_GPU=1
 target\release\haomana-server.exe --port 8800 --backend worker --preload ^
   --exe target\release\haomana-native.exe ^
-  --model ../strata/models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf --ctx 8192
+  --model ../models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf --ctx 8192
 
 :: 5) 现有三套验收脚本直接驱动 Rust 服务 + GPU 引擎
 set HAOMANA_SERVER_BIN=engine/target/release/haomana-server.exe
 set HAOMANA_EXE=engine/target/release/haomana-native.exe
-set HAOMANA_MODEL=../strata/models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf
+set HAOMANA_MODEL=../models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf
 set HAOMANA_GPU=1
 set HAOMANA_ENGINE_IMAGE=haomana-native.exe
 set PYTHONIOENCODING=utf-8
@@ -86,7 +86,7 @@ python scripts\test_crash_recovery.py --port 8813
 python scripts\test_session.py --rounds 20 --port 8814
 
 :: 6) 查看 GGUF 结构（CPU）
-build.bat run -q -p haomana-gguf --example inspect -- ../strata/models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf
+build.bat run -q -p haomana-gguf --example inspect -- ../models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf
 ```
 
 ## GPU 引擎（2026-12-15 跑通）
@@ -154,7 +154,7 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
 自动回退全量重算。
 
 
-## GPU 引擎性能优化 P0–P3（2026-12-16，按 `docs/GPU引擎性能优化实施方案-P0-P3.md` 实施）
+## GPU 引擎性能优化 P0–P3（2026-12-16）
 
 **P0 显存预算动态化 + 埋点**
 - 新增 `engine/crates/haomana-engine/src/vram.rs`：手写 COM vtable 调 `CreateDXGIFactory1` →
@@ -415,9 +415,9 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
   （同测试 device 读约 400 GB/s），单专家 1.62 MiB ≈ 0.176 ms，与 CPU 热算 ~0.10–0.12 ms 相比
   并无优势（冷算 ~0.18–0.3 ms 才有优势空间），仅靠 GPU 读 pinned 替代 CPU 路径不足以提速，
   需与 CPU 并行分流才可能有收益。
-- **同机对照口径**：Strata 复测报告（2026-12-13，同款 IQ4_XS + MTP）实测整段平均 **43.7 tok/s**
+- **同机对照口径**：外部基线复测报告（2026-12-13，同款 IQ4_XS + MTP）实测整段平均 **43.7 tok/s**
   （195 generated in 4654 ms），其配置为 `--stream-experts --pcie-frac 0`、专家缓存 1439 槽、
-  命中率 82.8%、9.66 GiB pinned 主机镜像（启动预载 14.5 s），冷专家由 CPU AVX2 计算；AILA 的
+  命中率 82.8%、9.66 GiB pinned 主机镜像（启动预载 14.5 s），冷专家由 CPU AVX2 计算；基线的
   decode 约 25 ms/tok（~40 tok/s）。本引擎当前稳态 35–38 ms/tok（26–28 tok/s）。差距拆账
   （稳态，pos ~300）：dense 13.8 ms（有效 ~114–125 GB/s，对比设备峰值 ~400 GB/s）、MoE 17.2 ms
   （CPU miss 10.1 + stage 2.2 + GPU routed/同步/barrier 4.9）、head 2.8 ms；且 QSA attention 随
@@ -475,18 +475,18 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
   token 末尾与 head GEMV 重叠也未带来总耗时收益；`HAOMANA_CACHE_ADMIT=0/1` 提高准入量反而因
   H2D 增加变慢（`admit=2, max=64` 仍最优）。
 
-## 同机 AILA 实测对照 + 主机专家热池（2026-12-17）
+## 同机基线实测对照 + 主机专家热池（2026-12-17）
 
-- **同机 AILA 实测**（本机 B570，`../aila推理引擎/scripts/bench.py`，Qwen4-35B-A3B-BNB-NF4，
+- **同机基线实测**（本机 B570，`scripts/bench.py`，Qwen4-35B-A3B-BNB-NF4，
   filler=400 → prompt 7860 token，gen 48，greedy）：
   - `--engine-args --no-mtp`：decode **26.6 tok/s**（37.5 ms/tok），prefill 666 tok/s；
   - `--engine-args --mtp`：decode **36.3 tok/s**（27.6 ms/tok），prefill 641 tok/s；历史日志短生成
     24 token 时 40–45 tok/s（`tokens_per_step≈1.92–1.97` 即单草稿接受率 92–97%）。
   - 内置 DFlash2 草稿器在该模型/显卡上不可用：`--dflash` 仅 17.3 tok/s、accept_rate=0.193，
     输出错误。
-  - 结论：AILA 的基线单 token 速度（37.5 ms）与本引擎（热池后 36–38 ms）基本持平；差距主要在
-    **MTP 窗口效率/接受率**（我们 2-token verify ≈1.7× 单 token 且单草稿接受 ~80%，AILA ≈1.4× /
-    ~95%）与 **prefill**（AILA 640–780 tok/s vs 本引擎 ~30 tok/s）、以及长上下文 QSA。
+  - 结论：基线的单 token 速度（37.5 ms）与本引擎（热池后 36–38 ms）基本持平；差距主要在
+    **MTP 窗口效率/接受率**（我们 2-token verify ≈1.7× 单 token 且单草稿接受 ~80%，基线 ≈1.4× /
+    ~95%）与 **prefill**（基线 640–780 tok/s vs 本引擎 ~30 tok/s）、以及长上下文 QSA。
 - **主机专家热池（已默认启用，`HAOMANA_HOST_POOL_MB`，默认 8192，`0` 关闭）**：
   - 新增 `crates/haomana-engine/data/hot_experts_40x256.bin`（由 `tools/trace_t0.7_520.bin`
     统计的 40×256 专家热度降序表，`HMHP` 头 + u16 `(layer<<8)|expert`）。
@@ -500,7 +500,7 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
     反而变慢；8 GiB pinned 可用。
 - **MTP 数值对齐与注意力改进**（默认生效）：
   - 草稿层 `fc_embedding/fc_hidden` 改用 bf16 舍入后的 norm 结果（`enq/hnq`）并 bf16 舍入输出，
-    `hm_add_streams` 改为 bf16 舍入（对齐 AILA/训练 bf16 语义），`o_proj` 输出 bf16 舍入；
+    `hm_add_streams` 改为 bf16 舍入（对齐训练 bf16 语义），`o_proj` 输出 bf16 舍入；
   - 草稿层 attention 改用 `hm_qsa_attn_v2`（`HAOMANA_QSA_ATTN_OLD=1` 回退）。
   - 接受率实测（why sky blue 80 token 贪心）：drafts=2 首选接受 78–79%（无变化），重复 prompt
     88%；MTP 总速度仍略慢于普通解码（pool 8G 后 d1 40–46 ms/tok vs plain 36–38 ms/tok），保持 opt-in。
@@ -577,7 +577,7 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
   - 瓶颈定位：171-token prefill 中 CPU miss 计算仅 ~6.5 ms/tok，其余主要是 4-token 稠密
     GPU 内核（同 FLOPs/token，因 `HM_MT_MAXM=4` 与 tile=2048 本地内存限制无法随 batch 线性
     摊薄）+ 逐 token routed 启动/sync。`hm_moe_gu_uses_v2` / `hm_moe_down_uses_v2` 已编译但
-    尚未接入，且即使接入收益也只有数 ms/token；要让 prefill 接近 AILA 的 640+ tok/s 需要
+    尚未接入，且即使接入收益也只有数 ms/token；要让 prefill 接近基线的 640+ tok/s 需要
     XMX/DPAS（或 int8 向量化）稠密 GEMM 内核，属下一大阶段。
 - 验证：lib 3/3、`gpu_kernels_check`/`batch_check`/`mt_check` PASS；`HAOMANA_CPU_EXPERT=0`
   MTP 30 token `MATCH=True`；服务 smoke（warm TTFT 442 ms）/crash（4930 ms reload 答「收到」）
@@ -635,7 +635,7 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
   - 用 `%ONEAPI_ROOT%\2026.2\bin\compiler\clang-offload-bundler.exe --unbundle
     -targets=sycl-spir64_gen_image-unknown-unknown` 可剥出含 `e_machine=205` 的 native ELF，
     理论上可加为第二个 `zeModuleCreate` 模块。
-  - 参考：Aila 的 Aurex `src/kernels/gemm_bf16_xe2.cpp` 给出 B570 可用的 `xmx::dpas<8,8>` 形状：
+  - 参考：外部公开实现给出 B570 可用的 `xmx::dpas<8,8>` 形状：
     A=8行×16k row-major bf16，B=16k×16列 VNNI bf16，C=8×16 f32 row-major；
     量化权重在 kernel 内反量化成 bf16 后参与 DPAS（非 int8 直接 DPAS）。
 - 阻塞点（接入前必须解决）：SYCL AOT 内核带隐式 payload 参数（`global_id_offset`、
@@ -687,10 +687,10 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
     约 25 ms/token（缓存冷）。
   - 距离 50 tok/s 解码 / 700 tok/s prefill 仍有较大差距：剩余瓶颈为 dense GEMV 有效带宽
     130–190 GB/s（峰值 ~380）、QSA attention 随上下文增长（长 prompt prefill 约 3–4 ms/tok）、
-    CPU miss ~0.13 ms/专家、MTP 接受率（63–76% vs AILA 92–97%）与 verify 固定开销。
+    CPU miss ~0.13 ms/专家、MTP 接受率（63–76% vs 基线 92–97%）与 verify 固定开销。
   - DFlash2 参考：本地 `models/Qwen4-35B-A3B-Dflash2` 是 5 层 BF16 draft
     （790 MB、block=8、selector rank256/topk16、taps=[19,23,27,31,35]），官方 SGLang 评测
-    AL 3.0–5.8；AILA 本机内置 DFlash2 输出错误/accept 0.193。移植需 safetensors 加载、
+    AL 3.0–5.8；基线本机内置 DFlash2 输出错误/accept 0.193。移植需 safetensors 加载、
     BF16 批量 GEMM/滑窗 GQA、selector/conv 等内核，属下一大阶段。
 - 验证：lib 3/3、`gpu_kernels_check`/`batch_check`/`mt_check`/`qsa_attn_check` PASS；
   `HAOMANA_CPU_EXPERT=0` 与默认路径 MTP vs 普通 30 token 输出逐 token 一致；
@@ -760,10 +760,10 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
     独立线程并发 staging 拷贝 + CPU miss（CPU 争用使 cpu_ms 8.2→11.0，慢）、`pick_chunks` 更均衡分块（8.26→8.53 ms/tok，慢）、
     单 token flush 后移（慢）。均未启用/已回退；仅把 mt 路径的 pump commit 挪到 GPU kernel 发射之后（pump 默认仍关闭）。
   - 当前默认 DFlash 40 token：decode 1.61–1.62s（40 ms/tok），verify 64–65 ms/轮，cpu_ms ≈8.0，stage_ms ≈3.1。
-- **QSA KV Cache 量化（参考本地 STRATA `../strata` 源码 `kv_q8.hpp`/`kv_q4.hpp`/`kv_stream.hpp`）**：
+- **QSA KV Cache 量化（参考外部实现思路）**：
   - HAOMana 之前只有 f32 KV；现新增 `HAOMANA_KV_QUANT=int8|k8v4`（默认 f32）：
-    - `int8`：K/V 存 int8 code + fp16 scale/64 值（同 STRATA `kv_q8` 思路）；
-    - `k8v4`：K=int8，V 做 256 点 FWHT 旋转后存 q4_0 块（32 值：fp16 scale + 16B nibble），attention 输出再做逆 FWHT（同 STRATA hybrid 思路）。
+    - `int8`：K/V 存 int8 code + fp16 scale/64 值（同外部 `kv_q8` 思路）；
+    - `k8v4`：K=int8，V 做 256 点 FWHT 旋转后存 q4_0 块（32 值：fp16 scale + 16B nibble），attention 输出再做逆 FWHT（同外部 hybrid 思路）。
   - 新内核 `hm_qsa_kv_quant`（grid=[nkv], 256 线程）与 `hm_qsa_attn_v2_q8`（读量化 K/V，支持全量/id 选择两条路径）；
     QSA K/V 投影先写每 token 的 f32 暂存 `ws.qsa_kf/qsa_vf`，norm+rope 后量化写入缓存；decode batch 描述符也改写到该暂存。
   - 显存：10 层 QSA × ctx8192 f32 KV ≈336 MiB → int8 ≈87 MiB / k8v4 ≈67 MiB（省 ~249 / ~269 MiB；当前未计入自动增加专家槽）。
@@ -836,8 +836,7 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
 
 ## P0–P2 第一轮（2026-12-17/18 第十二轮：离线实现 → GPU 复验）
 
-- 交接文档：`docs/交接-P0-P2实施记录-2026-12-17.md`；差距诊断：`docs/诊断-与Aila-Strata差距分析-2026-12-17.md`。
-- 上一轮（同日晚些时候、用户游戏占用 GPU，未加载模型）落地的改动见交接文档 §1：
+- 上一轮（同日晚些时候、用户游戏占用 GPU，未加载模型）落地的改动见上轮记录 §1：
   `hm_qsa_attn_v2_mt`（预填充批量注意力）、多 token 内核 `HM_MT_MAXM=8`（Q8_0/BF16/Q5_K mt 与 router）、
   XMX 多行瓦片稠密 `xmx_q8_m32`/`xmx_q5k_m32`、L0 独立拷贝队列（`copyq_sync`/`has_copy_queue`）、
   主机 pinned 专家池后台预载（`HAOMANA_HOST_POOL_MB`）。开关：`HAOMANA_QSA_ATTN_MT=0`、
@@ -867,7 +866,7 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
     （命中 87.2%）；`HAOMANA_CPU_EXPERT=0` 30 token 37.7 ms/tok。
   - MTP vs 普通贪心（30 token，`CPU_EXPERT=0`、无主机池）：前 16 token 完全一致，第 17 个 token
     plain→3037 ("button") vs MTP→2100 ("target")。导出分歧位置 logits：3037=17.15132 vs
-    2100=17.13186，**间隔仅 0.0195**（占 top1 约 0.1%），属交接文档预期的近并列漂移（mt 多 token
+    2100=17.13186，**间隔仅 0.0195**（占 top1 约 0.1%），属预期的近并列漂移（mt 多 token
     核 vs v2 单 token 核的 bf16/f32 舍入差），不是 token 逻辑错误。MTP 实测 51 ms/tok（20 轮/30 token，
     AL≈1.5，冷缓存），当前仍慢于普通解码。
   - 服务三套验收（`smoke_api` / `test_crash_recovery` / `test_session --rounds 20`，`HAOMANA_SERVER_BIN`
@@ -886,7 +885,7 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
     K=256/ff=256 单 job gu 0.280 ms/down 0.094 ms → 外推到真实 2048 维度每 job 约 18 ms，
     真实 prefill 启用即触发 TDR/device lost（`stage admitted expert ... 0x70000003`，约 2s 超时）。
     已移除该实验内核与 `HAOMANA_XMX_MOE` 开关，不改默认路径。结论：MoE DPAS 必须做 SLM 协作
-    反量化瓦片（参考 Aila `GroupedGemmBf16Xe2SlmKernel`）而不是每 work-item 串行解包，需另立专项。
+    反量化瓦片（参考外部实现的 grouped GEMM 瓦片方案）而不是每 work-item 串行解包，需另立专项。
 - 已 commit（本地，未 push）。
 
 ## 已知限制 / 下一步
@@ -930,7 +929,7 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
 
 ## 第四轮：SLM 瓦片 XMX 稠密/分组 MoE + 热专家预载（2026-12-18 上午）
 
-- **预填充（530t 重复文本，贪心 8，`HAOMANA_VRAM_BUDGET_MB=6500`，`HAOMANA_XMX_SLM=1`）**：2.94–2.96 s（6 ms/tok ≈180 tok/s；本轮开始时 3.35 s，P0–P2 交接时默认 6.52 s），贪心 token 与基线逐一致；短提示 `Explain briefly why the sky is blue.`（9 tok）预填充 0.49→0.38 s；解码 27–30 ms/tok 保持不变。
+- **预填充（530t 重复文本，贪心 8，`HAOMANA_VRAM_BUDGET_MB=6500`，`HAOMANA_XMX_SLM=1`）**：2.94–2.96 s（6 ms/tok ≈180 tok/s；本轮开始时 3.35 s，P0–P2 阶段默认 6.52 s），贪心 token 与基线逐一致；短提示 `Explain briefly why the sky is blue.`（9 tok）预填充 0.49→0.38 s；解码 27–30 ms/tok 保持不变。
 - **SLM 瓦片 XMX 内核（`kernels/src/xmx_gemm.cpp`，opt-in `HAOMANA_XMX_SLM=1`）**：
   - 稠密 `xmx_tile_q5k` / `xmx_tile_q8` / `xmx_tile32_q8` / `xmx_tile_q6k`：BM=64（Q8 小 N 用 BM=32）×BN=256×BK=32，32 线程 WG 协作把 A 与 VNNI B 直接由原始 GGUF 反量化进 SLM 双缓冲，`grf_size<256>`；`slm_gemm_check` 三格式 vs CPU 参考 rel_l2 ≤6.9e-7。
   - split-K `xmx_split_q8` + `hm_splitk_reduce`（N=256、K%512==0 的 hc_down，splits=16）；`split_check` rel_l2 5.3e-7。
@@ -946,18 +945,18 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
   - 上轮遗留：`HAOMANA_CPU_EXPERT=0` + 大 chunk 曾在 `slot_addr` 越界 panic（`resolve_experts_stream` 时钟淘汰未限制在 `cache_pool_end` 内），本轮未修，仍建议保持 CPU miss 路径。
 - **验收**：lib 单测 3/3 PASS；`gpu_kernels_check`、`mt_check`、`qsa_attn_check`、`batch_check`、`gpu_batch_check`、`slm_gemm_check`、`split_check` 全 PASS；530t 贪心输出与基线一致。新增示例 `slm_gemm_check.rs`、`split_check.rs`。
 
-## 第五轮：直接移植 Aila/Aurex 的 BF16 grouped GEMM（2026-12-18 上午，里程碑 1）
+## 第五轮：移植 BF16 grouped GEMM（2026-12-18 上午，里程碑 1）
 
-用户明确要求照抄 Aila 架构。Aila（MIT）把预填充算力做在 **BF16 预反量化 + 大 chunk + GPU 流式专家** 上，其核心算子是 Aurex 的 `GroupedGemmBf16Xe2SlmKernel`（BM=128、BN=256、BK=16、32 线程 WG、双缓冲 24 KiB SLM → 每 Xe 核 2 个 WG）。
+预填充算力集中在 **BF16 预反量化 + 大 chunk + GPU 流式专家** 上，其核心算子是 `GroupedGemmBf16Xe2SlmKernel`（BM=128、BN=256、BK=16、32 线程 WG、双缓冲 24 KiB SLM → 每 Xe 核 2 个 WG）。
 
 - **已移植内核**（`kernels/src/xmx_gemm.cpp`，注明 MIT 来源）：
-  - `xmx_gg_bf16`（`HmGgBf16Xmx`）：在 Aurex 内核基础上增加 f32 输入行（加载时转 bf16，数值语义与原 GEMV 一致）、显式 `x_stride`/`y_stride`、`flags&2` silu(aux·x) 与 `flags&3` bf16 舍入尾声，f32 输出；一次发射由设备 `offsets` 解析每个专家的行区间。
+  - `xmx_gg_bf16`（`HmGgBf16Xmx`）：在原有内核基础上增加 f32 输入行（加载时转 bf16，数值语义与原 GEMV 一致）、显式 `x_stride`/`y_stride`、`flags&2` silu(aux·x) 与 `flags&3` bf16 舍入尾声，f32 输出；一次发射由设备 `offsets` 解析每个专家的行区间。
   - `xmx_dequant`（`HmDequantXmx`）：GGUF Q5_K/Q8_0/Q6_K/IQ4_XS/Q4_K 原始块 → bf16 行主序；复用已对拍过的 `slm_decode32` / `decode_iq4_32` / `decode_q4k_32`，`gg_bf16_check` 验证 max_abs=0（逐位一致）。
 - **实测（B570，`examples/gg_bf16_check.rs`）**：
   - 数值：跨专家/空专家/边界行/奇异 stride 全部 PASS（f32 输出 rel_l2 ≤6.4e-7）。
   - 性能：dense 形 M=512 N=8192 K=2048 **20.6 TFLOPS**；MoE band 8×256 行 N=1024 K=2048 **23.9 TFLOPS**；16×64 行 **25.1 TFLOPS（按 128 行补齐计）**；M=64 时因 BM=128 补齐为 **8.1 TFLOPS（有效）/16.2（补齐）**——比现有 SLM 瓦片内核（3.9 TFLOPS）高一个量级。
 - **已接入但默认关闭的稠密路径**（`HAOMANA_XMX_GG=1`，`launch_gemv_mt` 顶部）：去量化到 48 MiB bf16 scratch 后跑 `xmx_gg_bf16`，逐 token 输出与基线一致；但 **chunk=64 下反而变慢**（530t 4.37 s vs 3.0 s）：每 64 token 都要重付全部稠密权重的去量化写回（~6 GB/chunk）+ M=64→128 补齐 + 每个 GEMM 后必须等 scratch 释放。因此保持 opt-in，等大 chunk 管线一起启用。默认路径回归 530t 3.09 s、输出与基线一致。
-- **下一步（里程碑 2，Aila 真正拉开差距的地方）**：抄 Aila 的预填充主循环——chunk 1024–8192、每 token 工作区从 ~600 KiB 压到 ~90 KiB（bf16 激活 + 复用 PLE/QSA 临时区）、专家按层 band（≤16 专家）从 pinned 主机池经独立 copy 队列流式进 VRAM、`xmx_dequant` 一次 → `xmx_gg_bf16` 跑完该 band 的所有行、双 bank 重叠；dense 走同一 `xmx_dequant`+`xmx_gg_bf16`。这是把有效算力从当前 ~1 TFLOPS 推到 4 TFLOPS 级、把 180 tok/s 拉向 600+ 的唯一路径。
+- **下一步（里程碑 2，关键差距所在）**：预填充主循环——chunk 1024–8192、每 token 工作区从 ~600 KiB 压到 ~90 KiB（bf16 激活 + 复用 PLE/QSA 临时区）、专家按层 band（≤16 专家）从 pinned 主机池经独立 copy 队列流式进 VRAM、`xmx_dequant` 一次 → `xmx_gg_bf16` 跑完该 band 的所有行、双 bank 重叠；dense 走同一 `xmx_dequant`+`xmx_gg_bf16`。这是把有效算力从当前 ~1 TFLOPS 推到 4 TFLOPS 级、把 180 tok/s 拉向 600+ 的唯一路径。
 - **验收**：`gg_bf16_check` PASS；默认 530t 输出与基线逐 token 一致；原有内核检查保持通过（本轮未改其内核）。
 
 ## 第六轮：大 chunk + 层专家预取 + BF16 grouped GEMM 稠密（2026-12-18）
@@ -970,7 +969,7 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
   - 仅 GPU 计算：路由仍在主机（一次 D2H + rayon top-k），之后一次提交 16-token 专家 job 表，顺序排队 gate/up → act → down → shared down → combine，无 CPU miss、无缓存准入。
 - **稠密 GG 默认化**：`HAOMANA_XMX_GG` 在 SLM 开启且 m≥128 时自动启用（ty 8/12/13/14）；530 token 预填充 profile 中全部稠密矩阵都走 `xmx_dequant + xmx_gg_bf16`。
 - **实测（B570，budget 6500 MiB，贪心）**：
-  - 530-token 重复提示 8 token：默认预填充 **1.96–2.12 s**（原 2.94–2.97 s，1.45×；交接初 6.52 s），输出与基线逐 token 一致；解码冷启动 60 token 33 ms/tok（74.7% 命中）。
+  - 530-token 重复提示 8 token：默认预填充 **1.96–2.12 s**（原 2.94–2.97 s，1.45×；阶段初 6.52 s），输出与基线逐 token 一致；解码冷启动 60 token 33 ms/tok（74.7% 命中）。
   - 1712-token 重复提示：**4.39 s（约 390 tok/s）** vs 旧 chunk64 7.29 s（1.66×）。
   - 1088-token（chunk 1024 + 尾块 64 走旧 SLM 路径）：3.30 s vs 纯旧路径 4.71 s，输出逐 token 一致（验证新 `up_bases` 内核的旧 10 参回退路径）。
   - 验收：lib 单测 3/3；`gpu_kernels_check / mt_check / qsa_attn_check / batch_check / gpu_batch_check / slm_gemm_check / split_check / gg_bf16_check` 全 PASS。
@@ -978,7 +977,7 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
   - 跳过缓存命中专家做紧凑分片拷贝：memcpy 任务碎片化，层耗时反而 42→45 ms（已改回全量连续拷贝）。
   - 直接 pageable mmap→VRAM copyq（不经 pinned）：层耗时 58–73 ms，远慢于 pinned 管线。
   - chunk 2048（1.28 GiB 工作区）：超出 WDDM 实际可用上限，稠密/专家被挤出后 1712 token 反而 8.5 s。
-- **与 Aila 剩余差距（诚实）**：Aila 的 641–766 tok/s 来自 chunk 8192 + 745 MiB 工作区（约 91 KiB/token）；本引擎单 token 工作区仍约 653 KiB，chunk 只到 1024。当前每层预取 436 MiB 有效约 10.4 GiB/s（pinned 读写与 DMA 争主机内存带宽），单 chunk 固定 1.6–1.7 s；MoE gu/down 内核约 2.7 TFLOPS（job 按专家切分、平均行数不足 16 造成填充浪费）。要再上一个台阶需要工作区压缩（bf16/相位复用）把 chunk 提到 4096–8192、以及更高效的 MoE grouped 内核/更大 host pinned 专家池。
+- **剩余差距**：基线的 641–766 tok/s 来自 chunk 8192 + 745 MiB 工作区（约 91 KiB/token）；本引擎单 token 工作区仍约 653 KiB，chunk 只到 1024。当前每层预取 436 MiB 有效约 10.4 GiB/s（pinned 读写与 DMA 争主机内存带宽），单 chunk 固定 1.6–1.7 s；MoE gu/down 内核约 2.7 TFLOPS（job 按专家切分、平均行数不足 16 造成填充浪费）。要再上一个台阶需要工作区压缩（bf16/相位复用）把 chunk 提到 4096–8192、以及更高效的 MoE grouped 内核/更大 host pinned 专家池。
 
 ## 第七轮：每 token 工作区相位复用压缩 + 流式 MoE 同步修复（2026-12-18）
 
@@ -989,10 +988,10 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
   - lib 单测 3/3；8 个内核检查示例全部 exit 0。
   - 530t（单 chunk）、1050t 混合块（1024+26，尾块 legacy）、1t 提示 60 token 解码、MTP `--mtp-drafts 1/2`（530t 首 8 token）全部与提交版基线二进制逐 token 一致。
   - 1t 解码 59 token 2.04 s（34 ms/tok，29 tok/s，缓存命中 80.2%）。
-- **速度与 Aila 同机对照（B570；HaoMana=IQ4_XS GGUF，Aila=BNB-NF4，量化和提示模板不同，仅作量级参考）**：
+- **速度同机对照（B570；HaoMana=IQ4_XS GGUF，基线=BNB-NF4，量化和提示模板不同，仅作量级参考）**：
   - HaoMana：530t chunk1024 预填充 2.21 s（240 tok/s）；1712t chunk2048/4096 预填充 3.76–3.80 s（450–455 tok/s）；4120t 预填充 36.7–38.2 s（约 108–112 tok/s，受长上下文 QSA 影响，与 chunk 1024/2048/4096 关系不大）；7837t（bench.py filler=400 原文）默认 chunk1024 预填充 96.39 s（81.3 tok/s），47 token 解码 56 ms/tok。
-  - Aila（`aila推理引擎/scripts/bench.py --filler 400 --ctx 8192 --gen 48`，7860t 提示）：no-MTP 预填充 777.7 tok/s（TTFT 10.1 s），解码 30.59 tok/s（32.69 ms/tok）；`--mtp` 预填充 760.8 tok/s，解码 46.56 tok/s（21.48 ms/tok）。
-  - 短提示（530t 合成 bench）：Aila pp ≈360 tok/s、tg ≈78 tok/s；HaoMana 530t 预填充 240 tok/s、解码 34 ms/tok（29 tok/s）。差距主要在长上下文 QSA 与 MoE/稠密内核有效算力。
+  - 基线（`scripts/bench.py --filler 400 --ctx 8192 --gen 48`，7860t 提示）：no-MTP 预填充 777.7 tok/s（TTFT 10.1 s），解码 30.59 tok/s（32.69 ms/tok）；`--mtp` 预填充 760.8 tok/s，解码 46.56 tok/s（21.48 ms/tok）。
+  - 短提示（530t 合成 bench）：基线 pp ≈360 tok/s、tg ≈78 tok/s；HaoMana 530t 预填充 240 tok/s、解码 34 ms/tok（29 tok/s）。差距主要在长上下文 QSA 与 MoE/稠密内核有效算力。
 - **负结果/观察**：chunk 4096 相对 2048/1024 在 530t/1712t/4120t 上没有显著预填充收益；不发散改 clamp（8192 需 1.1 GiB 工作区且收益未知）。长上下文（>2048）耗时随 QSA 二次增长，是下一步重点。
 
 ## 第八轮：MTP 预填充批大小修复 + 验证窗提交/缓存优化（2026-12-18）
@@ -1007,7 +1006,7 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
   - 预填充后 60 token 解码：普通 1.87 s（32 ms/tok，81.6% 命中）；MTP 2.07 s（35 ms/tok，80.4% 命中）。MTP 稳态每轮约 draft 4.0 ms + verify 48–50 ms + commit 0.5–1.5 ms，连续 100% 接受时 ≈26.5 ms/token，与非 MTP 稳态基本持平；冷启动缓存预热阶段仍略慢。
   - 200 token 连续生成：普通 27 ms/tok（92.0% 命中）vs MTP 30 ms/tok（91.0% 命中）。
 - **验收**：lib 单测 3/3；8 个内核检查全部 exit 0；530t 普通/MTP drafts1/2 前 8 token、1050t 混合块、1t 提示 60 token 解码均与基线逐 token 一致。
-- **负结果（已回退）**：把 SLM XMX grouped MoE 门槛降到 m=2 反而慢（m=2 verify 49 vs 44 ms/tok）；小窗口改为逐行 decode v2 内核（共享一次 router 同步）也慢（37 vs 30 ms/tok，且命中降到 74%）。Aila 的 MTP 优势来自其 grouped XMX 专家内核 + L0 命令回放 + CPU miss 异步重叠，使 width=2 验证只有单 token 的约 1.2× 耗时；本引擎验证窗约 1.8×，当前受每 token MoE 专家权重解码吞吐限制，需内核级突破才能让 MTP 稳定快于普通解码。
+- **负结果（已回退）**：把 SLM XMX grouped MoE 门槛降到 m=2 反而慢（m=2 verify 49 vs 44 ms/tok）；小窗口改为逐行 decode v2 内核（共享一次 router 同步）也慢（37 vs 30 ms/tok，且命中降到 74%）。基线的 MTP 优势来自其 grouped XMX 专家内核 + L0 命令回放 + CPU miss 异步重叠，使 width=2 验证只有单 token 的约 1.2× 耗时；本引擎验证窗约 1.8×，当前受每 token MoE 专家权重解码吞吐限制，需内核级突破才能让 MTP 稳定快于普通解码。
 
 
 ## 第九轮（续）：GDN 无屏障递推 + QSA 分片解码注意力 + 默认 4096 分块 + 显存预算核算（2026-12-19）
@@ -1024,8 +1023,8 @@ PLE 环、token 历史）。新请求编码后若与缓存 token 历史完全同
 - **MTP 默认 drafts=2**（3 行验证窗）：验证窗 MoE 仍占 ~52 ms，但第二张草案接受率高，7.8K 上下文 160 token 解码 35 ms/tok（drafts=1 为 37）。
 - **清理**：移除 `MOE_TQ_HOST` 计时、`HAOMANA_MOE_TQ_FLAGS`/`HAOMANA_MOE_TQ_DEBUG`、`qsa_debug_dump_attn`/`qsa_debug_scores` 与 XMX tiled MoE 内核里的 benchmark flag 钩子；修正 prefill 时间戳里 QSA 子阶段的标记（`qsa[proj/attn/o]`）。
 - **实测（B570 10 GB，默认 `dxgi` 预算 7000 MiB，`HAOMANA_VRAM_BUDGET_MB=6500` 亦可）**：
-  - 7837 token 预填充：**9.0–9.2 s**（约 850–870 tok/s；Aila 同机同题 10.1 s / 777.7 tok/s）。
-  - 7.8K 上下文稳态解码（160 token）：**31–33 ms/tok**（约 30–32 tok/s）；Aila no-MTP 32.69 ms/tok。
-  - 7.8K 上下文 MTP 解码（160 token）：**35 ms/tok**（Aila MTP 21.48 ms/tok）。
+  - 7837 token 预填充：**9.0–9.2 s**（约 850–870 tok/s）。
+  - 7.8K 上下文稳态解码（160 token）：**31–33 ms/tok**（约 30–32 tok/s）。
+  - 7.8K 上下文 MTP 解码（160 token）：**35 ms/tok**。
   - 3887 token 预填充 4.2–4.8 s；530 token 预填充 1.9–2.0 s、解码 29 ms/tok（普通）/ 30–32（MTP）。
 - **检查**：lib 单测 3/3；`moe_tq_check`、`qsa_score_check`、`gpu_kernels_check`、`mt_check`、`qsa_attn_check`、`batch_check`、`gpu_batch_check`、`slm_gemm_check`、`split_check`、`gdn_step_check` 全部 PASS；`gpu_gen` 输出正确（“Answer: 7419.”）。
